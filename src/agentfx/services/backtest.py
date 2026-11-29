@@ -449,11 +449,13 @@ class _MinimumHoldExecution:
         return _OpenTrade(bar, direction, price, units, pip_value, was_capped, level)
 
     def _protective_fill(self, bar: int, trade: _OpenTrade) -> float | None:
-        # Wick SL/TP takes over before the boundary bar. Close-mode
-        # strategy exits are only evaluated at that bar's close.
+        # Paper replaces the broker protection only for wick trades,
+        # after min_hold - 1 held bars, before the first DSL wick check.
         exit_rules = self.strategy.spec.exit
-        last_protected_bar = exit_rules.min_hold_bars - (exit_rules.eval_mode == "wick")
-        if trade.stop_price is None or bar - trade.bar > last_protected_bar:
+        if trade.stop_price is None or (
+            exit_rules.eval_mode == "wick"
+            and bar - trade.bar >= exit_rules.min_hold_bars
+        ):
             return None
         side = trade.direction
         # Candles are mid prices; a long stop is triggered on bid and a
@@ -816,7 +818,7 @@ def run_backtest_from_db(
     signals = presult.adjusted_signals
     # DSL strategies expose `exit_reasons_by_ts` populated during
     # generate_signals — bar timestamp → 'stop'/'target'/'max_hold'/
-    # 'opposite_flip'. Classic (MA/RSI/Donchian) strategies don't have
+    # 'opposite_flip'/'catastrophic_stop'. Classic (MA/RSI/Donchian) strategies don't have
     # exit walkers and produce no reasons. The chart marker UI shows
     # the reason on each exit so users can tell "max_hold expired,
     # re-entered" from "stop hit, re-entered" without re-deriving from
@@ -1083,7 +1085,11 @@ def run_backtest_from_db(
                         "timestamp": timestamp.isoformat(),
                         "signal": signal_val,
                         "signal_type": signal_type,
-                        "price": float(df.loc[timestamp, "close"]),
+                        "price": (
+                            exit_prices_by_ts[timestamp]
+                            if exit_reason == "catastrophic_stop"
+                            else float(df.loc[timestamp, "close"])
+                        ),
                         "indicator_values": indicator_values,
                         # Only set on exit-shaped signals; entries leave
                         # it as None (the field is always present in the

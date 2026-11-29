@@ -179,16 +179,19 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
         "min_hold",
         "rate_limit",
         "start",
+        "shock_bar",
     ),
     [
-        (1, "close", 1.10, 1.08, 3, 60, "12:00"),
-        (-1, "wick", 1.10, 1.12, 3, 60, "12:00"),
-        (1, "wick", 1.07, 1.07, 3, 1, "12:00"),
-        (-1, "close", 1.13, 1.13, 3, 1, "12:00"),
-        (1, "wick", 1.10, 1.098, 1, 60, "12:00"),
-        (1, "close", 1.10, 1.08, 1, 60, "12:00"),
-        (1, "wick", 1.10, 1.098, 0, 60, "12:00"),
-        (1, "close", 1.10, 1.08, 3, 60, "20:58"),
+        (1, "close", 1.10, 1.08, 3, 60, "12:00", 2),
+        (-1, "wick", 1.10, 1.12, 3, 60, "12:00", 2),
+        (1, "wick", 1.07, 1.07, 3, 1, "12:00", 2),
+        (-1, "close", 1.13, 1.13, 3, 1, "12:00", 2),
+        (1, "wick", 1.10, 1.098, 1, 60, "12:00", 2),
+        (1, "close", 1.10, 1.08, 1, 60, "12:00", 2),
+        (1, "close", 1.10, 1.08, 3, 60, "12:00", 5),
+        (1, "wick", 1.10, 1.098, 3, 60, "12:00", 5),
+        (1, "wick", 1.10, 1.098, 0, 60, "12:00", 2),
+        (1, "close", 1.10, 1.08, 3, 60, "20:58", 2),
     ],
     ids=[
         "long-touch",
@@ -197,26 +200,36 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
         "short-gap",
         "wick-boundary",
         "close-boundary",
+        "close-after-hold",
+        "wick-after-hold",
         "no-min-hold",
         "touch-at-rollover",
     ],
 )
 def test_backtest_min_hold_protective_fill(
-    monkeypatch, side, eval_mode, bar_open, expected_fill, min_hold, rate_limit, start
+    monkeypatch,
+    side,
+    eval_mode,
+    bar_open,
+    expected_fill,
+    min_hold,
+    rate_limit,
+    start,
+    shock_bar,
 ):
-    index = pd.date_range(f"2026-06-10 {start}", periods=6, freq="min", tz="UTC")
+    index = pd.date_range(f"2026-06-10 {start}", periods=9, freq="min", tz="UTC")
     entry = 1.10
     shock = entry - side * 0.04
-    candles = pd.DataFrame(
-        {
-            "open": [1.11, entry, bar_open, entry, entry, entry],
-            "high": [1.11, entry, max(entry, shock), entry, entry, entry],
-            "low": [1.11, entry, min(entry, shock), entry, entry, entry],
-            "close": [1.11, entry, entry, entry, entry, entry],
-            "volume": 1,
-        },
-        index=index,
-    )
+    ohlc = ["open", "high", "low", "close"]
+    candles = pd.DataFrame(entry, index=index, columns=ohlc)
+    candles.loc[index[0], ohlc] = 1.11
+    candles.loc[index[shock_bar], ohlc] = [
+        bar_open,
+        max(entry, shock),
+        min(entry, shock),
+        entry,
+    ]
+    candles["volume"] = 1
     monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
     monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (-0.0365, 0.0))
     condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
@@ -226,7 +239,7 @@ def test_backtest_min_hold_protective_fill(
             stop_pips=20,
             target_pips=40,
             min_hold_bars=min_hold,
-            max_hold_bars=4,
+            max_hold_bars=7,
             eval_mode=eval_mode,
         ),
         size=SizeRules(risk_pct=0.005),
@@ -241,9 +254,15 @@ def test_backtest_min_hold_protective_fill(
     )
 
     (trade,) = result["trades"]
-    assert trade["exit_timestamp"] == index[2].isoformat()
+    assert trade["exit_timestamp"] == index[shock_bar].isoformat()
     assert trade["exit_price"] == pytest.approx(expected_fill)
-    assert trade["exit_reason"] == "stop"
+    assert trade["exit_reason"] == (
+        "stop" if expected_fill == 1.098 else "catastrophic_stop"
+    )
+    if trade["exit_reason"] == "catastrophic_stop":
+        _, exit_signal = result["signals"]
+        assert exit_signal["exit_reason"] == "catastrophic_stop"
+        assert exit_signal["price"] == pytest.approx(expected_fill)
 
     units = 25_000
     loss = abs(expected_fill - entry) * units
@@ -254,7 +273,7 @@ def test_backtest_min_hold_protective_fill(
     assert result["metrics"]["total_return"] == pytest.approx(
         -(loss + swap_cost) / 10_000
     )
-    if min_hold > 1:
+    if trade["exit_reason"] == "catastrophic_stop":
         assert (
             result["metrics"]["max_drawdown"]
             <= -abs(expected_fill - entry) / entry + 1e-9

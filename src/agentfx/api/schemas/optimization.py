@@ -209,6 +209,7 @@ class TradeSignalPublic(BaseSchema):
         description=(
             "For exit signals only — which structural rule fired: "
             "'stop' (stop_pips hit), 'target' (target_pips hit), "
+            "'catastrophic_stop' (broker protection hit), "
             "'max_hold' (held >= max_hold_bars), 'opposite_flip' "
             "(opposite_signal=True and raw_pos flipped). None on entry "
             "signals and on classic non-DSL strategies (which don't go "
@@ -259,7 +260,7 @@ class OptimizationTradePublic(BaseSchema):
         default=None,
         description=(
             "Structural rule that closed the trade: 'stop' / 'target' "
-            "/ 'max_hold' / 'opposite_flip'. None on classic non-DSL "
+            "/ 'max_hold' / 'opposite_flip' / 'catastrophic_stop'. None on classic non-DSL "
             "strategies. See TradeSignalPublic.exit_reason for details."
         ),
     )

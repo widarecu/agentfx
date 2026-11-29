@@ -226,7 +226,7 @@ def _apply_exits(
 
     Returns (signals, exit_reasons, exit_prices):
       * signals: per-bar target position after the walk.
-      * exit_reasons: bar_idx → 'stop'/'target'/'max_hold'/'opposite_flip'.
+      * exit_reasons: bar_idx → strategy or broker reason for the exit.
       * exit_prices: bar_idx → fill override for a resting broker stop or
         wick-mode SL/TP. Otherwise the caller should use `close[t]`.
     """
@@ -325,7 +325,7 @@ def _apply_exits(
         if check_broker_stop is not None:
             broker_fill = check_broker_stop(t, next_position, fill)
             if broker_fill is not None:
-                next_position, reason, fill = 0, "stop", broker_fill
+                next_position, reason, fill = 0, "catastrophic_stop", broker_fill
 
         if next_position and next_position != in_position:
             entry_close = float(close[t])
