@@ -10,6 +10,8 @@ after the cutover (AFX-125).
 
 from __future__ import annotations
 
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -54,7 +56,6 @@ class TestRequiredSuite:
         ("job", "command"),
         [
             ("backend", "ruff check src/ tests/"),
-            ("backend", "ruff format --check src/ tests/"),
             ("backend", "pytest tests/unit/"),
             ("backend", "pytest tests/integration/"),
             ("frontend", "npm test"),
@@ -65,6 +66,30 @@ class TestRequiredSuite:
     )
     def test_check_is_present(self, ci, job, command):
         assert command in _runs(ci["jobs"][job])
+
+    def test_ci_and_make_lint_share_ruff_format_scope(self, ci):
+        def dry_run(target):
+            return subprocess.run(
+                ["make", "--dry-run", "--no-print-directory", target, "RUFF=ruff"],
+                cwd=_WORKFLOWS.parents[1],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+
+        backend_steps = ci["jobs"]["backend"]["steps"]
+        ci_format_step = next(
+            step for step in backend_steps if step["name"] == "Lint — ruff format check"
+        )
+        assert ci_format_step["run"] == "make lint-format RUFF=ruff"
+
+        format_check = dry_run("lint-format").strip()
+        assert format_check in dry_run("lint").splitlines()
+        command = shlex.split(format_check)
+        assert command[:3] == ["ruff", "format", "--check"]
+        paths = set(map(Path, command[3:]))
+        assert {Path("src"), Path("tests"), Path("scripts")} <= paths
+        assert shlex.split(dry_run("format")) == ["ruff", "format", *command[3:]]
 
     def test_no_failure_is_tolerated(self, ci):
         for name, job in ci["jobs"].items():
