@@ -27,6 +27,8 @@ jobs:
       # Same as deploy-sync: prune deploy-sync/baseline/* records in apply mode.
       contents: write
       pull-requests: read
+      # Date open PRs' conflicts from their `pr-policy` statuses (AFX-162).
+      statuses: read
       # Read the previous run's digest artifact.
       actions: read
     steps:
