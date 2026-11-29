@@ -170,6 +170,123 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
     assert trade["net_pips"] == pytest.approx(trade["pips"] - spread_pips)
 
 
+@pytest.mark.parametrize(
+    ("side", "eval_mode", "bar_open", "expected_fill", "min_hold", "rate_limit"),
+    [
+        (1, "close", 1.10, 1.08, 3, 60),
+        (-1, "wick", 1.10, 1.12, 3, 60),
+        (1, "wick", 1.07, 1.07, 3, 1),
+        (-1, "close", 1.13, 1.13, 3, 1),
+        (1, "close", 1.10, 1.08, 1, 60),
+        (1, "wick", 1.10, 1.098, 0, 60),
+    ],
+    ids=[
+        "long-touch",
+        "short-touch",
+        "long-gap",
+        "short-gap",
+        "boundary",
+        "no-min-hold",
+    ],
+)
+def test_backtest_min_hold_protective_fill(
+    monkeypatch, side, eval_mode, bar_open, expected_fill, min_hold, rate_limit
+):
+    index = pd.date_range("2026-06-10 12:00", periods=6, freq="min", tz="UTC")
+    entry = 1.10
+    shock = entry - side * 0.04
+    candles = pd.DataFrame(
+        {
+            "open": [1.11, entry, bar_open, entry, entry, entry],
+            "high": [1.11, entry, max(entry, shock), entry, entry, entry],
+            "low": [1.11, entry, min(entry, shock), entry, entry, entry],
+            "close": [1.11, entry, entry, entry, entry, entry],
+            "volume": 1,
+        },
+        index=index,
+    )
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
+    spec = StrategySpec(
+        entry=EntryConditions(**{"long" if side == 1 else "short": condition}),
+        exit=ExitRules(
+            stop_pips=20,
+            target_pips=40,
+            min_hold_bars=min_hold,
+            max_hold_bars=4,
+            eval_mode=eval_mode,
+        ),
+        size=SizeRules(risk_pct=0.005),
+    )
+    result = bt_module.run_backtest_from_db(
+        instrument="EUR_USD",
+        strategy_name="dsl",
+        strategy_params={"spec": spec},
+        capture_signals=True,
+        spread_pips=0.0,
+        max_trades_per_hour=rate_limit,
+    )
+
+    (trade,) = result["trades"]
+    assert trade["exit_timestamp"] == index[2].isoformat()
+    assert trade["exit_price"] == pytest.approx(expected_fill)
+    assert trade["exit_reason"] == "stop"
+
+    units = 25_000
+    loss = abs(expected_fill - entry) * units
+    assert trade["position_size"] == units
+    assert trade["gross_pnl_dollars"] == pytest.approx(-loss)
+    assert result["metrics"]["total_return"] == pytest.approx(-loss / 10_000)
+    if min_hold:
+        summary = bt_module.run_backtest_from_db(
+            instrument="EUR_USD",
+            strategy_name="dsl",
+            strategy_params={"spec": spec},
+            spread_pips=0.0,
+            max_trades_per_hour=rate_limit,
+        )["metrics"]
+        assert summary["n_trades"] == 1
+        assert summary["max_drawdown"] <= -abs(expected_fill - entry) / entry + 1e-9
+
+
+def test_min_hold_stop_uses_realized_balance_after_a_gap(monkeypatch):
+    index = pd.date_range("2026-06-10 12:00", periods=7, freq="h", tz="UTC")
+    candles = pd.DataFrame(
+        {
+            "open": [1.11, 1.10, 1.07, 1.10, 1.10, 1.10, 1.10],
+            "high": [1.11, 1.10, 1.10, 1.11, 1.10, 1.10, 1.10],
+            "low": [1.11, 1.10, 1.07, 1.10, 1.10, 1.076, 1.10],
+            "close": [1.11, 1.10, 1.10, 1.11, 1.10, 1.10, 1.10],
+            "volume": 1,
+        },
+        index=index,
+    )
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
+    spec = StrategySpec(
+        entry=EntryConditions(long=condition),
+        exit=ExitRules(stop_pips=20, target_pips=40, min_hold_bars=3, max_hold_bars=4),
+        size=SizeRules(risk_pct=0.005),
+    )
+    result = bt_module.run_backtest_from_db(
+        instrument="EUR_USD",
+        strategy_name="dsl",
+        strategy_params={"spec": spec},
+        capture_signals=True,
+        spread_pips=0,
+        account_balance=1.0,
+    )
+
+    first, second = result["trades"]
+    assert first["exit_price"] == 1.07
+    assert first["position_size"] == second["position_size"] == 2
+    assert first["balance_after"] == pytest.approx(0.94)
+    assert second["exit_timestamp"] == index[5].isoformat()
+    assert second["exit_price"] == pytest.approx(1.10 - 235 * 0.0001)
+
+
 def test_reuse_candles_loads_each_window_once(monkeypatch):
     """AFX-153: the robustness check backtests many variants of one
     strategy on the same OOS folds; inside `reuse_candles` each window

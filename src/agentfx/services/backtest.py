@@ -2,27 +2,39 @@ from __future__ import annotations
 
 import glob
 import logging
+import math
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pandas as pd
 
 from agentfx.adapters.storage.sqlite import Registry
+from agentfx.core.dsl.compiler import CompiledDSLStrategy
 from agentfx.core.metrics import compute_returns, summarize
-from agentfx.core.policy import PolicyConfig, apply_policies
+from agentfx.core.policy import (
+    PolicyConfig,
+    PolicyResult,
+    PolicyWalk,
+    apply_policies,
+    day_end_flags,
+)
 from agentfx.core.position_sizing import DEFAULT_LEVERAGE, max_leveraged_units
+from agentfx.core.protective_stops import compute_catastrophic_sl_pips
 from agentfx.core.strategy import (
     DonchianBreakout,
     MACrossover,
     RSIMeanReversion,
     Strategy,
 )
+from agentfx.services.paper_sizing import compute_failsafe_sl_pips
 
 logger = logging.getLogger(__name__)
+_DEFAULT_ACCOUNT_BALANCE = 10_000.0
 
 # OANDA AU (the broker we trade through) charges financing at 07:00 AEST,
 # which is 21:00 UTC. The schedule is one charge per weekday-UTC; the
@@ -215,16 +227,29 @@ def compute_swap_returns(
     sig_values = signals.to_numpy()
 
     for i in range(1, len(timestamps)):
-        pos = float(sig_values[i])
-        if pos == 0.0:
-            continue
-        multiplier = _count_rollovers(timestamps[i - 1], timestamps[i])
-        if multiplier == 0:
-            continue
-        rate = long_rate if pos > 0 else short_rate
-        swap_ret.iloc[i] = rate / 365.0 * multiplier
+        swap = _bar_swap_return(
+            timestamps[i - 1], timestamps[i], sig_values[i], long_rate, short_rate
+        )
+        if swap:
+            swap_ret.iloc[i] = swap
 
     return swap_ret
+
+
+def _bar_swap_return(
+    previous: pd.Timestamp,
+    current: pd.Timestamp,
+    position: float,
+    long_rate: float | None,
+    short_rate: float | None,
+) -> float:
+    if not position or long_rate is None or short_rate is None:
+        return 0.0
+    multiplier = _count_rollovers(previous, current)
+    if not multiplier:
+        return 0.0
+    rate = long_rate if position > 0 else short_rate
+    return rate / 365.0 * multiplier
 
 
 def _pip_value_usd(instrument: str, close: float) -> float:
@@ -296,10 +321,6 @@ def _dsl_position_size(
     caller should not invoke this — they keep their static
     `position_size` argument.
     """
-    # Local import to avoid a cycle: backtest.py is imported during
-    # `make_strategy` which is itself called above this helper.
-    from agentfx.core.dsl.compiler import CompiledDSLStrategy
-
     if not isinstance(strat, CompiledDSLStrategy):
         raise TypeError(
             f"_dsl_position_size called for non-DSL strategy {type(strat).__name__}"
@@ -333,6 +354,216 @@ def _dsl_position_size(
         )
     units = max(1, int(round(desired_units)))
     return units, was_capped
+
+
+def _realized_pips(
+    entry: float,
+    fill: float,
+    direction: float,
+    pip_size: float,
+    spread_pips: float,
+    slippage_pips: float,
+    swap_return: float,
+) -> tuple[float, float, float]:
+    pips = direction * (fill - entry) / pip_size
+    swap_cost_pips = -swap_return * entry / pip_size
+    return pips, swap_cost_pips, pips - spread_pips - slippage_pips - swap_cost_pips
+
+
+@dataclass
+class _OpenTrade:
+    bar: int
+    direction: float
+    price: float
+    units: int
+    pip_value: float
+    was_capped: bool
+    stop_price: float | None
+    swap_return: float = 0.0
+
+
+class _MinimumHoldExecution:
+    """Track policy-adjusted trades so broker stops use entry-time sizing."""
+
+    def __init__(
+        self,
+        df: pd.DataFrame,
+        strategy: CompiledDSLStrategy,
+        instrument: str,
+        policy: PolicyConfig,
+        balance: float,
+        leverage: int,
+        spread_pips: float,
+        slippage_pips: float,
+        financing: tuple[float | None, float | None],
+    ) -> None:
+        from agentfx.api.core.config import settings
+
+        self.strategy = strategy
+        self.instrument = instrument
+        self.balance = float(balance)
+        self.leverage = leverage
+        self.spread_pips = spread_pips
+        self.slippage_pips = slippage_pips
+        self.long_rate, self.short_rate = financing
+        self.account_pct = settings.PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT
+        self.index = df.index
+        self.close = df["close"].to_numpy()
+        self.open = df["open"].to_numpy() if "open" in df else None
+        self.high = df.get("high", df["close"]).to_numpy()
+        self.low = df.get("low", df["close"]).to_numpy()
+        self.price_returns = compute_returns(df["close"]).to_numpy()
+        self.day_ends = day_end_flags(df.index)
+        self.policy = PolicyWalk(policy)
+        self.trade: _OpenTrade | None = None
+        self.positions: list[float] = []
+        self.swaps: list[float] = []
+        self.protective_fills: dict[int, float] = {}
+        self.closed: dict[int, _OpenTrade] = {}
+
+    def _enter(self, bar: int, price: float, direction: float) -> _OpenTrade:
+        strategy = self.strategy
+        pip_size = strategy.pip_size
+        stop_pips = strategy.spec.exit.stop_pips
+        pip_value = _pip_value_usd(self.instrument, price)
+        units, was_capped = _dsl_position_size(
+            strategy, self.instrument, price, max(self.balance, 0.0), self.leverage
+        )
+        stop = compute_catastrophic_sl_pips(
+            stop_pips=stop_pips,
+            balance=self.balance,
+            units=units,
+            pip_value_account=pip_value,
+            account_pct=self.account_pct,
+            entry_price=price,
+            pip_size=pip_size,
+        )
+        if stop is not None:
+            distance = stop.distance_pips
+        else:
+            distance = compute_failsafe_sl_pips(stop_pips=stop_pips)
+            if distance * pip_size >= price:
+                distance = math.floor(price * 0.5 / pip_size)
+        level = price - direction * distance * pip_size if distance > 0 else None
+        return _OpenTrade(bar, direction, price, units, pip_value, was_capped, level)
+
+    def _protective_fill(self, bar: int, trade: _OpenTrade) -> float | None:
+        # The broker order is still resting intrabar when the hold ends
+        # at the close. The runner can only replace it after that candle.
+        if (
+            trade.stop_price is None
+            or bar - trade.bar > self.strategy.spec.exit.min_hold_bars
+        ):
+            return None
+        side = trade.direction
+        # Candles are mid prices; a long stop is triggered on bid and a
+        # short stop on ask, just like the ordinary wick-mode stop.
+        trigger = trade.stop_price + side * self.strategy.wick_half_spread
+        if self.open is not None and side * (self.open[bar] - trigger) <= 0:
+            return float(self.open[bar])
+        extreme = self.low[bar] if side > 0 else self.high[bar]
+        return trade.stop_price if side * (extreme - trigger) <= 0 else None
+
+    def step(self, bar: int, desired: int, signal_fill: float | None) -> float | None:
+        trade = self.trade
+        broker_fill = self._protective_fill(bar, trade) if trade is not None else None
+        if broker_fill is not None:
+            self.protective_fills[bar] = broker_fill
+        ts = self.index[bar]
+        position = self.policy.step(
+            ts,
+            desired,
+            self.price_returns[bar],
+            end_of_day=self.day_ends[bar],
+            broker_stop=broker_fill is not None,
+        )
+        self.positions.append(position)
+        swap = (
+            _bar_swap_return(
+                self.index[bar - 1], ts, position, self.long_rate, self.short_rate
+            )
+            if bar
+            else 0.0
+        )
+        self.swaps.append(swap)
+        fill = float(self.close[bar])
+        if trade is not None:
+            trade.swap_return += swap
+            if position != trade.direction:
+                if broker_fill is not None:
+                    fill = broker_fill
+                elif signal_fill is not None:
+                    fill = signal_fill
+                _, _, net_pips = _realized_pips(
+                    trade.price,
+                    fill,
+                    trade.direction,
+                    self.strategy.pip_size,
+                    self.spread_pips,
+                    self.slippage_pips,
+                    trade.swap_return,
+                )
+                self.balance += net_pips * trade.pip_value * trade.units
+                self.closed[bar] = trade
+                self.trade = None
+        if self.trade is None and position:
+            self.trade = self._enter(bar, fill, position)
+        return broker_fill
+
+
+def _simulate_signals(
+    strategy: Strategy,
+    df: pd.DataFrame,
+    instrument: str,
+    policy: PolicyConfig,
+    balance: float,
+    leverage: int,
+    spread_pips: float,
+    slippage_pips: float,
+) -> tuple[PolicyResult, pd.Series, pd.Series, _MinimumHoldExecution | None]:
+    financing = _lookup_financing_rates(instrument)
+    execution = None
+    if isinstance(strategy, CompiledDSLStrategy) and strategy.spec.exit.min_hold_bars:
+        execution = _MinimumHoldExecution(
+            df,
+            strategy,
+            instrument,
+            policy,
+            balance,
+            leverage,
+            spread_pips,
+            slippage_pips,
+            financing,
+        )
+        strategy.generate_signals(df, check_broker_stop=execution.step)
+        signals = pd.Series(execution.positions, index=df.index, dtype=float)
+        result = execution.policy.result(signals)
+        swap_ret = pd.Series(execution.swaps, index=df.index, dtype=float)
+    else:
+        result = apply_policies(strategy.generate_signals(df), df["close"], policy)
+        signals = result.adjusted_signals
+        swap_ret = compute_swap_returns(df, signals, *financing)
+
+    rets = compute_returns(df["close"]) * signals
+    if execution is not None:
+        # A resting stop flattens the signal on this bar, but the fill
+        # still realizes the move from the previous bar's mark.
+        for bar, fill in execution.protective_fills.items():
+            rets.iloc[bar] = (fill / execution.close[bar - 1] - 1) * signals.iat[
+                bar - 1
+            ]
+    return result, rets, swap_ret, execution
+
+
+def _stop_adjusted_close(
+    close: pd.Series, execution: _MinimumHoldExecution | None
+) -> pd.Series:
+    if execution is None or not execution.protective_fills:
+        return close
+    close = close.copy()
+    for bar, fill in execution.protective_fills.items():
+        close.iloc[bar] = fill
+    return close
 
 
 def _lookup_financing_rates(instrument: str) -> tuple[float | None, float | None]:
@@ -469,7 +700,7 @@ def run_backtest_from_db(
     max_trades_per_hour: int = 60,
     daily_loss_threshold: float = 0.02,
     capture_signals: bool = False,
-    account_balance: float = 10000.0,
+    account_balance: float = _DEFAULT_ACCOUNT_BALANCE,
     position_size: int = 10000,
     leverage: int = DEFAULT_LEVERAGE,
     require_full_window: bool = False,
@@ -555,7 +786,22 @@ def run_backtest_from_db(
         wick_half_spread=spread_pips * pip_size / 2,
         **strategy_params,
     )
-    raw_signals = strat.generate_signals(df)
+    pconf = PolicyConfig(
+        max_abs_position=max_abs_position,
+        max_trades_per_hour=max_trades_per_hour,
+        daily_loss_threshold=daily_loss_threshold,
+    )
+    presult, rets, swap_ret, execution = _simulate_signals(
+        strat,
+        df,
+        instrument,
+        pconf,
+        account_balance,
+        leverage,
+        spread_pips,
+        2.0 * slippage_pips_per_side,
+    )
+    signals = presult.adjusted_signals
     # DSL strategies expose `exit_reasons_by_ts` populated during
     # generate_signals — bar timestamp → 'stop'/'target'/'max_hold'/
     # 'opposite_flip'. Classic (MA/RSI/Donchian) strategies don't have
@@ -564,18 +810,8 @@ def run_backtest_from_db(
     # re-entered" from "stop hit, re-entered" without re-deriving from
     # prices (UAT 2026-06-17 OBV-seed confusion).
     exit_reasons_by_ts: dict = getattr(strat, "exit_reasons_by_ts", {}) or {}
-    # Only wick-mode SL/TP exits override the bar close as the fill price.
+    # Resting stops and wick-mode SL/TP can fill away from the bar close.
     exit_prices_by_ts: dict = getattr(strat, "exit_prices_by_ts", {}) or {}
-
-    # Apply policies
-    pconf = PolicyConfig(
-        max_abs_position=max_abs_position,
-        max_trades_per_hour=max_trades_per_hour,
-        daily_loss_threshold=daily_loss_threshold,
-    )
-    presult = apply_policies(raw_signals, df["close"], pconf)
-    signals = presult.adjusted_signals
-    rets = compute_returns(df["close"]) * signals.shift(0).fillna(0)
 
     total_pips = spread_pips + 2.0 * slippage_pips_per_side
     if total_pips > 0:
@@ -584,12 +820,11 @@ def run_backtest_from_db(
         cost_ret = cost_ret.where(trade_points, other=0.0)
         rets = rets + cost_ret
 
-    # Apply OANDA overnight financing (swap) costs.
-    long_rate, short_rate = _lookup_financing_rates(instrument)
-    swap_ret = compute_swap_returns(df, signals, long_rate, short_rate)
     rets = rets + swap_ret
 
-    metrics = summarize(rets, signals, close=df["close"])
+    metrics = summarize(
+        rets, signals, close=_stop_adjusted_close(df["close"], execution)
+    )
 
     result: dict[str, Any] = {
         "pair": instrument,
@@ -620,8 +855,6 @@ def run_backtest_from_db(
 
     # Capture signals and trades for visualization
     if capture_signals:
-        from agentfx.core.dsl.compiler import CompiledDSLStrategy
-
         signal_list = []
         trade_list = []
         trade_id = 0
@@ -702,10 +935,6 @@ def run_backtest_from_db(
                     # Calculate trade P&L
                     if entry_time is not None and entry_price is not None:
                         direction = "long" if entry_signal > 0 else "short"
-                        price_diff = exit_price - entry_price
-                        if direction == "short":
-                            price_diff = -price_diff
-                        pips = price_diff / pip_size
 
                         # Per-trade position sizing:
                         #   - DSL strategies: risk_pct × account_balance, with
@@ -714,7 +943,13 @@ def run_backtest_from_db(
                         # Pip→USD conversion uses the entry close so a 1-pip
                         # move on USD/JPY at 150 correctly worth less in USD
                         # than on EUR/USD at 1.10.
-                        if is_dsl:
+                        executed = (
+                            execution.closed.get(i) if execution is not None else None
+                        )
+                        if executed is not None:
+                            trade_units = executed.units
+                            leverage_cap_hits += int(executed.was_capped)
+                        elif is_dsl:
                             # Pass the *running* balance, not the starting
                             # one — this is what makes sizing compound with
                             # realised P&L. Floor at 0 to keep the helper's
@@ -734,8 +969,6 @@ def run_backtest_from_db(
                             trade_units = int(position_size)
                         pip_value_usd = _pip_value_usd(instrument, entry_price)
 
-                        gross_pnl = pips * pip_value_usd * trade_units
-
                         # Spread, slippage and swap costs per round trip.
                         # The `rets` series above charges (spread_pips + 2 *
                         # slippage_pips_per_side) at each signal-change bar; to
@@ -752,20 +985,27 @@ def run_backtest_from_db(
                         # (positive = cost subtracted from net_pips).
                         spread_cost_pips = spread_pips
                         slippage_cost_pips = 2.0 * slippage_pips_per_side
-                        trade_swap_ret = float(
-                            swap_ret.loc[
-                                (swap_ret.index > entry_time)
-                                & (swap_ret.index <= timestamp)
-                            ].sum()
+                        trade_swap_ret = (
+                            executed.swap_return
+                            if executed is not None
+                            else float(
+                                swap_ret.loc[
+                                    (swap_ret.index > entry_time)
+                                    & (swap_ret.index <= timestamp)
+                                ].sum()
+                            )
                         )
-                        swap_cost_pips = -trade_swap_ret * entry_price / pip_size
-                        net_pips = (
-                            pips
-                            - spread_cost_pips
-                            - slippage_cost_pips
-                            - swap_cost_pips
+                        pips, swap_cost_pips, net_pips = _realized_pips(
+                            entry_price,
+                            exit_price,
+                            entry_signal,
+                            pip_size,
+                            spread_cost_pips,
+                            slippage_cost_pips,
+                            trade_swap_ret,
                         )
 
+                        gross_pnl = pips * pip_value_usd * trade_units
                         net_pnl_dollars = net_pips * pip_value_usd * trade_units
                         trade_list.append(
                             {
@@ -1183,16 +1423,22 @@ def run_backtest(
         wick_half_spread=spread_pips * pip_size / 2,
         **strategy_params,
     )
-    raw_signals = strat.generate_signals(df)
-    # Apply policies
     pconf = PolicyConfig(
         max_abs_position=max_abs_position,
         max_trades_per_hour=max_trades_per_hour,
         daily_loss_threshold=daily_loss_threshold,
     )
-    presult = apply_policies(raw_signals, df["close"], pconf)
+    presult, rets, swap_ret, execution = _simulate_signals(
+        strat,
+        df,
+        pair,
+        pconf,
+        _DEFAULT_ACCOUNT_BALANCE,
+        DEFAULT_LEVERAGE,
+        spread_pips,
+        2.0 * slippage_pips_per_side,
+    )
     signals = presult.adjusted_signals
-    rets = compute_returns(df["close"]) * signals.shift(0).fillna(0)
 
     # Apply transaction costs on signal changes (approximate):
     # total cost per execution in pips = spread + 2*slippage (enter or exit)
@@ -1206,12 +1452,11 @@ def run_backtest(
         cost_ret = cost_ret.where(trade_points, other=0.0)
         rets = rets + cost_ret
 
-    # Apply OANDA overnight financing (swap) costs.
-    long_rate, short_rate = _lookup_financing_rates(pair)
-    swap_ret = compute_swap_returns(df, signals, long_rate, short_rate)
     rets = rets + swap_ret
 
-    metrics = summarize(rets, signals, close=df["close"])
+    metrics = summarize(
+        rets, signals, close=_stop_adjusted_close(df["close"], execution)
+    )
     result = {
         "pair": pair,
         "start": df.index.min().isoformat() if len(df) else None,
