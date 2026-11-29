@@ -419,6 +419,7 @@ class _MinimumHoldExecution:
         self.positions: list[float] = []
         self.swaps: list[float] = []
         self.protective_fills: dict[int, float] = {}
+        self.protective_returns: dict[int, float] = {}
         self.closed: dict[int, _OpenTrade] = {}
 
     def _enter(self, bar: int, price: float, direction: float) -> _OpenTrade:
@@ -467,15 +468,18 @@ class _MinimumHoldExecution:
     def step(self, bar: int, desired: int, signal_fill: float | None) -> float | None:
         trade = self.trade
         broker_fill = self._protective_fill(bar, trade) if trade is not None else None
-        if broker_fill is not None:
+        broker_return = None
+        if trade is not None and broker_fill is not None:
+            broker_return = (broker_fill / self.close[bar - 1] - 1) * trade.direction
             self.protective_fills[bar] = broker_fill
+            self.protective_returns[bar] = broker_return
         ts = self.index[bar]
         position = self.policy.step(
             ts,
             desired,
             self.price_returns[bar],
             end_of_day=self.day_ends[bar],
-            broker_stop=broker_fill is not None,
+            broker_stop_return=broker_return,
         )
         self.positions.append(position)
         swap = (
@@ -548,10 +552,8 @@ def _simulate_signals(
     if execution is not None:
         # A resting stop flattens the signal on this bar, but the fill
         # still realizes the move from the previous bar's mark.
-        for bar, fill in execution.protective_fills.items():
-            rets.iloc[bar] = (fill / execution.close[bar - 1] - 1) * signals.iat[
-                bar - 1
-            ]
+        for bar, stop_return in execution.protective_returns.items():
+            rets.iloc[bar] = stop_return
     return result, rets, swap_ret, execution
 
 

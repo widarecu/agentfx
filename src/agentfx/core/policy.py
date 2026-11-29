@@ -46,8 +46,9 @@ class PolicyWalk:
         price_return: float,
         *,
         end_of_day: bool,
-        broker_stop: bool = False,
+        broker_stop_return: float | None = None,
     ) -> float:
+        broker_stop = broker_stop_return is not None
         desired = (
             0.0
             if broker_stop
@@ -77,13 +78,16 @@ class PolicyWalk:
             self._peak = None
             self._halted = False
         if not self._halted:
-            self._equity *= 1.0 + price_return * self._position
+            bar_return = (
+                broker_stop_return if broker_stop else price_return * self._position
+            )
+            self._equity *= 1.0 + bar_return
             self._peak = (
                 self._equity if self._peak is None else max(self._peak, self._equity)
             )
             threshold = self.cfg.daily_loss_threshold
             if (self._peak != 0 and 1.0 - self._equity / self._peak >= threshold) or (
-                end_of_day and 1.0 - self._equity >= threshold
+                (broker_stop or end_of_day) and 1.0 - self._equity >= threshold
             ):
                 self._halted = True
                 self.halted_days += 1

@@ -249,7 +249,10 @@ def test_backtest_min_hold_protective_fill(
         assert summary["n_trades"] == 1
 
 
-def test_min_hold_stop_uses_realized_balance_after_a_gap(monkeypatch):
+@pytest.mark.parametrize("daily_loss_threshold", [1.0, 0.02], ids=["compound", "halt"])
+def test_min_hold_stop_uses_realized_balance_after_a_gap(
+    monkeypatch, daily_loss_threshold
+):
     index = pd.date_range("2026-06-10 12:00", periods=7, freq="h", tz="UTC")
     candles = pd.DataFrame(
         {
@@ -276,7 +279,13 @@ def test_min_hold_stop_uses_realized_balance_after_a_gap(monkeypatch):
         capture_signals=True,
         spread_pips=0,
         account_balance=1.0,
+        daily_loss_threshold=daily_loss_threshold,
     )
+
+    if daily_loss_threshold == 0.02:
+        assert len(result["trades"]) == 1
+        assert result["policy"]["halted_days"] == 1
+        return
 
     first, second = result["trades"]
     assert first["exit_price"] == 1.07
