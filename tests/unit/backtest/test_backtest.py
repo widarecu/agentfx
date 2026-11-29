@@ -170,6 +170,57 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
     assert trade["net_pips"] == pytest.approx(trade["pips"] - spread_pips)
 
 
+@pytest.mark.parametrize("balance", [10_003, 1], ids=["full-trade", "under-one-unit"])
+def test_wick_min_hold_loss_is_sized_from_failsafe_stop(monkeypatch, balance):
+    times = pd.date_range("2026-01-01", periods=5, freq="min", tz="UTC")
+    df = pd.DataFrame(
+        {
+            col: [1.1000, 1.1000, 1.0980, 1.0950, 1.0900]
+            for col in ("open", "high", "low", "close")
+        },
+        index=times,
+    )
+    df["volume"] = 1
+    spec = StrategySpec(
+        entry=EntryConditions(
+            long=Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=0)
+        ),
+        exit=ExitRules(
+            stop_pips=9,
+            target_pips=40,
+            min_hold_bars=3,
+            max_hold_bars=10,
+            eval_mode="wick",
+        ),
+        size=SizeRules(risk_pct=0.003),
+    )
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: df)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
+
+    result = bt_module.run_backtest_from_db(
+        instrument="EUR_USD",
+        strategy_name="dsl",
+        strategy_params={"spec": spec},
+        account_balance=balance,
+        spread_pips=0.0,
+        capture_signals=True,
+    )
+
+    if balance == 1:
+        assert result["trades"] == []
+        assert result["sizing"]["ending_balance"] == balance
+        return
+
+    (trade,) = result["trades"]
+    assert trade["entry_timestamp"] == times[1].isoformat()
+    assert trade["exit_timestamp"] == times[4].isoformat()
+    assert trade["exit_reason"] == "stop"
+    assert trade["pips"] == pytest.approx(-100)
+    assert trade["position_size"] == 3_000
+    assert trade["gross_pnl_dollars"] == pytest.approx(-30)
+    assert -trade["gross_pnl_dollars"] <= balance * spec.size.risk_pct
+
+
 def test_reuse_candles_loads_each_window_once(monkeypatch):
     """AFX-153: the robustness check backtests many variants of one
     strategy on the same OOS folds; inside `reuse_candles` each window

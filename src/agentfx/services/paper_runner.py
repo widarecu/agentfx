@@ -44,7 +44,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from agentfx.core.position_sizing import configured_leverage
+from agentfx.core.position_sizing import configured_leverage, entry_stop_distances
 
 if TYPE_CHECKING:  # pragma: no cover
     import pandas as pd
@@ -1945,21 +1945,18 @@ def _open_position_and_persist(
     # backtest — every wick that would have recovered becomes a
     # locked loss.
     #
-    # The broker order now carries only a WIDE fail-safe SL
-    # (`FAILSAFE_SL_STOP_MULTIPLE` × the DSL stop, at least 100 pips)
-    # and NO broker-side TP. The walk enforces the strategy's
-    # real SL + TP on close each tick; the broker SL only fires if
-    # the runner is dead. See `compute_failsafe_sl_pips` for the
-    # sizing formula.
+    # At entry the broker gets a wide fail-safe SL and no TP. During
+    # min-hold it is the only stop, so its distance also drives sizing.
     #
     # `risk_config.stop_loss_pips` / `take_profit_pips` are legacy
     # deploy-modal overrides — retained in the schema for back-compat
     # but ignored here.
-    sl_pips_dsl = (
-        int(exit_rules.exit.stop_pips) if exit_rules and exit_rules.exit else None
-    )
-    tp_pips_dsl = (
-        int(exit_rules.exit.target_pips) if exit_rules and exit_rules.exit else None
+    exit_block = exit_rules.exit if exit_rules else None
+    sl_pips_dsl = int(exit_block.stop_pips) if exit_block else None
+    tp_pips_dsl = int(exit_block.target_pips) if exit_block else None
+    stop_distances = entry_stop_distances(
+        stop_pips=sl_pips_dsl,
+        min_hold_bars=int(getattr(exit_block, "min_hold_bars", 0) or 0),
     )
 
     # Dynamic position sizing (v0.6.1 UAT 2026-07-15 — Wilson):
@@ -1971,10 +1968,7 @@ def _open_position_and_persist(
     # sized. Match backtest by computing units from risk_pct + current
     # balance + stop distance + account-currency-aware pip value.
     # `max_position_size_units` becomes a safety cap only.
-    from agentfx.services.paper_sizing import (
-        compute_failsafe_sl_pips,
-        compute_position_units,
-    )
+    from agentfx.services.paper_sizing import compute_position_units
 
     account_summary = client.get_account_balance()
     account_currency = str(account_summary.get("currency") or "USD")
@@ -1997,7 +1991,7 @@ def _open_position_and_persist(
         balance=balance_account,
         account_currency=account_currency,
         risk_pct=risk_pct_dsl,
-        stop_pips=float(sl_pips_dsl or 0),
+        stop_pips=stop_distances.sizing_pips,
         entry_close=float(df["close"].iloc[-1]),
         safety_cap_units=safety_cap,
         client=client,
@@ -2027,11 +2021,6 @@ def _open_position_and_persist(
         sizing.capped_units if signal_direction == "long" else -sizing.capped_units
     )
 
-    # Broker fail-safe SL, sized from the DSL stop. Wide enough that
-    # normal price action never touches it; only fires if the runner
-    # is dead. Walk enforces the DSL's real SL + TP on bar close.
-    failsafe_sl_pips = compute_failsafe_sl_pips(stop_pips=sl_pips_dsl)
-
     from agentfx.adapters.oanda import OandaOrderRejected
 
     if order_row is None:
@@ -2060,7 +2049,7 @@ def _open_position_and_persist(
         result = client.place_market_order(
             instrument,
             signed_units,
-            stop_loss_pips=failsafe_sl_pips,
+            stop_loss_pips=stop_distances.failsafe_pips,
             take_profit_pips=None,
         )
     except OandaOrderRejected as exc:
@@ -2145,7 +2134,7 @@ def _open_position_and_persist(
         reason=(
             f"{signal_direction.upper()} {abs(filled_units)} {instrument} "
             f"@ {fill_price:.5f} ({signal_reason}) | sizing: {sizing_note} | "
-            f"broker failsafe SL: {failsafe_sl_pips} pips"
+            f"broker failsafe SL: {stop_distances.failsafe_pips} pips"
         ),
         outputs={
             "paper_run_id": run.id,
@@ -2154,7 +2143,7 @@ def _open_position_and_persist(
             "fill_price": fill_price,
             "broker_trade_id": trade_id,
             "signal_reason": signal_reason,
-            "broker_failsafe_sl_pips": failsafe_sl_pips,
+            "broker_failsafe_sl_pips": stop_distances.failsafe_pips,
             "dsl_stop_pips": sl_pips_dsl,
             "dsl_target_pips": tp_pips_dsl,
             "sizing": {

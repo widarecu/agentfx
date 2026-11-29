@@ -22,7 +22,11 @@ import logging
 import math
 from dataclasses import dataclass
 
-from agentfx.core.position_sizing import DEFAULT_LEVERAGE, max_leveraged_units
+from agentfx.core.position_sizing import (
+    DEFAULT_LEVERAGE,
+    compute_failsafe_sl_pips,
+    max_leveraged_units,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -224,37 +228,6 @@ def compute_position_units(
         safety_cap=safety_cap_units,
         notes=notes,
     )
-
-
-FAILSAFE_SL_STOP_MULTIPLE = 3
-
-
-def compute_failsafe_sl_pips(
-    *,
-    stop_pips: float | None,
-    multiple: int = FAILSAFE_SL_STOP_MULTIPLE,
-    min_pips: int = 100,
-) -> int:
-    """Broker-side fail-safe stop-loss distance in pips.
-
-    `multiple` × the genome's own `stop_pips`, floored at `min_pips`.
-    This is only a safety net for a paper-runner crash: the genome's
-    `stop_pips` is enforced by the walk state machine on bar close, and
-    the broker SL only fires if the runner is dead (or so lagged that
-    the walk misses a bar).
-
-    The floor keeps the broker SL well clear of the DSL stop so an
-    intra-bar wick can't fire it before the walk gets a chance — that
-    touch-vs-close divergence is why the broker no longer carries the
-    DSL stop itself (Wilson 2026-08-15 audit).
-
-    AFX-104: previously sized so a full stop-out cost the run's
-    `kill_switch_dd_pct`. Paper no longer has loss-based halts, so the
-    distance now follows the genome (Wilson 2026-11-20).
-    """
-    if not stop_pips or stop_pips <= 0:
-        return min_pips
-    return max(min_pips, int(round(stop_pips * multiple)))
 
 
 __all__ = ["SizingBreakdown", "compute_failsafe_sl_pips", "compute_position_units"]

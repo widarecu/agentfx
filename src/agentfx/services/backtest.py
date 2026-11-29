@@ -14,7 +14,11 @@ import pandas as pd
 from agentfx.adapters.storage.sqlite import Registry
 from agentfx.core.metrics import compute_returns, summarize
 from agentfx.core.policy import PolicyConfig, apply_policies
-from agentfx.core.position_sizing import DEFAULT_LEVERAGE, max_leveraged_units
+from agentfx.core.position_sizing import (
+    DEFAULT_LEVERAGE,
+    entry_stop_distances,
+    max_leveraged_units,
+)
 from agentfx.core.strategy import (
     DonchianBreakout,
     MACrossover,
@@ -280,7 +284,7 @@ def _dsl_position_size(
 
     Sizing rule (account-currency = USD):
         risk_usd       = account_balance × spec.size.risk_pct
-        desired_units  = risk_usd / (stop_pips × pip_value_usd_at_entry)
+        desired_units  = risk_usd / (sizing_pips × pip_value_usd_at_entry)
         notional       = desired_units × notional_usd_per_unit_at_entry
         if notional > account_balance × leverage:
             clamp desired_units so notional == leverage cap (with warning)
@@ -306,12 +310,15 @@ def _dsl_position_size(
         )
     spec = strat.spec
     risk_pct = float(spec.size.risk_pct)
-    stop_pips = int(spec.exit.stop_pips)
+    min_hold_bars = spec.exit.min_hold_bars
+    stop_distances = entry_stop_distances(
+        stop_pips=spec.exit.stop_pips, min_hold_bars=min_hold_bars
+    )
     pip_value = _pip_value_usd(instrument, entry_close)
     notional_per_unit = _notional_usd_per_unit(instrument, entry_close)
 
     risk_usd = account_balance * risk_pct
-    desired_units = risk_usd / (stop_pips * pip_value)
+    desired_units = risk_usd / (stop_distances.sizing_pips * pip_value)
     notional = desired_units * notional_per_unit
     max_notional = account_balance * leverage
 
@@ -331,7 +338,7 @@ def _dsl_position_size(
             leverage,
             account_balance,
         )
-    units = max(1, int(round(desired_units)))
+    units = int(desired_units) if min_hold_bars > 0 else max(1, round(desired_units))
     return units, was_capped
 
 
@@ -699,14 +706,8 @@ def run_backtest_from_db(
                     # leaves it absent.
                     exit_reason = exit_reasons_by_ts.get(timestamp)
 
-                    # Calculate trade P&L
+                    trade_units = 0
                     if entry_time is not None and entry_price is not None:
-                        direction = "long" if entry_signal > 0 else "short"
-                        price_diff = exit_price - entry_price
-                        if direction == "short":
-                            price_diff = -price_diff
-                        pips = price_diff / pip_size
-
                         # Per-trade position sizing:
                         #   - DSL strategies: risk_pct × account_balance, with
                         #     a leverage cap (clamps notional to leverage × balance).
@@ -718,8 +719,7 @@ def run_backtest_from_db(
                             # Pass the *running* balance, not the starting
                             # one — this is what makes sizing compound with
                             # realised P&L. Floor at 0 to keep the helper's
-                            # arithmetic well-defined on a busted account;
-                            # _dsl_position_size already enforces units >= 1.
+                            # arithmetic well-defined on a busted account.
                             sizing_balance = max(current_balance, 0.0)
                             trade_units, was_capped = _dsl_position_size(
                                 strat,
@@ -732,6 +732,17 @@ def run_backtest_from_db(
                                 leverage_cap_hits += 1
                         else:
                             trade_units = int(position_size)
+
+                    if (
+                        entry_time is not None
+                        and entry_price is not None
+                        and (not is_dsl or trade_units > 0)
+                    ):
+                        direction = "long" if entry_signal > 0 else "short"
+                        price_diff = exit_price - entry_price
+                        if direction == "short":
+                            price_diff = -price_diff
+                        pips = price_diff / pip_size
                         pip_value_usd = _pip_value_usd(instrument, entry_price)
 
                         gross_pnl = pips * pip_value_usd * trade_units

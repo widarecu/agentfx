@@ -1080,6 +1080,55 @@ class TestSignalTick:
             take_profit_pips=None,
         )
 
+    @pytest.mark.parametrize(
+        ("stop_pips", "failsafe_pips", "units"),
+        [(9, 100, 3_000), (50, 150, 2_000)],
+        ids=["failsafe-floor", "failsafe-multiple"],
+    )
+    def test_min_hold_sizes_from_the_stop_sent_to_the_broker(
+        self, stop_pips, failsafe_pips, units
+    ):
+        now = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+        risk_pct = 0.003
+        balance = 10_001
+        strategy = _make_strategy(
+            signals=[0, 0, 1],
+            stop_pips=stop_pips,
+            target_pips=80,
+            min_hold_bars=3,
+            eval_mode="wick",
+            risk_pct=risk_pct,
+        )
+        client = MagicMock()
+        client.get_position.return_value = {"long_units": 0, "short_units": 0}
+        client.get_account_balance.return_value = {
+            "balance": balance,
+            "currency": "USD",
+        }
+        client.place_market_order.return_value = {
+            "trade_id": "min_hold_trade",
+            "fill_price": 1.1,
+            "units": units,
+        }
+
+        _signal_tick(
+            db=_make_db(),
+            run=_make_run(),
+            client=client,
+            strategy=strategy,
+            candle_fetch_fn=MagicMock(return_value=_mk_candles_df(3, now)),
+            instrument="EUR_USD",
+            granularity_seconds=60,
+            now_utc=now,
+        )
+
+        client.place_market_order.assert_called_once_with(
+            "EUR_USD", units, stop_loss_pips=failsafe_pips, take_profit_pips=None
+        )
+        order = client.place_market_order.call_args
+        loss_at_failsafe = abs(order.args[1]) * order.kwargs["stop_loss_pips"] * 0.0001
+        assert 0 <= balance * risk_pct - loss_at_failsafe < failsafe_pips * 0.0001
+
 
 class TestWickBrokerExitOrders:
     """AFX-106: wick-mode genomes rest the DSL's exact SL / TP at OANDA
