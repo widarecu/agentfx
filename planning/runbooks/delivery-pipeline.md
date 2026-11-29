@@ -74,9 +74,11 @@ When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash
 
 ## 5. CI
 
-`ci.yml` is the only PR gate. It runs Backend (unit + integration), Frontend, E2E (with the disposable `test` profile settings, never `dev` or `uat`) and the advisory Settings UI testing bar on every PR into `main`, docs-only included. `CI required` fails if any of them fails.
+`ci.yml` runs on every PR into `main` so `CI required` always reports. It checks the whole PR, not just the latest push. If every changed file matches `planning/**`, `**/*.md`, `LICENSE`, `.gitignore` or `portal/web/wireframes/**` and none is an input to the app, agents or tests, it skips Backend, Frontend and E2E. This means changes to Linear templates, agent instructions and skills, and runbooks read by the delivery tests still run the full suite.
 
-The OANDA practice key never reaches unreviewed PR code: on PRs, the tests that call OANDA's real API skip themselves. The same suite runs with the key on the `CI` push run after each merge to `main`.
+If any file is outside the docs-only path or the change check cannot decide, CI runs Backend (unit + integration), Frontend and E2E (with the disposable `test` profile, never `dev` or `uat`). `CI required` fails if any of those jobs fails or is skipped outside the docs-only path. The advisory Settings UI testing bar still runs on every PR.
+
+The OANDA practice key never reaches unreviewed PR code: on PRs, the tests that call OANDA's real API skip themselves. The same suite runs with the key on `CI` pushes to `main`, where the existing docs-only path filter still applies.
 
 **CI fails on your PR:** fix it on the same branch and push. Don't open a second PR. After three honest attempts, `afx block` with the failing output.
 

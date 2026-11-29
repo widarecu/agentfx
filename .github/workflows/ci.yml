@@ -1,11 +1,10 @@
 name: CI
 
 # Full PR gate for `main` (AFX-119): lint, backend unit and
-# integration, frontend unit, type check, build and E2E. Every job must
-# pass for `CI required` to go green.
+# integration, frontend unit, type check, build and E2E.
 #
-# PRs have NO paths-ignore: a skipped workflow never reports its checks,
-# so docs-only PRs would sit on "Expected" once these checks are required.
+# PRs have NO paths-ignore so `CI required` always reports. Only a confirmed
+# docs-only PR skips Backend, Frontend and E2E; otherwise the full suite runs.
 # Pushes to `main` keep paths-ignore; the PR already ran the suite.
 # Since the cutover (AFX-125) this is the only PR gate: agent PRs target
 # `main` directly and `pr-policy` enables their auto-merge.
@@ -30,11 +29,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify PR changes
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+
+    steps:
+      - name: Checkout PR history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check whether every changed file is documentation
+        id: classify
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          changed_files=$(mktemp)
+          trap 'rm -f "$changed_files"' EXIT
+          git diff --no-renames --name-only -z "$PR_BASE...$PR_HEAD" -- > "$changed_files"
+
+          docs_only=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              # Templates, agent guidance and files exercised as test inputs
+              # need the full suite even when they match a docs pattern.
+              config/*|src/*|scripts/*|tests/*|.claude/*|AGENTS.md|CLAUDE.md|README.md|\
+              planning/runbooks/branch-flow.md|planning/runbooks/cloud-agent-setup.md|\
+              planning/runbooks/delivery-pipeline.md|planning/runbooks/linear-operating-model.md|\
+              planning/runbooks/pe-managed-agents-setup.md)
+                docs_only=false
+                break
+                ;;
+              planning/*|*.md|LICENSE|.gitignore|portal/web/wireframes/*)
+                docs_only=true
+                ;;
+              *)
+                docs_only=false
+                break
+                ;;
+            esac
+          done < "$changed_files"
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
   # ---------------------------------------------------------------------------
   # Backend: lint → unit tests → integration tests
   # ---------------------------------------------------------------------------
   backend:
     name: Backend
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-latest
 
     services:
@@ -150,6 +199,8 @@ jobs:
   # ---------------------------------------------------------------------------
   frontend:
     name: Frontend
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     runs-on: ubuntu-latest
 
     defaults:
@@ -208,6 +259,8 @@ jobs:
   # ---------------------------------------------------------------------------
   e2e:
     name: E2E
+    needs: changes
+    if: ${{ !cancelled() && !(needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true') }}
     # Pinned: Playwright 1.57.0 ships deps for <= ubuntu 24.04 (see deploy.yml).
     runs-on: ubuntu-24.04
 
@@ -267,21 +320,28 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # Single required check for branch protection: green only when every
-  # job above passed (a skipped or failed job fails this one).
+  # Single required check for branch protection: accept skips only when
+  # the classifier succeeded and confirmed the PR is docs-only.
   # ---------------------------------------------------------------------------
   ci-required:
     name: CI required
     runs-on: ubuntu-latest
     if: always()
-    needs: [backend, frontend, e2e]
+    needs: [changes, backend, frontend, e2e]
 
     steps:
-      - name: All required jobs passed
+      - name: Check required suite results
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          DOCS_ONLY: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' }}
+          BACKEND: ${{ needs.backend.result }}
+          FRONTEND: ${{ needs.frontend.result }}
+          E2E: ${{ needs.e2e.result }}
         run: |
-          echo "job results: $RESULTS"
-          for r in $RESULTS; do
-            [ "$r" = "success" ] || { echo "::error ::a required job did not pass ($r)"; exit 1; }
+          expected="success"
+          if [ "$DOCS_ONLY" = "true" ]; then
+            expected="skipped"
+          fi
+          echo "job results: backend=$BACKEND frontend=$FRONTEND e2e=$E2E"
+          for r in "$BACKEND" "$FRONTEND" "$E2E"; do
+            [ "$r" = "$expected" ] || { echo "::error ::expected $expected, got $r"; exit 1; }
           done
