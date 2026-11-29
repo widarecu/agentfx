@@ -235,7 +235,7 @@ def list_ready_dispatch_candidates(limit: int) -> list[ReadyIssue]:
               attachments(first: 25) {
                 nodes { url }
               }
-              comments(last: 50) {
+              comments(last: 20) {
                 nodes { body createdAt user { name } }
               }
             }
