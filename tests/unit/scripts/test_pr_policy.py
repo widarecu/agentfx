@@ -624,6 +624,19 @@ class TestIndependentPipelineReview:
             monkeypatch.setenv("PR_POLICY_REVIEWER", "custom[bot]")
         assert _run(gh, lin, "--pr", "7", *args) == pp.EXIT_OK
 
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "src/agentfx/agents/fleet/llm.py",
+            "src/agentfx/agents/fleet/github_app.py",
+            "src/agentfx/api/models/pr_review_run.py",
+        ],
+    )
+    def test_reviewer_dependencies_require_independent_review(self, gh, lin, filename):
+        gh.set_files(7, [{"filename": filename}])
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review pending" in gh.last["description"]
+
     def test_non_pipeline_paths_do_not_require_review(self, gh, lin):
         gh.set_files(
             7,

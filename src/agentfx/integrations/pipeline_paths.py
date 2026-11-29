@@ -17,7 +17,10 @@ PIPELINE_PATHS = (
     "src/agentfx/integrations/github_refs.py",
     "src/agentfx/integrations/delivery_reconcile.py",
     "src/agentfx/integrations/pipeline_paths.py",
+    "src/agentfx/agents/fleet/github_app.py",
+    "src/agentfx/agents/fleet/llm.py",
     "src/agentfx/agents/fleet/pr_reviewer.py",
+    "src/agentfx/api/models/pr_review_run.py",
 )
 GITHUB_PR_FILE_LIMIT = 3000
 
