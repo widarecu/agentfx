@@ -1043,6 +1043,145 @@ class ManagedAgentsAdapter:
             reason="dispatched",
         )
 
+    def dispatch_ci_fix_successor(
+        self,
+        db: Session,
+        *,
+        parent_row: AgentWorkspaceRun,
+        ci_prompt: str,
+        now: datetime | None = None,
+    ) -> WorkspaceDispatchResult:
+        """Spawn a same-branch successor Managed Agents session when the
+        originating session can no longer be resumed to fix a failed
+        `CI required` check (AFX-183). Checks out `parent_row.agent_branch`
+        directly instead of `main` and inherits PR + Linear linkage."""
+        now = now or datetime.now(UTC)
+        branch = parent_row.agent_branch or ""
+        if not branch:
+            return WorkspaceDispatchResult(
+                accepted=False, reason="missing_agent_branch"
+            )
+        spec = WorkspaceTaskSpec(
+            pe_proposal_decision_key=f"{parent_row.pe_proposal_decision_key}:ci-fix:{parent_row.ci_fix_attempts}",
+            task_slug=f"{(parent_row.agent_branch or 'ci-fix').removeprefix('agent/')}-ci-fix-{parent_row.ci_fix_attempts}",
+            linear_issue_identifier=parent_row.linear_issue_identifier or "",
+            narrative=ci_prompt,
+            target_branch=branch,
+            trigger="ci_fix",
+            linear_agent_session_id=parent_row.linear_agent_session_id,
+            linear_webhook_delivery_id=parent_row.linear_webhook_delivery_id,
+        )
+        row = AgentWorkspaceRun(
+            pe_proposal_decision_key=spec.pe_proposal_decision_key,
+            linear_issue_identifier=parent_row.linear_issue_identifier,
+            adapter="managed_agents",
+            status=AgentWorkspaceRunStatus.PENDING,
+            target_branch=branch,
+            agent_branch=branch,
+            pr_url=parent_row.pr_url,
+            pr_number=parent_row.pr_number,
+            linear_agent_session_id=parent_row.linear_agent_session_id,
+            linear_webhook_delivery_id=parent_row.linear_webhook_delivery_id,
+            ci_fix_attempts=parent_row.ci_fix_attempts,
+            last_ci_failure_sha=parent_row.last_ci_failure_sha,
+            ci_watch_done=False,
+            created_at=now,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        result = self._dispatch_managed(db, row=row, spec=spec, now=now)
+        if row.status == AgentWorkspaceRunStatus.RUNNING:
+            parent_row.ci_watch_done = True
+            db.commit()
+        return result
+
+
+def resume_managed_session(
+    db: Session,
+    *,
+    row: AgentWorkspaceRun,
+    message: str,
+    now: datetime | None = None,
+    client: object | None = None,
+) -> tuple[bool, str]:
+    """Send a follow-up `user.message` event into an existing Managed
+    Agents session (used for Linear `prompted` replies and bounded CI
+    failure retries, AFX-183).
+
+    Checks that the session is neither archived nor terminated before
+    sending. Refreshes the vault GitHub App token when configured so a
+    session resuming after >1h still has valid git/gh auth. Never
+    silently starts a second session; returns `(False, reason)` when
+    the session cannot be resumed.
+    """
+    now = now or datetime.now(UTC)
+    if row.adapter != "managed_agents" or not row.provider_run_id:
+        return False, "not a managed_agents session with a provider id"
+
+    session_id = row.provider_run_id
+    if client is None:
+        client = _managed_client_or_none()
+    if client is None:
+        return False, "anthropic SDK not available"
+
+    try:
+        session = client.beta.sessions.retrieve(session_id=session_id)  # type: ignore[attr-defined]
+    except Exception as exc:
+        return False, f"sessions.retrieve failed ({type(exc).__name__})"
+
+    status = (getattr(session, "status", "") or "").lower()
+    archived_at = getattr(session, "archived_at", None)
+    if archived_at is not None:
+        return False, "session is already archived"
+    if status == _SESSION_TERMINAL_STATUS:
+        return False, "session is terminated"
+
+    # Best-effort GitHub App vault token refresh in case the session
+    # sat idle past the 1-hour installation token TTL.
+    if github_app.app_state() == "on":
+        vault_id = getattr(settings, "AGENT_PE_WORKSPACE_VAULT_ID", "") or ""
+        credential_id = (
+            getattr(settings, "AGENT_PE_GITHUB_VAULT_CREDENTIAL_ID", "") or ""
+        )
+        if vault_id and credential_id:
+            minted = github_app.mint_installation_token(
+                owner=_TARGET_OWNER, repo=_TARGET_REPO
+            )
+            if minted.ok and minted.token:
+                _update_vault_credential(
+                    client,
+                    vault_id,
+                    credential_id,
+                    {"type": "environment_variable", "secret_value": minted.token},
+                    what="GitHub token (gh)",
+                )
+
+    try:
+        client.beta.sessions.events.send(  # type: ignore[attr-defined]
+            session_id=session_id,
+            events=[
+                {
+                    "type": "user.message",
+                    "content": [{"type": "text", "text": message}],
+                }
+            ],
+        )
+    except Exception as exc:
+        return (
+            False,
+            _redact_secrets(
+                f"events.send failed ({type(exc).__name__}: {str(exc)[:200]})"
+            ),
+        )
+
+    row.status = AgentWorkspaceRunStatus.RUNNING
+    row.ended_at = None
+    row.elicitation_sent_at = None
+    row.started_at = now
+    db.commit()
+    return True, "resumed"
+
 
 # ─────────────────────────────────────────────────────────────────────
 # DevinWorkspaceAdapter — Cognition Labs backend (AFX-79)
@@ -1632,7 +1771,7 @@ def _reclaim_stuck_session(
     row.summary = ((row.summary or "") + "\n" + summary_line).strip()
     row.ended_at = now
 
-    if not row.linear_issue_identifier:
+    if not row.linear_issue_identifier and not row.linear_agent_session_id:
         return
     try:
         from agentfx.agents.fleet.linear_pe_queue import handle_stuck_session_failure
@@ -1641,9 +1780,32 @@ def _reclaim_stuck_session(
         body = _render_stuck_session_comment(
             row, reason=reason, now=now, escalate=escalate, cancelled=cancelled
         )
-        handle_stuck_session_failure(
-            row.linear_issue_identifier, comment_body=body, escalate=escalate
-        )
+        emitted = False
+        if row.linear_agent_session_id:
+            emitted, err = linear_agent_api.emit_error(
+                row.linear_agent_session_id, body
+            )
+            if not emitted:
+                logger.warning(
+                    "pe_workspace: emit_error failed on reclaim session=%s (%s) — "
+                    "falling back to ordinary PE comment",
+                    row.linear_agent_session_id,
+                    err,
+                )
+        if row.linear_issue_identifier:
+            if emitted:
+                handle_stuck_session_failure(
+                    row.linear_issue_identifier,
+                    comment_body=body,
+                    escalate=escalate,
+                    post_comment=False,
+                )
+            else:
+                handle_stuck_session_failure(
+                    row.linear_issue_identifier,
+                    comment_body=body,
+                    escalate=escalate,
+                )
     except Exception:
         logger.exception(
             "pe_workspace: Linear hygiene failed for row=%s issue=%s",
@@ -2042,6 +2204,31 @@ class BranchPr:
     reason: str = ""
 
 
+@dataclass(frozen=True)
+class PrCiStatus:
+    """What GitHub says about a PR's latest commit and its `CI required`
+    check (AFX-183).
+
+    `ci_state` is one of:
+    - `"pending"`: `CI required` has not completed yet on `head_sha`
+    - `"passed"`: `CI required` completed with success/neutral/skipped
+    - `"failed"`: `CI required` completed with failure/timed_out/cancelled/...
+    - `"closed"`: PR is already closed or merged
+    """
+
+    ok: bool
+    ci_state: str = "pending"
+    head_sha: str = ""
+    pr_url: str = ""
+    failed_checks: tuple[dict[str, str], ...] = ()
+    reason: str = ""
+
+
+_CI_REQUIRED_CHECK_NAME = "CI required"
+_CI_PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+_CI_WATCH_MAX_AGE_HOURS = 24
+
+
 class BranchPrFinder:
     """Asks GitHub whether a session opened a PR from its branch.
 
@@ -2117,6 +2304,130 @@ class BranchPrFinder:
             return BranchPr(ok=True)
         newest = max(pulls, key=lambda p: p.get("number") or 0)
         return BranchPr(ok=True, url=newest["html_url"])
+
+    def inspect_pr_ci(self, pr_number: int) -> PrCiStatus:
+        """Inspect a PR's open/closed state and the `CI required` check
+        on its latest commit SHA. Never raises."""
+        token = self._get_token()
+        if not token:
+            return PrCiStatus(ok=False, reason=self._token_error)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        try:
+            pr_resp = requests.get(
+                f"{_GITHUB_API_ROOT}/repos/{_TARGET_OWNER}/{_TARGET_REPO}/pulls/{pr_number}",
+                headers=headers,
+                timeout=_GITHUB_HTTP_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            return PrCiStatus(
+                ok=False,
+                reason=f"GitHub PR fetch failed: {type(exc).__name__}",
+            )
+        if pr_resp.status_code != 200:
+            return PrCiStatus(
+                ok=False, reason=f"GitHub PR fetch HTTP {pr_resp.status_code}"
+            )
+        try:
+            pr_data = pr_resp.json()
+        except ValueError:
+            return PrCiStatus(ok=False, reason="GitHub PR response not JSON")
+        if not isinstance(pr_data, dict):
+            return PrCiStatus(ok=False, reason="GitHub PR payload malformed")
+
+        pr_url = pr_data.get("html_url") or ""
+        head = pr_data.get("head") or {}
+        head_sha = head.get("sha") if isinstance(head, dict) else ""
+        if pr_data.get("state") != "open" or pr_data.get("merged"):
+            return PrCiStatus(
+                ok=True, ci_state="closed", head_sha=head_sha or "", pr_url=pr_url
+            )
+        if not head_sha:
+            return PrCiStatus(ok=False, reason="GitHub PR missing head.sha")
+
+        try:
+            checks_resp = requests.get(
+                f"{_GITHUB_API_ROOT}/repos/{_TARGET_OWNER}/{_TARGET_REPO}/commits/{head_sha}/check-runs",
+                params={"per_page": 100},
+                headers=headers,
+                timeout=_GITHUB_HTTP_TIMEOUT_SECONDS,
+            )
+        except requests.RequestException as exc:
+            return PrCiStatus(
+                ok=False,
+                reason=f"GitHub check-runs fetch failed: {type(exc).__name__}",
+            )
+        if checks_resp.status_code != 200:
+            return PrCiStatus(
+                ok=False,
+                reason=f"GitHub check-runs HTTP {checks_resp.status_code}",
+            )
+        try:
+            checks_data = checks_resp.json()
+        except ValueError:
+            return PrCiStatus(ok=False, reason="GitHub check-runs not JSON")
+
+        runs = checks_data.get("check_runs") if isinstance(checks_data, dict) else None
+        if not isinstance(runs, list):
+            return PrCiStatus(
+                ok=True, ci_state="pending", head_sha=head_sha, pr_url=pr_url
+            )
+
+        ci_req = [
+            r
+            for r in runs
+            if isinstance(r, dict) and r.get("name") == _CI_REQUIRED_CHECK_NAME
+        ]
+        if not ci_req:
+            return PrCiStatus(
+                ok=True, ci_state="pending", head_sha=head_sha, pr_url=pr_url
+            )
+        latest = max(ci_req, key=lambda r: r.get("id") or 0)
+        if latest.get("status") != "completed":
+            return PrCiStatus(
+                ok=True, ci_state="pending", head_sha=head_sha, pr_url=pr_url
+            )
+        conclusion = (latest.get("conclusion") or "").lower()
+        if conclusion in _CI_PASS_CONCLUSIONS:
+            return PrCiStatus(
+                ok=True, ci_state="passed", head_sha=head_sha, pr_url=pr_url
+            )
+
+        # Collect details from every failed check run on this SHA so the
+        # session sees the exact failing job + output excerpt.
+        failed_checks: list[dict[str, str]] = []
+        for r in runs:
+            if not isinstance(r, dict):
+                continue
+            if r.get("status") != "completed":
+                continue
+            c = (r.get("conclusion") or "").lower()
+            if not c or c in _CI_PASS_CONCLUSIONS:
+                continue
+            out = r.get("output") if isinstance(r.get("output"), dict) else {}
+            snippet_parts = [
+                str(out.get(k) or "").strip()
+                for k in ("title", "summary", "text")
+                if out.get(k)
+            ]
+            failed_checks.append(
+                {
+                    "name": str(r.get("name") or "unknown"),
+                    "conclusion": c,
+                    "url": str(r.get("html_url") or ""),
+                    "output": "\n".join(snippet_parts)[:1200],
+                }
+            )
+        return PrCiStatus(
+            ok=True,
+            ci_state="failed",
+            head_sha=head_sha,
+            pr_url=pr_url,
+            failed_checks=tuple(failed_checks),
+        )
 
 
 def _archive_managed_session(client: object, session_id: str) -> bool:
@@ -2199,6 +2510,148 @@ def _render_outcome_comment(
     return _redact_secrets("\n".join(lines))
 
 
+def _file_followups_safe(
+    final_message: str, *, source_issue: str, now: datetime
+) -> list[str]:
+    """File any `## Follow-up findings` from the session's final message
+    into Linear Triage as the PE app (AFX-183). Returns the identifiers
+    of newly created issues. Never raises."""
+    if not final_message or "follow" not in final_message.lower():
+        return []
+    try:
+        from agentfx.integrations.linear_client import file_followup_findings
+
+        results = file_followup_findings(
+            final_message, source_issue=source_issue, now=now
+        )
+        return [r.identifier for r in results if r.action == "created" and r.identifier]
+    except Exception:
+        logger.exception(
+            "pe_workspace: follow-up finding filing failed source=%s", source_issue
+        )
+        return []
+
+
+def _render_pr_opened_response(
+    row: AgentWorkspaceRun,
+    *,
+    pr_url: str,
+    final_message: str,
+    filed_followups: list[str],
+) -> str:
+    """Build the closing `response` activity body for a PR-opened run."""
+    lines = [f"**PR opened:** {pr_url}"]
+    msg = (final_message or "").strip()
+    if msg:
+        if len(msg) > _COMMENT_MESSAGE_LIMIT:
+            msg = msg[:_COMMENT_MESSAGE_LIMIT].rstrip() + " [trimmed]"
+        lines += ["", msg]
+    if filed_followups:
+        lines += [
+            "",
+            "Filed follow-up findings into Triage: " + ", ".join(filed_followups) + ".",
+        ]
+    lines += [
+        "",
+        f"Session: `{row.provider_run_id or '(none)'}` (`{row.agent_branch or ''}`)",
+    ]
+    return _redact_secrets("\n".join(lines))
+
+
+def _report_pr_opened_to_linear(
+    row: AgentWorkspaceRun,
+    *,
+    pr_url: str,
+    final_message: str,
+    now: datetime,
+) -> None:
+    """Emit the closing `response` activity (or one fallback PE comment)
+    for a PR-opened run and file any follow-up findings (AFX-183)."""
+    filed = _file_followups_safe(
+        final_message,
+        source_issue=row.linear_issue_identifier or "",
+        now=now,
+    )
+    body = _render_pr_opened_response(
+        row, pr_url=pr_url, final_message=final_message, filed_followups=filed
+    )
+    emitted = False
+    if row.linear_agent_session_id:
+        pr_label = f"PR #{row.pr_number}" if row.pr_number else "Pull Request"
+        linear_agent_api.update_agent_session_urls(
+            row.linear_agent_session_id,
+            added_external_urls=[{"label": pr_label, "url": pr_url}],
+        )
+        emitted, err = linear_agent_api.emit_response(row.linear_agent_session_id, body)
+        if not emitted:
+            logger.warning(
+                "pe_workspace: emit_response failed for PR_OPEN session=%s (%s) — "
+                "falling back to ordinary PE comment",
+                row.linear_agent_session_id,
+                err,
+            )
+    if not emitted and row.linear_issue_identifier:
+        try:
+            from agentfx.agents.fleet.linear_pe_queue import (
+                _comment,
+                _linear_enabled,
+                _pe_client,
+                _resolve_issue_uuid,
+            )
+
+            ok, _ = _linear_enabled()
+            if ok:
+                client = _pe_client()
+                if client is not None:
+                    issue_uuid = _resolve_issue_uuid(
+                        client, row.linear_issue_identifier
+                    )
+                    if issue_uuid:
+                        _comment(client, issue_id=issue_uuid, body=body)
+        except Exception:
+            logger.exception(
+                "pe_workspace: fallback PE comment failed for PR_OPEN row=%s",
+                row.id,
+            )
+
+
+def _emit_waiting_elicitation(
+    row: AgentWorkspaceRun, outcome: SessionOutcome, *, now: datetime
+) -> None:
+    """Emit ONE `elicitation` activity when a Managed Agents session
+    pauses for Wilson's input (`WAITING`). Falls back to `needs-wilson`
+    + comment if Linear activity delivery fails or no session ID exists."""
+    if row.elicitation_sent_at is not None:
+        return
+    msg = (outcome.final_message or "").strip()
+    if msg:
+        if len(msg) > _COMMENT_MESSAGE_LIMIT:
+            msg = msg[:_COMMENT_MESSAGE_LIMIT].rstrip() + " [trimmed]"
+        body = _redact_secrets(msg)
+    else:
+        body = (
+            "The PE session is waiting for your input before it can continue. "
+            "Reply in this thread to resume the session."
+        )
+    emitted = False
+    if row.linear_agent_session_id:
+        emitted, err = linear_agent_api.emit_elicitation(
+            row.linear_agent_session_id, body
+        )
+        if not emitted:
+            logger.warning(
+                "pe_workspace: emit_elicitation failed session=%s (%s) — "
+                "falling back to ordinary PE comment",
+                row.linear_agent_session_id,
+                err,
+            )
+    if not emitted and row.linear_issue_identifier:
+        from agentfx.agents.fleet.linear_pe_queue import add_needs_wilson_label
+
+        add_needs_wilson_label(row.linear_issue_identifier, comment_body=body)
+    row.elicitation_sent_at = now
+
+
 def _close_run_from_outcome(
     row: AgentWorkspaceRun,
     outcome: SessionOutcome,
@@ -2207,13 +2660,15 @@ def _close_run_from_outcome(
     now: datetime,
 ) -> str:
     """Close a run whose session reported COMPLETED_NO_PR or FAILED:
-    record it on the row, post the one ticket comment and add
-    `needs-wilson` (the same Linear hygiene the reclaim path uses, so the
-    ticket stays In Progress). Returns "completed_no_pr" or "failed".
+    record it on the row, emit the closing Linear agent activity
+    (`response` or `error`, falling back to one PE comment if delivery
+    fails or no agent session exists), file any follow-up findings, and
+    add `needs-wilson`. Returns "completed_no_pr" or "failed".
     Never raises; caller commits."""
     from agentfx.agents.fleet.linear_pe_queue import handle_stuck_session_failure
 
     tests_failed = False
+    filed_followups: list[str] = []
     if outcome.kind == SessionOutcomeKind.COMPLETED_NO_PR:
         lower = events_text.lower()
         tests_failed = any(pat in lower for pat in _TESTS_FAILED_PATTERNS)
@@ -2227,6 +2682,11 @@ def _close_run_from_outcome(
             f"{outcome.final_message or '(no final message)'}"
         )[:4000]
         result = "completed_no_pr"
+        filed_followups = _file_followups_safe(
+            outcome.final_message,
+            source_issue=row.linear_issue_identifier or "",
+            now=now,
+        )
     else:
         row.status = AgentWorkspaceRunStatus.WORKSPACE_FAILED
         prefix = (
@@ -2247,16 +2707,49 @@ def _close_run_from_outcome(
             row.provider_run_id,
             pause_until,
         )
-    if not row.linear_issue_identifier:
+    if not row.linear_issue_identifier and not row.linear_agent_session_id:
         return result
     try:
-        handle_stuck_session_failure(
-            row.linear_issue_identifier,
-            comment_body=_render_outcome_comment(
-                row, outcome, tests_failed=tests_failed, pause_until=pause_until
-            ),
-            escalate=False,
+        body = _render_outcome_comment(
+            row, outcome, tests_failed=tests_failed, pause_until=pause_until
         )
+        if filed_followups:
+            body += (
+                "\n\nFiled follow-up findings into Triage: "
+                + ", ".join(filed_followups)
+                + "."
+            )
+        emitted = False
+        if row.linear_agent_session_id:
+            if outcome.kind == SessionOutcomeKind.COMPLETED_NO_PR:
+                emitted, err = linear_agent_api.emit_response(
+                    row.linear_agent_session_id, body
+                )
+            else:
+                emitted, err = linear_agent_api.emit_error(
+                    row.linear_agent_session_id, body
+                )
+            if not emitted:
+                logger.warning(
+                    "pe_workspace: closing activity failed session=%s (%s) — "
+                    "falling back to ordinary PE comment",
+                    row.linear_agent_session_id,
+                    err,
+                )
+        if row.linear_issue_identifier:
+            if emitted:
+                handle_stuck_session_failure(
+                    row.linear_issue_identifier,
+                    comment_body=body,
+                    escalate=False,
+                    post_comment=False,
+                )
+            else:
+                handle_stuck_session_failure(
+                    row.linear_issue_identifier,
+                    comment_body=body,
+                    escalate=False,
+                )
     except Exception:
         logger.exception(
             "pe_workspace: Linear hygiene failed for row=%s issue=%s",
@@ -2322,6 +2815,8 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
         return counts
 
     if not rows:
+        ci_counts = poll_open_pr_ci(db, now=now)
+        counts.update(ci_counts)
         return counts
 
     devin_rows = [r for r in rows if r.adapter == "devin"]
@@ -2358,6 +2853,8 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
             db.commit()
         except Exception:
             logger.exception("pe_workspace[poll]: commit failed (devin-only)")
+        ci_counts = poll_open_pr_ci(db, now=now)
+        counts.update(ci_counts)
         return counts
 
     import anthropic as anth
@@ -2365,6 +2862,7 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
     client = anth.Anthropic(max_retries=2)
 
     pr_finder = BranchPrFinder()  # one token per poll, not per session
+    just_opened_ids: set[str] = set()
     for row in managed_rows:
         counts["checked"] += 1
         session_id = row.provider_run_id or ""
@@ -2394,6 +2892,14 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
             outcome = decide_session_outcome(events, status)
 
         if outcome.kind in (SessionOutcomeKind.WORKING, SessionOutcomeKind.WAITING):
+            # AFX-183: When the session pauses waiting for Wilson's input,
+            # emit ONE `elicitation` activity (or fallback comment) and
+            # leave the session unarchived so `prompted` can resume it.
+            if outcome.kind == SessionOutcomeKind.WAITING:
+                _emit_waiting_elicitation(row, outcome, now=now)
+            elif row.elicitation_sent_at is not None:
+                row.elicitation_sent_at = None
+
             # Still working, or waiting on input: leave the row open. The
             # per-session cost cap and the 4h sweeper still apply.
             cap = _max_tokens_per_session()
@@ -2434,9 +2940,16 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
             outcome = decide_session_outcome(events, status, pr_url=found.url)
 
         events_text = _events_to_text(events)
-        if status != _SESSION_TERMINAL_STATUS or outcome.kind in (
-            SessionOutcomeKind.COMPLETED_NO_PR,
-            SessionOutcomeKind.FAILED,
+        # AFX-183: Keep PR_OPENED sessions unarchived while CI is still
+        # being watched so a failed `CI required` check can resume the
+        # same session. Archive immediately for non-PR terminal outcomes.
+        if outcome.kind != SessionOutcomeKind.PR_OPENED and (
+            status != _SESSION_TERMINAL_STATUS
+            or outcome.kind
+            in (
+                SessionOutcomeKind.COMPLETED_NO_PR,
+                SessionOutcomeKind.FAILED,
+            )
         ):
             _archive_managed_session(client, session_id)
 
@@ -2500,6 +3013,17 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
             if m:
                 row.pr_number = int(m.group(1))
             counts["pr_open"] += 1
+            if row.id:
+                just_opened_ids.add(row.id)
+            # AFX-183: Emit the closing `response` activity (with PR link
+            # + summary) and file any follow-up findings from the session's
+            # final message.
+            _report_pr_opened_to_linear(
+                row,
+                pr_url=pr_url,
+                final_message=outcome.final_message,
+                now=now,
+            )
             # 2026-11-01 Linear-driven handoff: if the PR title
             # starts with `[NEEDS DESIGN]`, the session is kicking
             # back a design question. Flag the Linear issue so
@@ -2509,8 +3033,18 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
                 _flag_needs_design_on_linear(row, pr_url)
         elif target_status == AgentWorkspaceRunStatus.TESTS_FAILED:
             counts["tests_failed"] += 1
+            _report_terminated_failure_to_linear(
+                row,
+                reason="the session terminated after reporting failing tests",
+                final_message=outcome.final_message,
+            )
         else:
             counts["failed"] += 1
+            _report_terminated_failure_to_linear(
+                row,
+                reason="the session terminated without opening a PR",
+                final_message=outcome.final_message,
+            )
 
     try:
         db.commit()
@@ -2518,6 +3052,324 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
         logger.exception("pe_workspace[poll]: commit failed")
         return counts
 
+    ci_counts = poll_open_pr_ci(
+        db,
+        now=now,
+        client=client,
+        pr_finder=pr_finder,
+        skip_row_ids=just_opened_ids,
+    )
+    counts.update(ci_counts)
+    return counts
+
+
+def _report_terminated_failure_to_linear(
+    row: AgentWorkspaceRun, *, reason: str, final_message: str
+) -> None:
+    """Emit a closing `error` activity (or one fallback PE comment) when
+    a session terminated without a PR and without a structured
+    `session.error` event (AFX-183)."""
+    if not row.linear_agent_session_id and not row.linear_issue_identifier:
+        return
+    body = _redact_secrets(
+        f"**PE session failed.**\n\nReason: {reason}.\n\n"
+        + (
+            f"Final message:\n\n{final_message.strip()[:_COMMENT_MESSAGE_LIMIT]}\n\n"
+            if final_message and final_message.strip()
+            else ""
+        )
+        + f"Session: `{row.provider_run_id or '(none)'}` ({row.adapter})"
+    )
+    emitted = False
+    if row.linear_agent_session_id:
+        emitted, err = linear_agent_api.emit_error(row.linear_agent_session_id, body)
+        if not emitted:
+            logger.warning(
+                "pe_workspace: emit_error failed on terminated session=%s (%s) — "
+                "falling back to ordinary PE comment",
+                row.linear_agent_session_id,
+                err,
+            )
+    if row.linear_issue_identifier:
+        from agentfx.agents.fleet.linear_pe_queue import handle_stuck_session_failure
+
+        if emitted:
+            handle_stuck_session_failure(
+                row.linear_issue_identifier,
+                comment_body=body,
+                escalate=False,
+                post_comment=False,
+            )
+        else:
+            handle_stuck_session_failure(
+                row.linear_issue_identifier,
+                comment_body=body,
+                escalate=False,
+            )
+
+
+def _render_ci_failure_prompt(
+    row: AgentWorkspaceRun,
+    ci_status: PrCiStatus,
+    *,
+    attempt: int,
+    max_attempts: int,
+) -> str:
+    """Prompt sent back to the PE session (or a same-branch successor)
+    when `CI required` fails on its PR's latest commit (AFX-183)."""
+    short_sha = (ci_status.head_sha or "")[:10]
+    lines = [
+        f"`CI required` failed on your PR {row.pr_url or ci_status.pr_url} "
+        f"(branch `{row.agent_branch}`, commit `{short_sha}`, "
+        f"fix attempt {attempt}/{max_attempts}).",
+        "",
+        "Failing checks:",
+    ]
+    for chk in ci_status.failed_checks[:6]:
+        header = f"- **{chk['name']}** ({chk['conclusion']})"
+        if chk.get("url"):
+            header += f" — {chk['url']}"
+        lines.append(header)
+        if chk.get("output"):
+            lines.append(f"  ```\n  {chk['output'][:600]}\n  ```")
+    lines += [
+        "",
+        "Please fix the failure on this same branch (`"
+        f"{row.agent_branch}`), verify locally with `make lint` and "
+        "`make test-unit`, and push a new commit to the existing PR. "
+        "Do NOT open a second PR.",
+    ]
+    return _redact_secrets("\n".join(lines))
+
+
+def _render_ci_exhausted_error(
+    row: AgentWorkspaceRun,
+    ci_status: PrCiStatus,
+    *,
+    max_attempts: int,
+) -> str:
+    """Plain-language escalation posted when `CI required` still fails
+    after all configured fix attempts (AFX-183)."""
+    short_sha = (ci_status.head_sha or "")[:10]
+    lines = [
+        f"**CI failed after {row.ci_fix_attempts}/{max_attempts} fix attempts — "
+        "blocked on Wilson.**",
+        "",
+        f"PR: {row.pr_url or ci_status.pr_url} (commit `{short_sha}`)",
+        "",
+        "Failing checks:",
+    ]
+    for chk in ci_status.failed_checks[:6]:
+        entry = f"- **{chk['name']}** ({chk['conclusion']})"
+        if chk.get("url"):
+            entry += f" — {chk['url']}"
+        lines.append(entry)
+        if chk.get("output"):
+            lines.append(f"  > {chk['output'][:400]}")
+    lines += [
+        "",
+        "Labelled `needs-wilson`. No further automated CI fix attempts will be "
+        "started for this PR.",
+    ]
+    return _redact_secrets("\n".join(lines))
+
+
+def poll_open_pr_ci(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    client: object | None = None,
+    pr_finder: BranchPrFinder | None = None,
+    skip_row_ids: set[str] | None = None,
+) -> dict[str, int]:
+    """Watch open PE-authored PRs for `CI required` results (AFX-183).
+
+    - Passed / closed PR -> mark `ci_watch_done=True`, archive the
+      Managed Agents session.
+    - Failed `CI required` on a new head SHA:
+      - If `ci_fix_attempts < AGENT_PE_MAX_CI_FIX_ATTEMPTS`: increment
+        attempts and send the failing check output to the originating
+        session via `resume_managed_session`, or spawn a same-branch
+        successor if the original session is no longer resumable.
+      - Otherwise: mark `ci_watch_done=True`, archive the session, emit
+        an `error` activity (or fallback PE comment), and add
+        `needs-wilson` so it never loops indefinitely.
+
+    Never raises.
+    """
+    now = now or datetime.now(UTC)
+    counts = {
+        "ci_checked": 0,
+        "ci_passed": 0,
+        "ci_retried": 0,
+        "ci_exhausted": 0,
+    }
+    try:
+        rows = (
+            db.query(AgentWorkspaceRun)
+            .filter(AgentWorkspaceRun.adapter == "managed_agents")
+            .filter(AgentWorkspaceRun.status == AgentWorkspaceRunStatus.PR_OPEN)
+            .filter(AgentWorkspaceRun.ci_watch_done.is_(False))
+            .filter(AgentWorkspaceRun.pr_number.isnot(None))
+            .all()
+        )
+    except Exception:
+        logger.exception("pe_workspace[ci-watch]: row scan failed")
+        return counts
+
+    if not rows:
+        return counts
+
+    age_cutoff = now - timedelta(hours=_CI_WATCH_MAX_AGE_HOURS)
+    max_attempts = max(
+        1, int(getattr(settings, "AGENT_PE_MAX_CI_FIX_ATTEMPTS", 3) or 3)
+    )
+    finder = pr_finder or BranchPrFinder()
+    managed_client = client
+
+    def _get_client() -> object | None:
+        nonlocal managed_client
+        if managed_client is None:
+            managed_client = _managed_client_or_none()
+        return managed_client
+
+    for row in rows:
+        if skip_row_ids and row.id in skip_row_ids:
+            continue
+        counts["ci_checked"] += 1
+        created = row.created_at
+        if created is not None:
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+            if created < age_cutoff:
+                row.ci_watch_done = True
+                if row.provider_run_id:
+                    c = _get_client()
+                    if c is not None:
+                        _archive_managed_session(c, row.provider_run_id)
+                continue
+
+        ci = finder.inspect_pr_ci(int(row.pr_number))
+        if not ci.ok or ci.ci_state == "pending":
+            continue
+
+        if ci.ci_state in ("passed", "closed"):
+            row.ci_watch_done = True
+            if row.provider_run_id:
+                c = _get_client()
+                if c is not None:
+                    _archive_managed_session(c, row.provider_run_id)
+            if ci.ci_state == "passed":
+                counts["ci_passed"] += 1
+                if row.linear_agent_session_id and row.ci_fix_attempts > 0:
+                    linear_agent_api.emit_response(
+                        row.linear_agent_session_id,
+                        f"`CI required` is now green on {row.pr_url or ci.pr_url}.",
+                    )
+            continue
+
+        # ci.ci_state == "failed"
+        if ci.head_sha and row.last_ci_failure_sha == ci.head_sha:
+            continue
+        row.last_ci_failure_sha = ci.head_sha or None
+
+        if row.ci_fix_attempts >= max_attempts:
+            row.ci_watch_done = True
+            if row.provider_run_id:
+                c = _get_client()
+                if c is not None:
+                    _archive_managed_session(c, row.provider_run_id)
+            body = _render_ci_exhausted_error(row, ci, max_attempts=max_attempts)
+            emitted = False
+            if row.linear_agent_session_id:
+                emitted, _ = linear_agent_api.emit_error(
+                    row.linear_agent_session_id, body
+                )
+            if row.linear_issue_identifier:
+                from agentfx.agents.fleet.linear_pe_queue import (
+                    add_needs_wilson_label,
+                )
+
+                add_needs_wilson_label(
+                    row.linear_issue_identifier,
+                    comment_body=None if emitted else body,
+                )
+            counts["ci_exhausted"] += 1
+            continue
+
+        row.ci_fix_attempts += 1
+        attempt = row.ci_fix_attempts
+        ci_prompt = _render_ci_failure_prompt(
+            row, ci, attempt=attempt, max_attempts=max_attempts
+        )
+        c = _get_client()
+        ok, reason = resume_managed_session(
+            db, row=row, message=ci_prompt, now=now, client=c
+        )
+        if ok:
+            counts["ci_retried"] += 1
+            if row.linear_agent_session_id:
+                linear_agent_api.emit_thought(
+                    row.linear_agent_session_id,
+                    f"`CI required` failed on `{(ci.head_sha or '')[:10]}` — "
+                    f"sent failing check output back to session "
+                    f"`{row.provider_run_id}` (attempt {attempt}/{max_attempts}).",
+                )
+            continue
+
+        # Originating session could not be resumed — spawn a same-branch
+        # successor session so the PR still gets its bounded CI fix.
+        logger.info(
+            "pe_workspace[ci-watch]: session=%s not resumable (%s); "
+            "spawning same-branch successor for PR #%s",
+            row.provider_run_id,
+            reason,
+            row.pr_number,
+        )
+        succ = ManagedAgentsAdapter().dispatch_ci_fix_successor(
+            db, parent_row=row, ci_prompt=ci_prompt, now=now
+        )
+        if succ.accepted and succ.provider_run_id:
+            counts["ci_retried"] += 1
+            if row.linear_agent_session_id:
+                linear_agent_api.update_agent_session_urls(
+                    row.linear_agent_session_id,
+                    added_external_urls=[
+                        {
+                            "label": f"CI fix session ({attempt}/{max_attempts})",
+                            "url": linear_agent_api.managed_session_url(
+                                succ.provider_run_id
+                            ),
+                        }
+                    ],
+                )
+                linear_agent_api.emit_thought(
+                    row.linear_agent_session_id,
+                    f"`CI required` failed on `{(ci.head_sha or '')[:10]}` — "
+                    f"started same-branch successor session "
+                    f"`{succ.provider_run_id}` (attempt {attempt}/{max_attempts}).",
+                )
+            continue
+
+        # Successor dispatch also failed — block on Wilson, never loop.
+        row.ci_watch_done = True
+        body = _render_ci_exhausted_error(row, ci, max_attempts=max_attempts)
+        emitted = False
+        if row.linear_agent_session_id:
+            emitted, _ = linear_agent_api.emit_error(row.linear_agent_session_id, body)
+        if row.linear_issue_identifier:
+            from agentfx.agents.fleet.linear_pe_queue import add_needs_wilson_label
+
+            add_needs_wilson_label(
+                row.linear_issue_identifier,
+                comment_body=None if emitted else body,
+            )
+        counts["ci_exhausted"] += 1
+
+    try:
+        db.commit()
+    except Exception:
+        logger.exception("pe_workspace[ci-watch]: commit failed")
     return counts
 
 
@@ -2726,4 +3578,7 @@ __all__ = [
     "resolve_adapter",
     "sweep_stuck_runs",
     "poll_running_dispatches",
+    "poll_open_pr_ci",
+    "resume_managed_session",
+    "PrCiStatus",
 ]

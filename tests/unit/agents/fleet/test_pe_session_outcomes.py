@@ -466,7 +466,9 @@ class TestPollClosesOnFinalOutcome:
         assert row.status == AgentWorkspaceRunStatus.PR_OPEN
         assert row.pr_url == PR and row.pr_number == 321  # newest
         assert calls == []  # the PR is the report; no needs-wilson comment
-        client.beta.sessions.archive.assert_called_once()
+        # AFX-183: PR_OPEN sessions stay unarchived while `CI required` is
+        # watched so a CI failure can resume the same session.
+        client.beta.sessions.archive.assert_not_called()
 
     def test_cited_pr_in_final_message_is_not_a_pr_opened(self, db, monkeypatch, gh):
         _seed(db)

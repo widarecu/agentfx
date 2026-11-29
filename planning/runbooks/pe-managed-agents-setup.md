@@ -11,7 +11,7 @@ The backend refers to the agent by ID (`AGENT_PE_WORKSPACE_AGENT_ID`, plus `..._
 - **name:** `agentfx-fleet-pe`
 - **model:** `claude-opus-5-5`, effort `high`, speed `standard`
 - **tools:** `agent_toolset_20260401` (permission `auto`), with `web_fetch` and `web_search` disabled
-- **MCP servers:** `linear` (`https://mcp.linear.app/mcp`) and `github` (`https://api.githubcopilot.com/mcp/`) with every tool enabled, permission `auto`. `railway` (`https://mcp.railway.com/`) is read-only: default disabled, with only these nine tools enabled (permission `always_allow`): `get-logs`, `list-deployments`, `get-status`, `get-deployment-diagnosis`, `environment-status`, `describe-service`, `list-services`, `list-projects`, `get-service-metrics`. To give the agent another Railway tool, enable it by name; never switch the default back on
+- **MCP servers:** `linear` (`https://mcp.linear.app/mcp`) — **read-only** (AFX-183: disable all write tools or remove the connector; all Linear writes now go through the backend as AgentFX Platform Engineer; read tools may stay enabled so the agent can inspect related issues). `github` (`https://api.githubcopilot.com/mcp/`) with every tool enabled, permission `auto`. `railway` (`https://mcp.railway.com/`) is read-only: default disabled, with only these nine tools enabled (permission `always_allow`): `get-logs`, `list-deployments`, `get-status`, `get-deployment-diagnosis`, `environment-status`, `describe-service`, `list-services`, `list-projects`, `get-service-metrics`. To give the agent another Railway tool, enable it by name; never switch the default back on
 - **multi-agent:** advisor, subagents and workflows all disabled
 - **skills:** none
 
@@ -73,11 +73,17 @@ HARD RULES:
    "Fixes/Closes/Resolves" (closes) or "Part of/Related to/Refs"
    (links), so mention other issues only without those words.
 
-8. Linear: you may read any AFX issue for context. File follow-up
-   issues only into Triage, following
-   `.claude/skills/file-issue/SKILL.md`: search for duplicates first,
-   at most 5 new issues per day. Never set priority, never move an
-   issue out of Triage, never edit the scope of an approved issue.
+8. Linear: READ-ONLY. You may read AFX issues for context, but NEVER
+   post comments, change statuses, or create Linear issues yourself.
+   The backend reports your final message into the ticket's Linear
+   agent session as AgentFX Platform Engineer. Put your conclusion
+   clearly in your final message. If you discover out-of-scope
+   follow-up findings, list them at the end of your final message
+   under a `## Follow-up findings` heading with `- **Title:** ...`,
+   `- **Type:** Bug|Improvement|Test gap|Chore`, `- **Area:** ...`,
+   `- **Risk:** Normal|Money-path`, and `- **Details:** ...` bullets;
+   the backend files them into Triage as the PE (with duplicate
+   detection and the daily cap).
 
 9. Railway is READ-ONLY: logs and deployment status. Never deploy,
    redeploy, restart, or change variables, settings, domains or
@@ -110,12 +116,12 @@ Every 10 minutes the backend reads each running session's status and its newest 
 
 | What the session reports | Outcome | What the backend does |
 |---|---|---|
-| The session has settled (idle, or terminated) and GitHub has a pull request whose head is the run's branch (`agent_branch`) | PR opened | Row `pr_open` with GitHub's link, session archived |
-| `session.status_idle`, stop reason `end_turn`, no PR | Completed without a PR | Row `completed_no_pr` (not a failure; `tests_failed` if the final message says tests still fail), summary starting `[session-outcome] completed_without_pr`; session archived; one comment on the ticket with the session's final message (trimmed, secrets removed); ticket stays In Progress with `needs-wilson` |
-| `session.error` with retry status `terminal` or `exhausted`, or idle with `retries_exhausted` | Failed | Row `workspace_failed` with summary starting `[session-outcome] failed <error type>`; session archived; one comment with the reason in plain words; In Progress with `needs-wilson` |
-| Idle with `requires_action` | Waiting | Row stays `running` (nothing surfaces it yet; AFX-183) |
-| Running, rescheduled, an error still `retrying`, or anything the backend does not recognise | Still working | Row stays `running`; the 4-hour sweeper reclaims it if it never settles |
-| Status `terminated` with no error | Ended without saying why | Classified from the final text, as before AFX-182 |
+| The session has settled (idle, or terminated) and GitHub has a pull request whose head is the run's branch (`agent_branch`) | PR opened | Row `pr_open` with GitHub's link; closing `response` activity with PR link + summary (and follow-up findings filed into Triage); session stays unarchived while `CI required` is watched, then archived once CI passes, the PR closes, or fix attempts exhaust |
+| `session.status_idle`, stop reason `end_turn`, no PR | Completed without a PR | Row `completed_no_pr` (not a failure; `tests_failed` if the final message says tests still fail), summary starting `[session-outcome] completed_without_pr`; session archived; closing `response` activity (or one fallback PE comment if activity delivery fails) with the final message (trimmed, secrets removed); follow-up findings filed into Triage; ticket stays In Progress with `needs-wilson` |
+| `session.error` with retry status `terminal` or `exhausted`, or idle with `retries_exhausted` | Failed | Row `workspace_failed` with summary starting `[session-outcome] failed <error type>`; session archived; closing `error` activity (or one fallback PE comment) with the reason in plain words; In Progress with `needs-wilson` |
+| Idle with `requires_action` | Waiting | Row stays `running`; one `elicitation` activity is sent on the Linear agent session (`elicitation_sent_at` prevents repeats); session stays unarchived so Wilson's `prompted` reply resumes the same session |
+| Running, rescheduled, an error still `retrying`, or anything the backend does not recognise | Still working | Row stays `running`; the 4-hour sweeper reclaims it with a closing `error` activity if it never settles |
+| Status `terminated` with no error | Ended without saying why | Classified from the final text, as before AFX-182, with a closing `error` activity (or fallback PE comment) |
 
 Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?head=widarecu:<agent_branch>&state=all`), only once the session has settled, never read from the session's text: a session that cites an old PR is still "completed without a PR". If GitHub cannot be asked (network error, non-200, no token), the run stays open and is retried next poll. If the agent pushed a branch other than `agent_branch`, the run closes as completed without a PR, with the final message on the ticket. The run closes on the first poll that sees a final outcome. No number of idle polls is counted. The "exceeded 4h" wording is only for the sweeper. A failed or no-PR session still counts against `AGENT_PE_WORKSPACE_MAX_PER_DAY`, because the cap counts every dispatched row.
 
@@ -123,7 +129,22 @@ Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?h
 
 **Not verified without a live session:** the exact order and content of a real session's events (the code follows the installed SDK types, `anthropic` 0.100.0, and reads fields defensively), and that a message sent to an idle session emits `session.status_running`.
 
+**One Linear agent session per PE run (AFX-183).** Delegated runs already arrive with a Linear agent session ID; scan-started runs call `agentSessionCreateOnIssue` right after the shared claim and attach the Managed Agents session URL as an external URL. Both paths report pickup, light milestones, waiting `elicitation`, and one closing `response` or `error` through that single thread as **AgentFX Platform Engineer** (replacing duplicate ordinary outcome comments, while falling back to one PE comment if activity delivery fails). Wilson's `prompted` reply in the Linear thread is forwarded as a `user.message` to the same Managed Agents session; if that session is already archived or terminated, the thread says so plainly and does not silently start a second session.
+
+**Bounded CI failure retries (AFX-183).** When a PE session opens a PR, the backend leaves the Managed Agents session unarchived and watches `CI required` on the PR's latest commit. If `CI required` passes or the PR closes, the session is archived. If `CI required` fails on a new head SHA, the backend sends the failing check names and output back to the same session (or spawns a same-branch successor if the original session cannot be resumed), up to `AGENT_PE_MAX_CI_FIX_ATTEMPTS` (default 3). After those attempts are exhausted, the backend archives the session, emits an `error` activity with the failing output, and adds `needs-wilson` so it never loops.
+
+**Linear connector recommendation (AFX-183).** Keep the hosted PE's Linear MCP connector **read-only** in the Console (disable all write tools, matching the Railway connector's read-only pattern), or remove it altogether if sessions do not need to read sibling tickets. All Linear writes now go through the backend under the AgentFX Platform Engineer OAuth app (L5), so the connector never needs write access and Wilson's Linear identity can never be used for PE writes.
+
+**Linear state movement on Agent Session activation (AFX-183).** Linear's GraphQL `agentSessionCreateOnIssue` and `agentActivityCreate` mutations do not themselves force a ticket state change, though Linear's Agent Interaction docs note that when a user delegates an issue to an agent, Linear moves the issue to the team's first "Started" state unless it is already started. Because the backend runs the shared claim (`transition_to_in_progress` / `afx.py start`) before starting work — and never asks the agent or connector to move states — the shared claim remains the single owner of ticket state.
+
 ## Change log
+
+**AFX-183 (one Linear agent session start to finish), for Wilson to apply in the Console after merge:**
+
+| Step | Change | Why |
+|---|---|---|
+| a | Console prompt: replace rule 8 with the read-only wording above (conclusion + `## Follow-up findings` in final message; never write to Linear directly) | The backend reports outcomes and files follow-ups as AgentFX Platform Engineer |
+| b | Console MCP `linear`: restrict to read-only tools (default disabled, enable only read/get/list/search tools) — or remove the connector | Prevents the hosted PE from writing to Linear as Wilson even if the prompt is ignored |
 
 **AFX-172 (the PE's own GitHub and Linear identities), for Wilson to apply in order after merge. Not yet live:**
 
