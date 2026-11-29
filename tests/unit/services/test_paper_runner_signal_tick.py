@@ -1081,6 +1081,117 @@ class TestSignalTick:
         )
 
 
+class TestMinHoldBrokerStop:
+    @pytest.mark.parametrize(
+        (
+            "instrument",
+            "risk_pct",
+            "cap",
+            "leverage",
+            "expected_units",
+            "expected_pips",
+        ),
+        [
+            ("EUR_USD", 0.005, 12_000, 30, 12_000, 417),
+            ("USD_JPY", 0.005, None, 1, 10_000, 750),
+            ("EUR_USD", 0.02, None, 30, 100_000, 60),
+        ],
+        ids=["safety-cap", "jpy-leverage-cap", "three-times-stop-floor"],
+    )
+    def test_stop_is_based_on_unchanged_capped_units(
+        self, instrument, risk_pct, cap, leverage, expected_units, expected_pips
+    ):
+        balance = 10_000.0
+        now = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+        candles = _mk_candles_df(3, now)
+        client = MagicMock()
+        client.get_position.return_value = {"long_units": 0, "short_units": 0}
+        client.get_account_balance.return_value = {
+            "balance": balance,
+            "currency": "USD",
+        }
+        pip_value_account = 0.0001
+        if instrument == "USD_JPY":
+            candles[["open", "high", "low", "close"]] *= 150 / 1.1002
+            # Only the inverse of JPY -> USD is quoted.
+            client.get_pricing.side_effect = [
+                [],
+                [{"bid": 149.99, "ask": 150.01}],
+            ]
+            pip_value_account = 0.01 / 150
+        client.place_market_order.return_value = {
+            "trade_id": "trade_min_hold",
+            "fill_price": candles["close"].iloc[-1],
+            "units": expected_units,
+        }
+        run = _make_run()
+        run.pair = instrument
+        run.parameters = {"leverage": leverage}
+        if cap is not None:
+            run.risk_config["max_position_size_units"] = cap
+        db = _make_db()
+
+        _signal_tick(
+            db=db,
+            run=run,
+            client=client,
+            strategy=_make_strategy([0, 0, 1], min_hold_bars=3, risk_pct=risk_pct),
+            candle_fetch_fn=MagicMock(return_value=candles),
+            instrument=instrument,
+            granularity_seconds=60,
+            now_utc=now,
+        )
+
+        client.place_market_order.assert_called_once_with(
+            instrument,
+            expected_units,
+            stop_loss_pips=expected_pips,
+            take_profit_pips=None,
+        )
+        client.set_trade_exit_orders.assert_not_called()
+        loss_per_pip = expected_units * pip_value_account
+        if expected_pips == 60:
+            assert 0.05 * balance / loss_per_pip < 3 * 20
+            assert expected_pips == 3 * 20
+        else:
+            assert expected_pips * loss_per_pip == pytest.approx(
+                0.05 * balance, abs=loss_per_pip / 2
+            )
+        (entry,) = [
+            call.args[0]
+            for call in db.add.call_args_list
+            if getattr(call.args[0], "action", None) == "USER_ORDER_PLACED"
+        ]
+        assert entry.outputs_json["catastrophic_sl_pips"] == expected_pips
+        assert entry.outputs_json["catastrophic_sl_account_pct"] == 0.05
+
+    def test_missing_broker_balance_keeps_legacy_stop_and_sizing(self):
+        now = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+        client = MagicMock()
+        client.get_position.return_value = {"long_units": 0, "short_units": 0}
+        client.get_account_balance.return_value = {"currency": "USD"}
+        client.place_market_order.return_value = {
+            "trade_id": "trade_min_hold",
+            "fill_price": 1.1002,
+            "units": 25_000,
+        }
+        db = _make_db()
+        _signal_tick(
+            db=db,
+            run=_make_run(),
+            client=client,
+            strategy=_make_strategy([0, 0, 1], min_hold_bars=3),
+            candle_fetch_fn=MagicMock(return_value=_mk_candles_df(3, now)),
+            instrument="EUR_USD",
+            granularity_seconds=60,
+            now_utc=now,
+        )
+
+        client.place_market_order.assert_called_once_with(
+            "EUR_USD", 25_000, stop_loss_pips=100, take_profit_pips=None
+        )
+
+
 class TestWickBrokerExitOrders:
     """AFX-106: wick-mode genomes rest the DSL's exact SL / TP at OANDA
     once min_hold_bars has elapsed, so paper fills on a touch the way
@@ -1185,6 +1296,9 @@ class TestWickBrokerExitOrders:
         client, run, _trade, _ = self._tick(bars_since_entry=1)
         client.set_trade_exit_orders.assert_not_called()
         assert "broker_exit_orders_trade_id" not in run.parameters
+        client.place_market_order.assert_not_called()
+        client.close_all_positions.assert_not_called()
+        assert _trade.quantity == 10_000
 
     def test_trade_opened_this_tick_counts_zero_bars(self):
         # Catch-up walk: the walk projects an entry several candles

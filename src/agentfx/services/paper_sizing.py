@@ -23,6 +23,7 @@ import math
 from dataclasses import dataclass
 
 from agentfx.core.position_sizing import DEFAULT_LEVERAGE, max_leveraged_units
+from agentfx.core.protective_stops import FAILSAFE_SL_STOP_MULTIPLE
 
 logger = logging.getLogger(__name__)
 
@@ -224,9 +225,6 @@ def compute_position_units(
         safety_cap=safety_cap_units,
         notes=notes,
     )
-
-
-FAILSAFE_SL_STOP_MULTIPLE = 3
 
 
 def compute_failsafe_sl_pips(

@@ -898,6 +898,17 @@ class Settings(BaseSettings):
         ),
     )
 
+    PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT: float = Field(
+        default=0.05,
+        gt=0,
+        le=1,
+        env="PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT",
+        description=(
+            "Fraction of account balance targeted by the initial broker stop "
+            "for paper trades with a minimum hold, subject to the 3x DSL stop floor."
+        ),
+    )
+
     # Paper forward-test live-eligibility contract defaults (AFX-154).
     # Locked onto each paper run at start time so pass criteria cannot
     # shift mid-run. Governs live-nomination eligibility only; never
