@@ -13,7 +13,7 @@ _What behaviour or areas will not change._
 **Off-limits:** `dev` / `uat` profiles, live OANDA keys, pushing to `main`.
 
 ## Evidence
-_Link run IDs, metrics, log excerpts, or the UTC time window._
+_Include links to run IDs, metrics, log excerpts, or the UTC time window._
 
 ## Done when
 - [ ] Given _starting conditions_, when _action_, then _observable outcome_. **Test level:** _unit / integration / E2E_. **Command:** `make …`.
