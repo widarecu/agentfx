@@ -3,10 +3,12 @@
 
 A PR passes when:
   1. its title and head branch name exactly one distinct AFX ticket,
-  2. that Linear ticket is In Progress or In Review, and
-  3. it has no merge conflict with `main` (AFX-162), and
+  2. that Linear ticket is In Progress or In Review,
+  3. it has no merge conflict with `main` (AFX-162),
   4. if the ticket carries the Money-path label, Wilson's latest review
-     is an approval of the PR's current head commit.
+     is an approval of the PR's current head commit, and
+  5. if it changes delivery pipeline paths, the independent reviewer App
+     or Wilson has approved the current head commit.
 
 Anything missing, ambiguous, unknown or unreachable fails closed, and so
 does a head commit shared by more than one open PR (one commit status
@@ -45,7 +47,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -54,6 +56,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agentfx.integrations import delivery_reconcile as dr  # noqa: E402
 from agentfx.integrations import linear_delivery as ld  # noqa: E402
+from agentfx.integrations import pipeline_paths  # noqa: E402
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -67,6 +70,7 @@ MONEY_PATH_LABEL = "Money-path"
 # Only agent PRs that finished their work auto-merge; old `[NEEDS DESIGN]` /
 # `[NEEDS WILSON]` handoff PRs and human PRs merge by hand.
 AUTO_MERGE_LABEL = "agent-authored"
+DEFAULT_REVIEWER = "agentfx-reviewer[bot]"
 DEFAULT_APPROVER = "widarecu"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
@@ -91,6 +95,7 @@ class Decision:
     reason: str
     ticket: str | None = None
     money_path: bool = False
+    pipeline_review: bool = False
 
 
 def ticket_ids(*texts: str | None) -> list[str]:
@@ -126,19 +131,22 @@ def resolve_approver(override: str | None, path: Path = CODEOWNERS_PATH) -> str:
     return (override or "").strip() or codeowners_approver(path) or DEFAULT_APPROVER
 
 
-def approved_by(reviews: Iterable[dict], approver: str, head_sha: str) -> bool:
-    """True when `approver`'s latest verdict approves `head_sha` itself.
-
-    Comment-only reviews don't change the verdict. A later change request
-    or a dismissal replaces an earlier approval, and an approval of an
-    older commit is stale once new commits are pushed."""
+def _latest_verdict(reviews: Iterable[dict], login: str, kind: str) -> dict | None:
     latest: dict | None = None
     for review in reviews:
-        if (review.get("user") or {}).get("type") != "User":
-            continue  # only a person's review counts, never a GitHub App's
-        login = ((review.get("user") or {}).get("login") or "").lower()
-        if login == approver.lower() and review.get("state") in _REVIEW_VERDICTS:
+        user = review.get("user") or {}
+        if (
+            user.get("type") == kind
+            and (user.get("login") or "").lower() == login.lower()
+            and review.get("state") in _REVIEW_VERDICTS
+        ):
             latest = review
+    return latest
+
+
+def approved_by(reviews: Iterable[dict], approver: str, head_sha: str) -> bool:
+    """True when the person's latest verdict approves this exact head commit."""
+    latest = _latest_verdict(reviews, approver, "User")
     return bool(
         latest
         and latest.get("state") == "APPROVED"
@@ -194,6 +202,40 @@ def evaluate(
             money_path=True,
         )
     return Decision(True, f"{ident} is {issue.state}", ident, money_path=money)
+
+
+def evaluate_pipeline_review(
+    decision: Decision,
+    pr: dict,
+    files: list[dict],
+    reviews: list[dict],
+    approver: str,
+    reviewer: str,
+) -> Decision:
+    """Apply independent review to a PR that passed the ticket and Money-path rules."""
+    if not decision.ok or not pipeline_paths.touches_pipeline(
+        files, pr.get("changed_files")
+    ):
+        return decision
+    head = pr["head"]["sha"]
+    author = ((pr.get("user") or {}).get("login") or "").lower()
+    decision = replace(decision, pipeline_review=True)
+    if author and author != approver.lower() and approved_by(reviews, approver, head):
+        return decision
+    if author and author == reviewer.lower():
+        return replace(
+            decision,
+            ok=False,
+            reason="reviewer is the PR author: review does not count",
+        )
+    reason = f"pipeline paths changed: independent review pending on {head[:7]}"
+    latest = _latest_verdict(reviews, reviewer, "Bot")
+    if author and latest and latest.get("commit_id") == head:
+        if latest["state"] == "APPROVED":
+            return decision
+        if latest["state"] == "CHANGES_REQUESTED":
+            reason = f"independent review requested changes on {head[:7]}"
+    return replace(decision, ok=False, reason=reason)
 
 
 @dataclass
@@ -328,6 +370,23 @@ class GitHub:
                 return out
             page += 1
 
+    def files(self, number: int) -> list[dict]:
+        """List PR files up to GitHub's documented cap."""
+        out: list[dict] = []
+        page_size = 100
+        for page in range(1, pipeline_paths.GITHUB_PR_FILE_LIMIT // page_size + 1):
+            batch = self._call(
+                "GET", f"/pulls/{number}/files?per_page={page_size}&page={page}"
+            )
+            if not isinstance(batch, list) or any(
+                not isinstance(file, dict) for file in batch
+            ):
+                raise GitHubError(f"github invalid file list for PR #{number}")
+            out.extend(batch)
+            if len(batch) < page_size:
+                break
+        return out
+
     def pulls_for_sha(self, sha: str) -> list[int]:
         pulls = self._call("GET", f"/commits/{sha}/pulls") or []
         # The endpoint also lists PRs that merely contain the commit.
@@ -415,7 +474,12 @@ def sweep(github: GitHub) -> tuple[list[int], int]:
 
 
 def check(
-    number: int, github: GitHub, linear: ld.LinearClient, approver: str, repo: str
+    number: int,
+    github: GitHub,
+    linear: ld.LinearClient,
+    approver: str,
+    repo: str,
+    reviewer: str = DEFAULT_REVIEWER,
 ) -> tuple[int, MergeAction]:
     """Check one PR and record the status. Returns (exit code, merge action)."""
     pr = github.pull(number)
@@ -430,7 +494,12 @@ def check(
             others = ", ".join(f"#{n}" for n in sharing)
             decision = Decision(False, f"head commit is also the head of {others}")
         else:
-            decision = evaluate(pr, github.reviews(number), linear, approver)
+            reviews = github.reviews(number)
+            decision = evaluate(pr, reviews, linear, approver)
+            if decision.ok:
+                decision = evaluate_pipeline_review(
+                    decision, pr, github.files(number), reviews, approver, reviewer
+                )
         ci_passed = decision.ok and github.ci_passed(sha)
     except (ld.LinearError, GitHubError) as err:
         github.set_status(sha, "error", f"could not check, re-run: {err}")
@@ -471,6 +540,11 @@ def main(
         default=os.environ.get("PR_POLICY_APPROVER"),
         help="overrides the owner of /.github/CODEOWNERS in CODEOWNERS",
     )
+    parser.add_argument(
+        "--reviewer",
+        default=os.environ.get("PR_POLICY_REVIEWER") or DEFAULT_REVIEWER,
+        help="login of the independent reviewer GitHub App",
+    )
     parser.add_argument("--output", default=os.environ.get("GITHUB_OUTPUT"))
     args = parser.parse_args(argv)
     args.approver = resolve_approver(args.approver)
@@ -494,7 +568,9 @@ def main(
         disable: list[str] = []
         for number in numbers:
             try:
-                result, action = check(number, github, linear, args.approver, args.repo)
+                result, action = check(
+                    number, github, linear, args.approver, args.repo, args.reviewer
+                )
             except (ld.LinearError, GitHubError) as err:
                 if not args.sweep:
                     raise
