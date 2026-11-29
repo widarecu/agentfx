@@ -337,12 +337,19 @@ def _render_review(review: Review, *, approval_withheld: bool = False) -> str:
     return "\n\n".join(parts).strip()[:16_000]
 
 
+def _is_same_repo(pr: dict) -> bool:
+    head_repo = ((pr.get("head") or {}).get("repo") or {}).get("full_name") or ""
+    return head_repo.casefold() == f"{OWNER}/{REPO}".casefold()
+
+
 def _notify_ticket(pr: dict, body: str) -> bool:
     issue, _ = ticket_for_pr(pr)
     return issue is None or post_ticket_comment(issue, body)
 
 
 def _block_pr_ticket(pr: dict, question: str) -> bool:
+    if not _is_same_repo(pr):
+        return True
     issue, _ = ticket_for_pr(pr)
     return issue is None or block_ticket(issue, question)
 
@@ -445,9 +452,7 @@ def _notify_feedback(db: Session, row: PRReviewRun, pr: dict, body: str) -> None
         match = match_pr
         head = pr.get("head") or {}
         branch = head.get("ref")
-        if branch and ((head.get("repo") or {}).get("full_name") or "").casefold() == (
-            f"{OWNER}/{REPO}"
-        ):
+        if branch and _is_same_repo(pr):
             match = or_(
                 match_pr,
                 (AgentWorkspaceRun.pr_number.is_(None))

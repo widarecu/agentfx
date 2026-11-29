@@ -40,7 +40,11 @@ class FakeGitHub:
             "draft": False,
             "title": f"AFX-{number}: CI",
             "base": {"ref": "main", "sha": BASE},
-            "head": {"ref": f"agent/AFX-{number}-change", "sha": HEAD},
+            "head": {
+                "ref": f"agent/AFX-{number}-change",
+                "sha": HEAD,
+                "repo": {"full_name": f"{reviewer.OWNER}/{reviewer.REPO}"},
+            },
             "user": {"login": "author[bot]", "type": "Bot"},
             "changed_files": 1,
             **changes,
@@ -836,6 +840,21 @@ def test_preexisting_three_rejections_block_immediately_without_calling_model(
     block.assert_called_once()
     assert "Prior issue 1" in block.call_args.args[1]
     assert "Prior issue 3" in block.call_args.args[1]
+    row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="4" * 40))
+    assert row is not None and row.status == "escalated"
+
+
+def test_fork_pr_escalation_does_not_block_linear_ticket(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    block = Mock(return_value=True)
+    monkeypatch.setattr(reviewer, "block_ticket", block)
+    gh.pulls[7]["head"]["repo"] = {"full_name": "outsider/agentfx"}
+    for idx in (1, 2, 3):
+        gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
+    gh.pulls[7]["head"]["sha"] = "4" * 40
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    block.assert_not_called()
     row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="4" * 40))
     assert row is not None and row.status == "escalated"
 
