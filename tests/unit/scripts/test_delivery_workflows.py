@@ -173,7 +173,7 @@ class TestCutover:
             "/src/agentfx/adapters/oanda.py",
             "/src/agentfx/services/paper_sizing.py",
             "/src/agentfx/api/core/secrets.py",
-            "/scripts/deploy_staging.py",
+            "/src/agentfx/core/policy.py",
         ):
             assert f"{path} " in owners or f"{path}\t" in owners, path
             assert (_WORKFLOWS.parents[1] / path.lstrip("/")).exists(), path
@@ -265,19 +265,24 @@ class TestPrPolicyWorkflow:
         assert _load("ci.yml")["name"] == "CI"
         assert "ci-required" in _load("ci.yml")["jobs"]
 
-    def test_codeowners_cover_the_merge_gate(self):
+    def test_codeowners_keep_trading_code_and_itself_only(self):
+        """AFX-188: Wilson approves trading code, not pipeline files."""
         owners = (_WORKFLOWS.parent / "CODEOWNERS").read_text()
+        owned = [
+            line.split()[0]
+            for line in owners.splitlines()
+            if line.strip() and not line.startswith("#")
+        ]
+        assert "/.github/CODEOWNERS" in owned
         for path in (
+            "/.github/",
             "/scripts/pr_policy.py",
             "/scripts/afx.py",
-            "/src/agentfx/integrations/linear_delivery.py",
-            "/src/agentfx/integrations/claim_store.py",
-            "/src/agentfx/integrations/deploy_sync.py",
-            "/src/agentfx/integrations/delivery_reconcile.py",
+            "/scripts/deploy_staging.py",
+            "/Dockerfile",
         ):
-            assert any(
-                line.split()[:2] == [path, "@widarecu"] for line in owners.splitlines()
-            ), path
+            assert path not in owned, path
+        assert not any(p.startswith("/src/agentfx/integrations/") for p in owned)
 
 
 # ─────────────────────────────────────────────────────────────────────

@@ -102,7 +102,7 @@ label_groups:
     color: "#C52828"
     labels:
       - name: Money-path
-        description: "Order execution, sizing, kill switch, credentials, deploy gates. The PR into main needs Wilson's approval of its latest commit before it merges."
+        description: "Code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates. CI, deploy, pr-policy, identities and docs are not Money-path. The PR needs Wilson's approval of its latest commit. Paper-period rule (AFX-190 revisits)."
       - { name: Normal }
   - name: Size
     color: "#6B7280"

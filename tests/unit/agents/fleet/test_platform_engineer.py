@@ -36,7 +36,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import platform_engineer
-from agentfx.agents.fleet.linear_pe_queue import ReadyIssue
+from agentfx.agents.fleet.linear_pe_queue import IssueComment, ReadyIssue
+from agentfx.agents.fleet.linear_pe_queue import _parse_comments as parse_comments
 from agentfx.api.core.database import Base
 from agentfx.api.models.agent_workspace_run import (
     AgentWorkspaceRun,
@@ -614,15 +615,57 @@ class TestDispatchNarrative:
         assert "no description" in narrative.lower()
         assert "escape hatch" in narrative.lower()
 
-    def test_always_mentions_needs_design_escape_hatch(self):
-        iss = _issue(labels=["agent-filed", "Feature"])
+    def test_questions_go_on_the_ticket_not_an_empty_pr(self):
+        """AFX-188: a blocked session runs `afx.py block`, never opens a
+        `[NEEDS DESIGN]` / `[NEEDS WILSON]` PR."""
+        iss = _issue(identifier="AFX-188", labels=["agent-filed", "Feature"])
         narrative = platform_engineer._render_dispatch_narrative(issue=iss)
-        assert "[NEEDS DESIGN]" in narrative
+        assert 'python3 scripts/afx.py block AFX-188 "' in narrative
+        assert "DO NOT open an empty PR" in narrative
+        assert "already" in narrative and "answered" in narrative
+        assert "[NEEDS DESIGN]" not in narrative
+        assert "[NEEDS WILSON]" not in narrative
         assert "ambiguous" in narrative.lower()
+
+    def test_comments_appear_oldest_first_after_description(self):
+        iss = _issue()
+        iss.comments = [
+            IssueComment("Wilson", "2026-11-02T08:00:00Z", "First answer"),
+            IssueComment("Wilson", "2026-11-03T08:00:00Z", "Second answer"),
+        ]
+        narrative = platform_engineer._render_dispatch_narrative(issue=iss)
+        assert "## Ticket comments" in narrative
+        assert narrative.index("## Ticket description") < narrative.index(
+            "## Ticket comments"
+        )
+        assert narrative.index("First answer") < narrative.index("Second answer")
+        assert "override" in narrative
+
+    def test_no_comments_no_heading(self):
+        narrative = platform_engineer._render_dispatch_narrative(issue=_issue())
+        assert "## Ticket comments" not in narrative
+
+    def test_parse_comments_skips_claims_orders_and_caps(self):
+        nodes = [
+            {"body": "<!-- afx:claim taker=x -->", "createdAt": "2026-11-01T00:00:00Z"},
+            {"body": "b", "createdAt": "2026-11-03T00:00:00Z", "user": {"name": "W"}},
+            {"body": "a", "createdAt": "2026-11-02T00:00:00Z", "user": None},
+            {"body": "x" * 5000, "createdAt": "2026-11-04T00:00:00Z"},
+        ]
+        parsed = parse_comments({"nodes": nodes})
+        assert [c.body[:1] for c in parsed] == ["a", "b", "x"]
+        assert parsed[0].author == "unknown"
+        assert len(parsed[2].body) == 4000
+        many = [
+            {"body": f"c{i}", "createdAt": f"2026-11-01T00:00:{i:02d}Z"}
+            for i in range(30)
+        ]
+        capped = parse_comments({"nodes": many})
+        assert len(capped) == 20 and capped[0].body == "c10"
 
     def test_publishing_fallback_block_is_mandated(self):
         """AFX-72: git push → gh api git/commits + git/refs →
-        `[NEEDS WILSON]` PR, with a worked example."""
+        `afx.py block` on the ticket, with a worked example."""
         iss = _issue(identifier="AFX-72")
         narrative = platform_engineer._render_dispatch_narrative(issue=iss)
         assert "## Publishing" in narrative
@@ -631,15 +674,17 @@ class TestDispatchNarrative:
         assert "gh api repos/widarecu/agentfx/git/refs" in narrative
         push = narrative.index("git push -u origin <branch>")
         api = narrative.index("gh api repos/widarecu/agentfx/git/commits")
-        needs_wilson = narrative.index("[NEEDS WILSON]")
-        assert push < api < needs_wilson
+        block = narrative.index("afx.py block AFX-72", api)
+        assert push < api < block
         # Worked example
         assert '"$REPO/git/blobs"' in narrative
         assert '"$REPO/git/trees"' in narrative
         assert '"$REPO/git/commits"' in narrative
         assert 'gh api "$REPO/git/refs" -f ref="refs/heads/$BRANCH"' in narrative
         # Both-fail path keeps the Linear link + ships the diff
-        assert "[NEEDS WILSON] AFX-72:" in narrative
+        assert "[NEEDS WILSON]" not in narrative
+        assert "do NOT open an empty PR" in narrative
+        assert "ticket comment" in narrative
         assert "full diff" in narrative
         assert "git am" in narrative
         assert "do NOT die silently" in narrative

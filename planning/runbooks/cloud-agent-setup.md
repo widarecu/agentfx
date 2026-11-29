@@ -68,7 +68,7 @@ Pick a small Ready issue and follow [delivery-pipeline.md](delivery-pipeline.md)
 
 ## 4. Troubleshooting
 
-- **Agent picks up a Money-path issue**: that's fine. Its PR still gets `agent-authored`; `pr-policy` holds it until Wilson approves the latest commit, then merges it.
+- **Agent picks up a Money-path issue** (trading code, not pipeline work): that's fine. Its PR still gets `agent-authored`; `pr-policy` holds it until Wilson approves the latest commit, then merges it.
 - **`make test-integration` fails with "could not connect to server"**: Docker-in-Docker not enabled on the cloud agent provider. Fall back to the agent provider's hosted Postgres and set `DATABASE_URL` manually; the test profile uses port 5433 by default.
 - **Linear MCP times out**: usually means `LINEAR_API_KEY` isn't set in the agent env. Check with `env | grep LINEAR_` (never log the value itself).
 - **GitHub push rejected (403)**: `GITHUB_TOKEN` scope is wrong. It needs `Contents: write` + `Pull requests: write` on this repo specifically.

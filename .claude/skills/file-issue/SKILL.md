@@ -28,7 +28,7 @@ Canonical rules: `planning/runbooks/linear-operating-model.md` §6–7; delivery
    - **Type**: Bug, Feature, Improvement, Chore, Tech debt, Test gap, Research, Incident
    - **Area**: Agent fleet, Backtest, Evolution/DSL, Infra/CI, Notifications, OANDA/data, Paper runner, Portal, Validator
    - **Source**: Coding agent (for coding sessions), PE agent, QA agent, PM agent, Research agent, CI pipeline
-   - **Risk**: Normal or Money-path
+   - **Risk**: Money-path only if the change touches code that places, sizes or closes orders, the kill switch, OANDA or user credentials, or the validation and risk gates (`core/policy.py`, `gates.py`, `validation.py`). CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery automation, identities and docs are Normal.
    - **Size**: S or M (matching Agent notes; split L before filing)
    - **Found in** (bugs only): CI, Staging, UAT, Paper trading
    - Add `agent-filed` and, if any question is marked `[NEEDS CLARIFICATION]`, `needs-wilson`.

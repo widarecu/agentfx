@@ -59,6 +59,39 @@ logger = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────
 
 
+MAX_PROMPT_COMMENTS = 20
+MAX_COMMENT_CHARS = 4000
+_CLAIM_COMMENT_PREFIX = "<!-- afx:claim"
+
+
+@dataclass
+class IssueComment:
+    """One human or agent comment on a ticket, as the prompt shows it."""
+
+    author: str
+    created_at: str  # ISO timestamp
+    body: str
+
+
+def _parse_comments(raw: Any) -> list[IssueComment]:
+    """Comments from a Linear `comments` connection: machine claim
+    comments dropped, the 20 most recent kept, oldest first, each body
+    cut to ~4000 characters."""
+    nodes = (raw or {}).get("nodes") or []
+    comments = [
+        IssueComment(
+            author=((n.get("user") or {}).get("name") or "unknown"),
+            created_at=n.get("createdAt") or "",
+            body=(n.get("body") or "").strip()[:MAX_COMMENT_CHARS],
+        )
+        for n in nodes
+        if (n.get("body") or "").strip()
+        and not (n.get("body") or "").lstrip().startswith(_CLAIM_COMMENT_PREFIX)
+    ]
+    comments.sort(key=lambda c: c.created_at)
+    return comments[-MAX_PROMPT_COMMENTS:]
+
+
 @dataclass
 class ReadyIssue:
     """One Ready-state Linear issue PE might dispatch to a workspace.
@@ -78,6 +111,7 @@ class ReadyIssue:
     ]  # label NAMES (not ids) — e.g. ["agent-filed", "Bug", "Paper runner"]
     created_at: str  # ISO timestamp, for FIFO tie-breaking
     pr_urls: list[str] = field(default_factory=list)  # linked attachment URLs
+    comments: list[IssueComment] = field(default_factory=list)  # oldest first
 
     @property
     def is_money_path(self) -> bool:
@@ -89,8 +123,8 @@ class ReadyIssue:
     @property
     def is_feature(self) -> bool:
         """Feature-type tickets may need a design decision — the
-        prompt tells the session to open a `[NEEDS DESIGN]` PR
-        when it can't resolve ambiguity on its own."""
+        prompt tells the session to ask on the ticket with
+        `afx.py block` when it can't resolve ambiguity on its own."""
         return "Feature" in self.labels
 
 
@@ -201,6 +235,9 @@ def list_ready_dispatch_candidates(limit: int) -> list[ReadyIssue]:
               attachments(first: 25) {
                 nodes { url }
               }
+              comments(last: 50) {
+                nodes { body createdAt user { name } }
+              }
             }
           }
         }
@@ -254,6 +291,7 @@ def list_ready_dispatch_candidates(limit: int) -> list[ReadyIssue]:
                 for a in (n.get("attachments") or {}).get("nodes") or []
                 if a.get("url")
             ],
+            comments=_parse_comments(n.get("comments")),
         )
         for n in filtered_nodes
     ]

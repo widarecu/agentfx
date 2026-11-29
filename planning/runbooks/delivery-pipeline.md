@@ -53,19 +53,20 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 - **Exactly one AFX ID in the title and branch.** `pr-policy` fails a PR that names none or several, and deploy sync can only close a ticket the title or branch names.
 - **Other tickets:** Linear reads the PR body too. Closing words ("Fixes", "Closes", "Resolves") before an ID close that ticket on merge, and linking words ("Part of", "Related to", "Refs") link the PR to it, so the PR-opened automation can move it to In Review. Mention another ticket only when the reader needs it, without those words in front of the ID, and check afterwards that it didn't move.
 - **Squash merge only**; the squash title is the PR title, so the ticket ID lands on `main`.
-- **`agent-authored`** is what lets `pr-policy` auto-merge. Leave it off a handoff PR (`[NEEDS DESIGN]`, `[NEEDS WILSON]`): those merge only by hand.
+- **`agent-authored`** is what lets `pr-policy` auto-merge. Never open an empty PR to ask a question: put it on the ticket with `afx.py block`. Old `[NEEDS DESIGN]` / `[NEEDS WILSON]` PRs merge only by hand.
 
 ## 4. Review: normal and Money-path
 
 `pr-policy` runs on every PR into `main` and checks:
 1. the PR names exactly one AFX ticket, in **In Progress** or **In Review**;
 2. `CI required` passed on the PR's latest commit;
-3. if the ticket has **Risk: Money-path** (order execution, sizing, kill switch, credentials, deploy gates), Wilson has approved the PR's latest commit.
+3. if the ticket has **Risk: Money-path** (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates), Wilson has approved the PR's latest commit.
 
 When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash) pinned to that commit. A new push re-runs everything.
 
-- **Normal risk:** auto-merges on green, no human review, unless the diff touches a code-owned path.
-- **Money-path code:** `.github/CODEOWNERS` lists the files that implement order execution, sizing, kill switch, credentials and deploy gates (plus `.github/` and the delivery scripts). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
+- **Normal risk:** auto-merges on green, no human review, unless the diff touches a path in `.github/CODEOWNERS`.
+- **Money-path code:** `.github/CODEOWNERS` lists the files that place, size and close orders, the kill switch, credentials, and the validation and risk gates (plus `CODEOWNERS` itself, so the list can't be dropped). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
+- **Not Money-path:** CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery and Linear automation, agent identities and tokens, docs. They merge without Wilson. This is the paper-trading-period rule (decided 2026-11-29); AFX-190 re-tightens it before live trading.
 - A Money-path PR authored by the approver (Wilson's laptop PRs) can't be approved, since GitHub bars self-approval. `pr-policy` fails it saying so, and Wilson merges it by hand. Only a person's review counts, never a GitHub App's.
 - Don't add `needs-wilson` for risk alone; it is for real blockers.
 - A review triggers the "PR review relay" workflow, which re-runs `pr-policy`, so Wilson's approval takes effect without a new push. The `main` ruleset drops an approval on every new push, so he approves again after any later commit.
@@ -100,7 +101,7 @@ Railway's service settings for the backend (Dockerfile builder, `/health` check,
 
 - Moves tickets out of Triage, into Ready, and to Canceled.
 - Answers `needs-wilson` tickets.
-- Reviews PRs that need his code-owner review or a Money-path approval.
+- Reviews PRs that touch trading code or carry a Money-path approval request.
 - Owns the GitHub ruleset, the Linear integration settings, `AFX_DEPLOY_SYNC_MODE` and the hosted PE prompt ([cutover checklist](delivery-cutover-checklist.md)).
 
 ## Migrations

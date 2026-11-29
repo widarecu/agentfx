@@ -1426,7 +1426,7 @@ def _build_managed_kickoff(*, spec: WorkspaceTaskSpec, agent_branch: str) -> str
         f"- Publish with `git push -u origin {branch}`, then open the PR with "
         f"`gh pr create --base {spec.target_branch}`. If the push is refused, "
         "follow the Publishing fallback sequence above (gh api git/commits + "
-        "git/refs, then a `[NEEDS WILSON]` PR) — never stop silently.",
+        "git/refs, then `afx.py block` on the ticket) — never stop silently.",
         "- `git` and `gh` both act as the AgentFX GitHub App identity "
         "(`agentfx-pe[bot]`). Its credential expires one hour after this "
         "session starts. Push your branch and open the PR well within the hour "
@@ -1931,7 +1931,7 @@ def _detect_publish_failed(events_text: str) -> bool:
 
 
 def _detect_needs_design(events_text: str) -> bool:
-    """True if the session opened a `[NEEDS DESIGN]` PR instead of
+    """Legacy (old PRs): True if a session opened a `[NEEDS DESIGN]` PR instead of
     a normal one. Case-insensitive substring match on the final-
     events tail, where `gh pr create` echoes the title back.
     """
@@ -2987,7 +2987,7 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
                 row,
                 reason=(
                     "explicit failure signature — publish failed after "
-                    "fallbacks (git push, gh api, [NEEDS WILSON] PR). The "
+                    "fallbacks (git push, gh api, afx.py block). The "
                     "diff + apply commands are in the session's final "
                     "message."
                 ),

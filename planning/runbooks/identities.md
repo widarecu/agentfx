@@ -2,7 +2,7 @@
 
 **Status: design approved by Wilson on 2026-11-27 (AFX-163), not yet built. Sections 1 and 2 describe today. Sections 3 to 5 are the target and apply only as the migration steps in section 8 ship.** Nothing in this document has been created, rotated or revoked.
 
-The rule Wilson set on 2026-11-26: every action in GitHub and Linear is recorded against the actor that really performed it. His approval is the gate on Money-path changes (order execution, sizing, kill switch, credentials, deploy gates), and that gate only means something if the platforms can tell him apart from an agent.
+The rule Wilson set on 2026-11-26: every action in GitHub and Linear is recorded against the actor that really performed it. His approval is the gate on Money-path changes (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates; not CI, workflows, deploy scripts, `pr-policy`, identities or docs, per AFX-188, a paper-period rule that AFX-190 re-tightens before live), and that gate only means something if the platforms can tell him apart from an agent.
 
 **Read only the part you need:** which identity an actor uses → section 3. How a Money-path PR gets approved → section 4. Adding an actor, rotating or revoking → section 5. Which credential is stored where → section 1. Sections 2, 6, 7 and 8 are background for the migration.
 
@@ -99,11 +99,11 @@ One row per actor. Each has exactly one GitHub identity and one Linear identity.
 
 ## 4. The approval gate with honest identities
 
-What must be true for a Money-path PR, or any PR touching a path in `.github/CODEOWNERS`, to merge:
+What must be true for a Money-path PR, or any PR touching a path in `.github/CODEOWNERS` (trading code), to merge:
 
 | PR author | Who approves | How GitHub enforces it |
 |---|---|---|
-| `devin-ai-integration[bot]`, `agentfx-claude[bot]`, `agentfx-pe[bot]` | Wilson approves the latest commit in GitHub | `pr-policy` (required check) passes a Money-path ticket only with the approver's review of the latest commit. The ruleset requires a code-owner review for code-owned paths. Auto-merge then runs as `agentfx-fleet-bot` |
+| `devin-ai-integration[bot]`, `agentfx-claude[bot]`, `agentfx-pe[bot]` | Wilson approves the latest commit in GitHub | `pr-policy` (required check) passes a Money-path ticket only with the approver's review of the latest commit. The ruleset requires a code-owner review for the owned trading paths. Auto-merge then runs as `agentfx-fleet-bot` |
 | `widarecu` (Wilson by hand or through the laptop) | Nobody can: GitHub refuses an author's own approval | Wilson merges it himself (decision 1). `pr-policy` should say so plainly ("authored by the approver: merge by hand") instead of waiting for an approval that cannot arrive |
 | Anyone else | Not accepted | No other identity has write access to the repo |
 
