@@ -901,11 +901,12 @@ class Settings(BaseSettings):
     PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT: float = Field(
         default=0.05,
         gt=0,
-        le=1,
+        le=0.5,
         env="PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT",
         description=(
             "Fraction of account balance targeted by the initial broker stop "
-            "for paper trades with a minimum hold, subject to the 3x DSL stop floor."
+            "for paper trades with a minimum hold, subject to the 3x DSL stop floor "
+            "and the half-entry-price distance cap."
         ),
     )
 

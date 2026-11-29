@@ -34,6 +34,7 @@ halted with zero trades because of that gap. US-024 closes it.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -1985,13 +1986,14 @@ def _open_position_and_persist(
     raw_cap = risk_cfg.get("max_position_size_units")
     safety_cap = int(raw_cap) if raw_cap and int(raw_cap) > 10_000 else None
     leverage = configured_leverage(run.parameters or {})
+    entry_close = float(df["close"].iloc[-1])
     sizing = compute_position_units(
         instrument=instrument,
         balance=balance_account,
         account_currency=account_currency,
         risk_pct=risk_pct_dsl,
         stop_pips=float(sl_pips_dsl or 0),
-        entry_close=float(df["close"].iloc[-1]),
+        entry_close=entry_close,
         safety_cap_units=safety_cap,
         client=client,
         leverage=leverage,
@@ -2027,25 +2029,58 @@ def _open_position_and_persist(
         from agentfx.api.core.config import settings
 
         account_pct = settings.PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT
-        catastrophic_sl_pips = compute_catastrophic_sl_pips(
+        pip_size = pip_size_for_pair(instrument)
+        catastrophic_stop = compute_catastrophic_sl_pips(
             stop_pips=sl_pips_dsl,
             balance=float(broker_balance) if broker_balance else None,
             units=sizing.capped_units,
             pip_value_account=sizing.pip_value_account,
             account_pct=account_pct,
+            entry_price=entry_close,
+            pip_size=pip_size,
         )
-        stop_audit = {
-            "catastrophic_sl_pips": catastrophic_sl_pips,
-            "catastrophic_sl_account_pct": account_pct,
-        }
-        if catastrophic_sl_pips is not None:
-            broker_sl_pips = catastrophic_sl_pips
+        if catastrophic_stop is not None:
+            broker_sl_pips = catastrophic_stop.distance_pips
+            cap_note = (
+                ", capped at half the entry price" if catastrophic_stop.capped else ""
+            )
             stop_note = (
                 f"broker catastrophic SL: {broker_sl_pips} pips "
-                f"(target {account_pct:.2%} of account balance)"
+                f"({catastrophic_stop.effective_account_pct:.2%} of balance, "
+                f"target {account_pct:.2%}{cap_note})"
             )
+            stop_audit = {
+                "catastrophic_sl_pips": broker_sl_pips,
+                "catastrophic_sl_capped": catastrophic_stop.capped,
+                "catastrophic_sl_effective_account_pct": (
+                    catastrophic_stop.effective_account_pct
+                ),
+            }
         else:
-            stop_note += " (catastrophic stop inputs unavailable or invalid)"
+            fallback_note = "catastrophic stop unavailable"
+            if broker_sl_pips * pip_size >= entry_close:
+                safe_pips = math.floor(entry_close * 0.5 / pip_size)
+                if safe_pips < 1:
+                    _write_decision(
+                        db,
+                        run,
+                        action="USER_SIGNAL_SKIPPED_STALE",
+                        reason="entry price too low for a positive broker stop",
+                        outputs={"paper_run_id": run.id, "entry_price": entry_close},
+                    )
+                    if order_row is not None:
+                        order_row.status = "canceled"
+                        db.commit()
+                    return
+                broker_sl_pips = safe_pips
+                fallback_note += "; legacy distance reduced to keep the stop positive"
+            stop_note = f"broker failsafe SL: {broker_sl_pips} pips ({fallback_note})"
+            stop_audit = {
+                "catastrophic_sl_pips": None,
+                "catastrophic_sl_capped": False,
+                "catastrophic_sl_effective_account_pct": None,
+            }
+        stop_audit["catastrophic_sl_account_pct"] = account_pct
 
     from agentfx.adapters.oanda import OandaOrderRejected
 
