@@ -654,6 +654,107 @@ class TestBoundedCiRetryLoop:
         assert len(responses) == 1
         assert "green" in responses[0][1]
 
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "pending",
+            "approved",
+            "changes_requested",
+            "stale",
+            "wrong_identity",
+            "disabled",
+            "non_pipeline",
+            "review_lookup_failed",
+            "closed",
+            "aged_out",
+        ],
+    )
+    def test_green_ci_waits_for_current_pipeline_approval(
+        self, db, monkeypatch, scenario
+    ):
+        now = datetime.now(UTC)
+        row = _seed_run(
+            db,
+            status=AgentWorkspaceRunStatus.PR_OPEN,
+            pr_url=PR_URL,
+            pr_number=412,
+            started_at=now - timedelta(hours=25) if scenario == "aged_out" else now,
+        )
+        client = _fake_client(monkeypatch, status="idle")
+        monkeypatch.setattr(settings, "AGENT_REVIEWER_ENABLED", scenario != "disabled")
+        monkeypatch.setattr(settings, "AGENT_REVIEWER_GITHUB_LOGIN", "custom[bot]")
+        monkeypatch.setattr(
+            pe_workspace.github_app, "fleet_token", lambda **kwargs: ("test-token", "")
+        )
+        reviews = []
+        if scenario in ("approved", "changes_requested", "stale", "wrong_identity"):
+            reviews.append(
+                {
+                    "commit_id": "old" if scenario == "stale" else "head",
+                    "state": (
+                        "CHANGES_REQUESTED"
+                        if scenario == "changes_requested"
+                        else "APPROVED"
+                    ),
+                    "user": {
+                        "type": "User" if scenario == "wrong_identity" else "Bot",
+                        "login": "custom[bot]",
+                    },
+                }
+            )
+        responses = {
+            "412": {
+                "state": "closed" if scenario == "closed" else "open",
+                "head": {"sha": "head"},
+                "changed_files": 1,
+            },
+            "check-runs": {
+                "check_runs": [
+                    {
+                        "name": "CI required",
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ]
+            },
+            "files": [
+                {
+                    "filename": (
+                        "README.md" if scenario == "non_pipeline" else ".github/ci"
+                    )
+                }
+            ],
+            "reviews": reviews,
+        }
+        requested = []
+
+        def get(url, **kwargs):
+            resource = url.rsplit("/", 1)[-1]
+            requested.append(resource)
+            code = (
+                502
+                if resource == "reviews" and scenario == "review_lookup_failed"
+                else 200
+            )
+            return SimpleNamespace(status_code=code, json=lambda: responses[resource])
+
+        monkeypatch.setattr(pe_workspace.requests, "get", get)
+        pe_workspace.poll_open_pr_ci(db, client=client, now=now)
+        db.refresh(row)
+        archived = scenario in (
+            "approved",
+            "disabled",
+            "non_pipeline",
+            "closed",
+            "aged_out",
+        )
+        assert row.ci_watch_done is archived
+        assert client.beta.sessions.archive.call_count == int(archived)
+        if scenario in ("non_pipeline", "disabled", "closed", "aged_out"):
+            assert "reviews" not in requested
+        if scenario in ("disabled", "closed", "aged_out"):
+            assert "files" not in requested
+
     def test_ci_failure_resumes_same_session_and_dedupes_sha(self, db, monkeypatch):
         row = _seed_run(
             db, status=AgentWorkspaceRunStatus.PR_OPEN, pr_url=PR_URL, pr_number=412
