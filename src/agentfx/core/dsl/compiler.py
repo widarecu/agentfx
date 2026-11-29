@@ -52,9 +52,8 @@ class CompilerError(ValueError):
     """Raised when a spec is structurally valid but semantically invalid."""
 
 
-# An execution model can report a resting broker stop fill before applying
-# the strategy's proposed transition for the bar.
-BrokerStopCheck = Callable[[int, int, float | None], float | None]
+# The execution model can reject an entry or report a resting broker stop.
+BarExecution = Callable[[int, int, float | None], tuple[int, float | None]]
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -192,7 +191,7 @@ def _apply_exits(
     open_: np.ndarray | None = None,
     *,
     wick_half_spread: float = 0.0,
-    check_broker_stop: BrokerStopCheck | None = None,
+    execute_bar: BarExecution | None = None,
 ) -> tuple[np.ndarray, dict[int, str], dict[int, float]]:
     """Walk bars with state and apply DSL exit rules to a raw position
     series.
@@ -322,8 +321,8 @@ def _apply_exits(
             elif flip_on_opposite and raw_pos[t] == -in_position:
                 next_position, reason = int(raw_pos[t]), "opposite_flip"
 
-        if check_broker_stop is not None:
-            broker_fill = check_broker_stop(t, next_position, fill)
+        if execute_bar is not None:
+            next_position, broker_fill = execute_bar(t, next_position, fill)
             if broker_fill is not None:
                 next_position, reason, fill = 0, "catastrophic_stop", broker_fill
 
@@ -370,7 +369,7 @@ class CompiledDSLStrategy(Strategy):
         self.exit_prices_by_ts: dict[pd.Timestamp, float] = {}
 
     def generate_signals(
-        self, df: pd.DataFrame, *, check_broker_stop: BrokerStopCheck | None = None
+        self, df: pd.DataFrame, *, execute_bar: BarExecution | None = None
     ) -> pd.Series:
         raw_pos = self.raw_entry_signals(df).to_numpy()
         close = df["close"].to_numpy()
@@ -388,7 +387,7 @@ class CompiledDSLStrategy(Strategy):
             self.pip_size,
             open_=open_,
             wick_half_spread=self.wick_half_spread,
-            check_broker_stop=check_broker_stop,
+            execute_bar=execute_bar,
         )
         # Translate bar-index → timestamp so the backtest engine can
         # look up the reason (and wick-mode trigger price) by signal

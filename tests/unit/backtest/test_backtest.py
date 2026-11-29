@@ -234,11 +234,11 @@ def test_backtest_min_hold_protective_fill(
     monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (-0.0365, 0.0))
     if not min_hold:
 
-        def unexpected_hold_execution(*args, **kwargs):
-            pytest.fail("zero minimum hold must stay on the original backtest path")
+        def unexpected_protective_stop(*args, **kwargs):
+            pytest.fail("zero minimum hold must not size a catastrophic stop")
 
         monkeypatch.setattr(
-            bt_module, "_MinimumHoldExecution", unexpected_hold_execution
+            bt_module, "compute_catastrophic_sl_pips", unexpected_protective_stop
         )
     condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
     spec = StrategySpec(
@@ -374,6 +374,78 @@ def test_min_hold_stop_uses_realized_balance_after_a_gap(
     assert first["balance_after"] == pytest.approx(0.94)
     assert second["exit_timestamp"] == index[5].isoformat()
     assert second["exit_price"] == pytest.approx(1.10 - 235 * 0.0001)
+
+
+@pytest.fixture
+def backtest_usd_jpy_entries(monkeypatch):
+    def run(prices, balance, min_hold, *, spread=0.0, rate_limit=60):
+        index = pd.date_range("2026-01-01", periods=len(prices), freq="min", tz="UTC")
+        candles = pd.DataFrame(
+            {col: prices for col in ("open", "high", "low", "close")}, index=index
+        )
+        monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+        monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
+        spec = StrategySpec(
+            entry=EntryConditions(
+                long=Comparison(lhs=IndicatorCall(ind="close"), cmp="<", rhs=151)
+            ),
+            exit=ExitRules(
+                stop_pips=9,
+                target_pips=40,
+                min_hold_bars=min_hold,
+                max_hold_bars=10,
+                eval_mode="wick",
+            ),
+            size=SizeRules(risk_pct=0.0066),
+        )
+        result = bt_module.run_backtest_from_db(
+            instrument="USD_JPY",
+            strategy_name="dsl",
+            strategy_params={"spec": spec},
+            capture_signals=True,
+            spread_pips=spread,
+            account_balance=balance,
+            max_trades_per_hour=rate_limit,
+        )
+        return index, result
+
+    return run
+
+
+@pytest.mark.parametrize("min_hold", [3, 0], ids=["min-hold", "no-min-hold"])
+def test_dsl_rejects_unfunded_entry_before_next_affordable_entry(
+    backtest_usd_jpy_entries, min_hold
+):
+    # The 9-pip DSL stop budgets 0.99 units at 150 and 1.0098 at 153.
+    index, result = backtest_usd_jpy_entries(
+        [150, 150, 153, 153, 153, 152.8], 0.09, min_hold, rate_limit=2
+    )
+
+    (trade,) = result["trades"]
+    assert trade["entry_timestamp"] == index[2].isoformat()
+    assert trade["exit_timestamp"] == index[5].isoformat()
+    assert trade["position_size"] == 1
+    assert result["policy"]["trades_blocked"] == 0
+
+
+def test_dsl_rejects_unfunded_entry_using_balance_after_realized_loss(
+    backtest_usd_jpy_entries,
+):
+    # At the starting balance, 150 would fund one unit. The first trade's
+    # 20-pip loss and 1-pip spread leave enough only at 153.
+    index, result = backtest_usd_jpy_entries(
+        [150, 153, 153, 153, 152.8, 150, 150, 153, 153, 153, 152.8],
+        0.091,
+        3,
+        spread=1.0,
+    )
+
+    first, second = result["trades"]
+    assert first["entry_timestamp"] == index[1].isoformat()
+    assert first["exit_timestamp"] == index[4].isoformat()
+    assert first["balance_after"] == pytest.approx(0.091 - 0.21 / 153)
+    assert second["entry_timestamp"] == index[7].isoformat()
+    assert second["position_size"] == 1
 
 
 def test_reuse_candles_loads_each_window_once(monkeypatch):
