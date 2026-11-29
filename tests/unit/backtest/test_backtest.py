@@ -146,7 +146,11 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
             **{direction: Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=0)}
         ),
         exit=ExitRules(
-            stop_pips=10, target_pips=20, max_hold_bars=240, eval_mode="wick"
+            stop_pips=10,
+            target_pips=20,
+            min_hold_bars=0,
+            max_hold_bars=240,
+            eval_mode="wick",
         ),
         size=SizeRules(risk_pct=0.005),
     )
@@ -158,6 +162,7 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
         instrument="USD_JPY",
         strategy_name="dsl",
         strategy_params={"spec": spec},
+        account_balance=10_000.12,
         capture_signals=True,
     )
 
@@ -168,16 +173,25 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
     assert trade["exit_price"] == pytest.approx(trigger if gap_open else order_level)
     assert trade["spread_cost_pips"] == spread_pips
     assert trade["net_pips"] == pytest.approx(trade["pips"] - spread_pips)
+    assert trade["position_size"] == 50_001
 
 
-@pytest.mark.parametrize("balance", [10_003, 1], ids=["full-trade", "under-one-unit"])
-def test_wick_min_hold_loss_is_sized_from_failsafe_stop(monkeypatch, balance):
+@pytest.mark.parametrize(
+    ("instrument", "entry_price", "pip_size", "balance", "units", "gross_loss"),
+    [
+        ("EUR_USD", 1.1000, 0.0001, 10_003, 3_000, 30.0),
+        ("EUR_USD", 1.1000, 0.0001, 1, 0, 0.0),
+        ("USD_JPY", 150.0, 0.01, 10_003, 4_501, 4_501 / 150),
+    ],
+    ids=["full-trade", "under-one-unit", "jpy-quote"],
+)
+def test_wick_min_hold_loss_is_sized_from_failsafe_stop(
+    monkeypatch, instrument, entry_price, pip_size, balance, units, gross_loss
+):
     times = pd.date_range("2026-01-01", periods=5, freq="min", tz="UTC")
+    prices = [entry_price - pips * pip_size for pips in (0, 0, 20, 50, 100)]
     df = pd.DataFrame(
-        {
-            col: [1.1000, 1.1000, 1.0980, 1.0950, 1.0900]
-            for col in ("open", "high", "low", "close")
-        },
+        {col: prices for col in ("open", "high", "low", "close")},
         index=times,
     )
     df["volume"] = 1
@@ -198,7 +212,7 @@ def test_wick_min_hold_loss_is_sized_from_failsafe_stop(monkeypatch, balance):
     monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
 
     result = bt_module.run_backtest_from_db(
-        instrument="EUR_USD",
+        instrument=instrument,
         strategy_name="dsl",
         strategy_params={"spec": spec},
         account_balance=balance,
@@ -206,7 +220,7 @@ def test_wick_min_hold_loss_is_sized_from_failsafe_stop(monkeypatch, balance):
         capture_signals=True,
     )
 
-    if balance == 1:
+    if units == 0:
         assert result["trades"] == []
         assert result["sizing"]["ending_balance"] == balance
         return
@@ -216,8 +230,8 @@ def test_wick_min_hold_loss_is_sized_from_failsafe_stop(monkeypatch, balance):
     assert trade["exit_timestamp"] == times[4].isoformat()
     assert trade["exit_reason"] == "stop"
     assert trade["pips"] == pytest.approx(-100)
-    assert trade["position_size"] == 3_000
-    assert trade["gross_pnl_dollars"] == pytest.approx(-30)
+    assert trade["position_size"] == units
+    assert trade["gross_pnl_dollars"] == pytest.approx(-gross_loss)
     assert -trade["gross_pnl_dollars"] <= balance * spec.size.risk_pct
 
 
