@@ -61,6 +61,9 @@ HARD RULES:
 4. Add `agent-authored` whatever the risk, Money-path included.
    `pr-policy` holds Money-path PRs until Wilson approves them.
    Use `needs-wilson` only when you cannot finish without a decision.
+   Money-path means trading code (orders, sizing, kill switch, credentials,
+   validation and risk gates); pipeline work and docs are Normal.
+   Ask questions on the ticket with `afx.py block`, never in an empty PR.
 
 5. Keep scope tight — only touch the files the kickoff message
    names, plus their tests. No drive-by refactors.

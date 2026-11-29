@@ -10,11 +10,11 @@ paths:
 
 # CI, deploy and branch-flow files
 
-These files control what reaches `main` and staging. Changes that touch deploy gates are **Risk: Money-path**, and `.github/` is in `.github/CODEOWNERS`, so Wilson reviews them before they merge (CLAUDE.md rule 3).
+These files control what reaches `main` and staging. These are **Risk: Normal**: they merge without Wilson while nothing trades real money (AFX-188; AFX-190 revisits this before live). Only `.github/CODEOWNERS` itself stays owned, so the trading protection can't be dropped (CLAUDE.md rule 3).
 
 Read `planning/runbooks/delivery-pipeline.md` before changing any of:
 - `ci.yml`: the only PR gate; `CI required` must fail when any job fails. The OANDA practice key stays out of PR runs.
-- `pr-policy.yml` / `scripts/pr_policy.py` / `pr-review-relay.yml`: one AFX ticket per PR, ticket state, Money-path approval, squash auto-merge only for `agent-authored`.
+- `pr-policy.yml` / `scripts/pr_policy.py` / `pr-review-relay.yml`: one AFX ticket per PR, ticket state, Money-path approval (trading code only), squash auto-merge only for `agent-authored`.
 - `deploy.yml` "Sync tickets" (`scripts/afx.py deploy-sync`): the only thing allowed to set Linear issues to Done or (after a failed deploy) Blocked.
 - `delivery-reconcile.yml`: daily replay of a missed sync plus the drift digest; it never moves other tickets.
 

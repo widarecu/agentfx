@@ -35,7 +35,8 @@ The rewrite: Linear is the authoritative queue, the DB
       - On WORKSPACE_FAILED: rollback_to_ready so next tick retries.
       - On RUNNING: Linear's own GitHub integration moves the issue
         to In Review once a PR opens; poll loop detects the title
-        prefix and `[NEEDS DESIGN]` triggers `flag_needs_design`.
+        prefix and `[NEEDS DESIGN]` triggers `flag_needs_design` (legacy
+        detection; sessions now ask via `afx.py block`).
 """
 
 from __future__ import annotations
@@ -395,7 +396,7 @@ def _build_task_spec(
       - `linear_issue_identifier` — explicitly the AFX-NN string, so
         the row and the retry gate can group attempts by issue.
       - `narrative` — rendered Linear description + branch-gate
-        instructions + `[NEEDS DESIGN]` escape hatch.
+        instructions + the ask-on-the-ticket escape hatch.
     """
     from agentfx.agents.fleet.pe_workspace import WorkspaceTaskSpec
 
@@ -420,7 +421,7 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
     - Branch gate (never push to main)
     - Risk-aware instructions (Money-path → still `agent-authored`;
       `pr-policy` holds it for Wilson's approval)
-    - `[NEEDS DESIGN]` escape hatch for ambiguous requirements
+    - escape hatch for ambiguous requirements: `afx.py block`, no empty PR
     """
     lines: list[str] = []
     lines.append(f"# {issue.identifier}: {issue.title}")
@@ -442,6 +443,19 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
             "or ask for a design decision — see **Escape hatch** below.)_"
         )
         lines.append("")
+
+    if issue.comments:
+        lines.append("## Ticket comments")
+        lines.append("")
+        lines.append(
+            "Comments from Wilson are decisions: they override any open "
+            "question in the description. Oldest first."
+        )
+        lines.append("")
+        for c in issue.comments:
+            lines.append(f"**{c.author}** ({c.created_at}):")
+            lines.append(c.body)
+            lines.append("")
 
     lines.append(f"**Linear URL:** {issue.url}")
     lines.append(f"**Labels:** {', '.join(sorted(issue.labels)) or '(none)'}")
@@ -474,8 +488,9 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
         lines.append("## ⚠ Money-path risk")
         lines.append("")
         lines.append(
-            "- This ticket has the **Risk: Money-path** label (order "
-            "execution, sizing, kill switch, credentials, deploy gates).\n"
+            "- This ticket has the **Risk: Money-path** label (code that "
+            "places, sizes or closes orders, the kill switch, broker and "
+            "user credentials, the validation and risk gates).\n"
             "- Still add the `agent-authored` label (Workflow step 8). "
             "Do NOT add `needs-wilson` for risk alone: `pr-policy` holds "
             "the PR until Wilson approves its latest commit, then it "
@@ -524,20 +539,19 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
     )
     lines.append("")
 
-    lines.append("## Escape hatch — `[NEEDS DESIGN]`")
+    lines.append("## Escape hatch — ask on the ticket, never in an empty PR")
     lines.append("")
     lines.append(
-        "**If this task requires a design decision only Wilson can make** "
+        "**If this task requires a product decision only Wilson can make** "
         "(ambiguous requirements, missing acceptance criteria, a trade-off "
-        "between approaches, no clear right answer): **DO NOT GUESS.** "
-        "Instead, open a PR with:\n\n"
-        "- Branch: `agent/<task-slug>-design-questions` (empty commit is fine)\n"
-        f"- Title: `[NEEDS DESIGN] {issue.identifier}: <summary of the question>`\n"
-        "- Body: list each question + the trade-offs you see.\n"
-        "- **DO NOT** add the `agent-authored` label (auto-merge won't fire anyway).\n\n"
-        "Opening the PR tells the fleet poll loop to label the Linear "
-        "issue `needs-wilson` and comment with the PR link so Wilson sees "
-        "it in both his GitHub and Linear queues."
+        "between approaches, no clear right answer): **DO NOT GUESS and "
+        "DO NOT open an empty PR.** First re-read the ticket description "
+        "and the ticket comments above: Wilson may already have "
+        "answered. If not, run\n\n"
+        f'`python3 scripts/afx.py block {issue.identifier} "<question, with '
+        'options and a recommendation>"`\n\n'
+        "and stop. That marks the ticket Blocked with `needs-wilson` and "
+        "puts the question where Wilson will see it."
     )
     lines.append("")
 
@@ -602,18 +616,16 @@ def _render_publishing_section(identifier: str) -> list[str]:
         "",
         _GH_API_PUBLISH_EXAMPLE,
         "",
-        "3. **If both fail: do NOT die silently.** Open a `[NEEDS WILSON]` "
-        "PR against the current HEAD of `main` (an empty-commit "
-        "branch off it is fine) titled "
-        f"`[NEEDS WILSON] {identifier}: publish failed — <short summary>` "
-        f"(keep `{identifier}` in the title so the Linear link survives). "
-        "Label it `needs-wilson`, NOT `agent-authored`. The PR body must "
-        "contain the full diff (`git format-patch --stdout "
-        "origin/main..HEAD`) and the commands Wilson needs to "
-        "apply it from a normal clone, e.g. `git fetch origin && git "
-        "checkout -b <branch> origin/main && git am < "
-        "change.patch && git push -u origin <branch>`.",
-        "4. If even that PR cannot be opened, end your final message with "
+        "3. **If both fail: do NOT die silently, and do NOT open an empty "
+        "PR.** Run "
+        f'`python3 scripts/afx.py block {identifier} "publish failed: '
+        '<short summary>"` so the ticket is Blocked with `needs-wilson`. '
+        "Put the full diff (`git format-patch --stdout origin/main..HEAD`) "
+        "in a ticket comment if you can, or say where it is, with the "
+        "commands to apply it from a normal clone, e.g. `git fetch origin "
+        "&& git checkout -b <branch> origin/main && git am < change.patch "
+        "&& git push -u origin <branch>`.",
+        "4. If even that cannot be done, end your final message with "
         "a line that reads exactly `PUBLISH FAILED AFTER FALLBACKS`, "
         "followed by the full patch and the apply commands, so the PE "
         "poll loop flags the Linear ticket for Wilson.",

@@ -33,7 +33,8 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 
 - **One winner.** Linear can't do "change the status only if it is still Ready", so the claim is decided on GitHub: the winner is whoever first creates the tag `afx-claim/AFX-<n>/<when the ticket entered Ready>`. GitHub refuses a second create of the same tag, so of two takers racing for one ticket exactly one starts; the other is told who has it and stops. A ticket put back into Ready gets a fresh tag.
 - **What Linear shows.** Status is the only claim: Ready → In Progress, plus one comment "Claimed by <taker>: <session or branch>". Assignee stays Wilson and delegate is never set (delegating can itself launch a Linear agent session).
-- **With or without a Linear key.** With `LINEAR_API_KEY` the command does it all in place (it also needs `gh` or `GH_TOKEN` for the tag). Without it (Devin and other keyless sessions) it pushes an `afx-request/<id>` branch; the `afx-request.yml` workflow runs the same code from `main` with the repo's credentials (the workflows authenticate as the AgentFX Pipeline app user), reports the verdict on that commit, deletes the branch, and the command prints the verdict. It needs only `git push` plus a GitHub token to read the verdict (`GH_TOKEN`, which Devin sessions have). The script needs Python 3.11+: in a Devin VM run it as `.venv/bin/python scripts/afx.py ...`, since the system `python3` there is 3.10.
+- **With or without a Linear key.** With Linear credentials the command does it all in place (it also needs GitHub credentials for the tag). Without them (Devin and other keyless sessions) it pushes an `afx-request/<id>` branch; the `afx-request.yml` workflow runs the same code from `main`, signs in to Linear as the AgentFX Pipeline app user, reports the verdict as a commit status, and deletes the branch. The command reads and prints that status using `GH_TOKEN`, `GITHUB_TOKEN` or `gh auth token`, in that order. The script needs Python 3.11+: in a Devin VM run it as `.venv/bin/python scripts/afx.py ...`.
+- **Devin's GitHub identity.** The session uses the Devin.ai Integration GitHub App for Git and `gh`; the app can read the claim verdict without a separately configured `GH_TOKEN` or a personal token from Wilson. The **Product Engineer** Devin Bot has its own PR-authorship setting, which let sessions it started open PRs #192, #195 and #199 as its owner, Wilson, through the authorized app. The organization-level **Open PRs as: Devin** setting does not override it. Wilson has been asked to turn off the Bot setting; that change has not been confirmed. Revoking Devin.ai Integration under his GitHub **Settings → Applications → Authorized GitHub Apps** is the fallback if a PR still opens as him. When a PR from the Bot's session is opened without specifying a user as author, GitHub records `devin-ai-integration[bot]` (as on [PR #226](https://github.com/widarecu/agentfx/pull/226)). See [identities G4 and G5](identities.md#github-credentials-that-can-write).
 - **The fleet** claims with the same function before it launches a worker and tells the worker not to claim again. It doesn't use an empty assignee as its pickup gate. Delegating a ticket to the PE in Linear claims it the same way before the session starts; if the claim is refused no session starts and the Linear agent session gets one error saying why, and if the dispatch then fails the ticket goes back to Ready. The fleet's claim signs in to GitHub as the `agentfx-pe` App; if the App is half set up or its token can't be minted, the claim fails and nothing is dispatched (it never falls back to `GITHUB_TOKEN`).
 - **Retries.** Only the taker that created the tag is told to start; any later `afx start` on the ticket is refused, even from a session with the same name. If a claim's outcome is unknown, check the ticket's claim comment in Linear instead of retrying. Re-running `afx block` with the same question posts nothing new.
 
@@ -55,7 +56,7 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 - **Exactly one AFX ID in the title and branch.** `pr-policy` fails a PR that names none or several, and deploy sync can only close a ticket the title or branch names.
 - **Other tickets:** Linear reads the PR body too. Closing words ("Fixes", "Closes", "Resolves") before an ID close that ticket on merge, and linking words ("Part of", "Related to", "Refs") link the PR to it, so the PR-opened automation can move it to In Review. Mention another ticket only when the reader needs it, without those words in front of the ID, and check afterwards that it didn't move.
 - **Squash merge only**; the squash title is the PR title, so the ticket ID lands on `main`.
-- **`agent-authored`** is what lets `pr-policy` auto-merge. Leave it off a handoff PR (`[NEEDS DESIGN]`, `[NEEDS WILSON]`): those merge only by hand.
+- **`agent-authored`** is what lets `pr-policy` auto-merge. Never open an empty PR to ask a question: put it on the ticket with `afx.py block`. Old `[NEEDS DESIGN]` / `[NEEDS WILSON]` PRs merge only by hand.
 
 ## 4. Review: normal and Money-path
 
@@ -63,12 +64,13 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 1. the PR names exactly one AFX ticket, in **In Progress** or **In Review**;
 2. `CI required` passed on the PR's latest commit;
 3. the PR has no merge conflict with `main`;
-4. if the ticket has **Risk: Money-path** (order execution, sizing, kill switch, credentials, deploy gates), Wilson has approved the PR's latest commit.
+4. if the ticket has **Risk: Money-path** (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates), Wilson has approved the PR's latest commit.
 
 When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash) pinned to that commit. A new push re-runs everything.
 
-- **Normal risk:** auto-merges on green, no human review, unless the diff touches a code-owned path.
-- **Money-path code:** `.github/CODEOWNERS` lists the files that implement order execution, sizing, kill switch, credentials and deploy gates (plus `.github/` and the delivery scripts). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
+- **Normal risk:** auto-merges on green, no human review, unless the diff touches a path in `.github/CODEOWNERS`.
+- **Money-path code:** `.github/CODEOWNERS` lists the files that place, size and close orders, the kill switch, credentials, and the validation and risk gates (plus `CODEOWNERS` itself, so the list can't be dropped). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
+- **Not Money-path:** CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery and Linear automation, agent identities and tokens, docs. They merge without Wilson. This is the paper-trading-period rule (decided 2026-11-29); AFX-190 re-tightens it before live trading.
 - A Money-path PR authored by the approver (Wilson's laptop PRs) can't be approved, since GitHub bars self-approval. `pr-policy` fails it saying so, and Wilson merges it by hand. Only a person's review counts, never a GitHub App's.
 - Don't add `needs-wilson` for risk alone; it is for real blockers.
 - A review triggers the "PR review relay" workflow, which re-runs `pr-policy`, so Wilson's approval takes effect without a new push. The `main` ruleset drops an approval on every new push, so he approves again after any later commit.
@@ -104,7 +106,7 @@ Railway's service settings for the backend (Dockerfile builder, `/health` check,
 
 - Moves tickets out of Triage, into Ready, and to Canceled.
 - Answers `needs-wilson` tickets.
-- Reviews PRs that need his code-owner review or a Money-path approval.
+- Reviews PRs that touch trading code or carry a Money-path approval request.
 - Owns the GitHub ruleset, the Linear integration settings, `AFX_DEPLOY_SYNC_MODE` and the hosted PE prompt ([cutover checklist](delivery-cutover-checklist.md)).
 
 ## Migrations

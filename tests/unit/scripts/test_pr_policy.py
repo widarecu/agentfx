@@ -314,11 +314,11 @@ class TestApproverResolution:
         assert pp.codeowners_approver() == pp.DEFAULT_APPROVER
 
     def test_owner_from_codeowners(self, tmp_path):
-        path = self._owners(tmp_path, "/scripts/pr_policy.py   @someone  # note\n")
+        path = self._owners(tmp_path, "/.github/CODEOWNERS   @someone  # note\n")
         assert pp.resolve_approver(None, path) == "someone"
 
     def test_override_wins(self, tmp_path):
-        path = self._owners(tmp_path, "/scripts/pr_policy.py @someone\n")
+        path = self._owners(tmp_path, "/.github/CODEOWNERS @someone\n")
         assert pp.resolve_approver("other", path) == "other"
 
     @pytest.mark.parametrize(
@@ -326,11 +326,11 @@ class TestApproverResolution:
         [
             None,
             "",
-            "/scripts/afx.py @someone\n",
-            "/scripts/pr_policy.py\n",
-            "/scripts/pr_policy.py @a @b\n",
-            "/scripts/pr_policy.py @org/team\n",
-            "/scripts/pr_policy.py someone\n",
+            "/src/x.py @someone\n",
+            "/.github/CODEOWNERS\n",
+            "/.github/CODEOWNERS @a @b\n",
+            "/.github/CODEOWNERS @org/team\n",
+            "/.github/CODEOWNERS someone\n",
             "\x00\xff not text",
         ],
         ids=[

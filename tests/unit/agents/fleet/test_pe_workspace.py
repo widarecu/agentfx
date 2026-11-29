@@ -78,6 +78,14 @@ def test_workspace_prompt_requires_repo_guidance(build_prompt) -> None:
     ) in prompt
 
 
+def test_managed_kickoff_blocks_on_the_ticket_not_an_empty_pr() -> None:
+    """AFX-188: a failed publish ends in `afx.py block`, never a
+    `[NEEDS WILSON]` PR."""
+    prompt = pe_workspace._build_managed_kickoff(spec=_spec(), agent_branch="agent/x")
+    assert "afx.py block" in prompt
+    assert "[NEEDS WILSON]" not in prompt
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Budget / cap
 # ─────────────────────────────────────────────────────────────────────
