@@ -85,8 +85,8 @@ def git_repo(tmp_path):
     [
         (
             (
-                "README.md",
-                ".claude/rules/ci.md",
+                "ROADMAP.md",
+                "docs/nested/guide.md",
                 "planning/nested/diagram.svg",
                 "LICENSE",
                 ".gitignore",
@@ -94,9 +94,13 @@ def git_repo(tmp_path):
             ),
             "docs_only=true\n",
         ),
-        ((".claude/hooks/check.sh", "README.md"), "docs_only=false\n"),
-        ((".github/workflows/ci.yml", "README.md"), "docs_only=false\n"),
-        (("notes\nscript.py", "README.md"), "docs_only=false\n"),
+        ((".claude/hooks/check.sh", "ROADMAP.md"), "docs_only=false\n"),
+        ((".github/workflows/ci.yml", "ROADMAP.md"), "docs_only=false\n"),
+        (("notes\nscript.py", "ROADMAP.md"), "docs_only=false\n"),
+        (("config/linear/templates/finding.md",), "docs_only=false\n"),
+        ((".claude/skills/work-issue/SKILL.md",), "docs_only=false\n"),
+        (("planning/runbooks/pe-managed-agents-setup.md",), "docs_only=false\n"),
+        (("README.md",), "docs_only=false\n"),
         ((), "docs_only=false\n"),
     ],
 )

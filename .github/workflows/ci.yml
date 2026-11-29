@@ -57,6 +57,15 @@ jobs:
           docs_only=false
           while IFS= read -r -d '' path; do
             case "$path" in
+              # Templates, agent guidance and files exercised as test inputs
+              # need the full suite even when they match a docs pattern.
+              config/*|src/*|scripts/*|tests/*|.claude/*|AGENTS.md|CLAUDE.md|README.md|\
+              planning/runbooks/branch-flow.md|planning/runbooks/cloud-agent-setup.md|\
+              planning/runbooks/delivery-pipeline.md|planning/runbooks/linear-operating-model.md|\
+              planning/runbooks/pe-managed-agents-setup.md)
+                docs_only=false
+                break
+                ;;
               planning/*|*.md|LICENSE|.gitignore|portal/web/wireframes/*)
                 docs_only=true
                 ;;
