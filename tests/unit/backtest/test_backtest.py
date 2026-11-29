@@ -376,6 +376,58 @@ def test_min_hold_stop_uses_realized_balance_after_a_gap(
     assert second["exit_price"] == pytest.approx(1.10 - 235 * 0.0001)
 
 
+def test_catastrophic_halt_does_not_carry_rejected_entries_into_next_day(monkeypatch):
+    index = pd.date_range("2026-06-10 23:55", periods=12, freq="min", tz="UTC")
+    close = [
+        1.11,
+        1.10,
+        1.10,
+        1.11,
+        1.10,
+        1.10,
+        1.10,
+        1.11,
+        1.10,
+        1.099,
+        1.097,
+        1.097,
+    ]
+    candles = pd.DataFrame(
+        {"open": close, "high": close, "low": close, "close": close, "volume": 1},
+        index=index,
+    )
+    candles.loc[index[2], ["open", "low"]] = 1.07
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    spec = StrategySpec(
+        entry=EntryConditions(
+            long=Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
+        ),
+        exit=ExitRules(stop_pips=20, target_pips=40, min_hold_bars=3, max_hold_bars=8),
+        size=SizeRules(risk_pct=0.005),
+    )
+    result = bt_module.run_backtest_from_db(
+        instrument="EUR_USD",
+        strategy_name="dsl",
+        strategy_params={"spec": spec},
+        capture_signals=True,
+        spread_pips=0.0,
+        max_trades_per_hour=4,
+    )
+
+    assert result["trades"][0]["exit_reason"] == "catastrophic_stop"
+    assert result["policy"]["halted_days"] == 1
+    assert result["policy"]["trades_blocked"] == 0
+    entries = [
+        signal["timestamp"]
+        for signal in result["signals"]
+        if signal["signal_type"] == "entry_long"
+    ]
+    assert entries == [index[1].isoformat(), index[8].isoformat()]
+    assert result["trades"][1]["exit_timestamp"] == index[11].isoformat()
+    assert result["trades"][1]["exit_reason"] == "stop"
+
+
 def test_reuse_candles_loads_each_window_once(monkeypatch):
     """AFX-153: the robustness check backtests many variants of one
     strategy on the same OOS folds; inside `reuse_candles` each window

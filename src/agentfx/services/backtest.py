@@ -420,7 +420,6 @@ class _MinimumHoldExecution:
         self.day_ends = day_end_flags(df.index)
         self.policy = PolicyWalk(policy)
         self.trade: _OpenTrade | None = None
-        self.positions: list[float] = []
         self.swaps: list[float] = []
         self.protective_fills: dict[int, float] = {}
         self.protective_returns: dict[int, float] = {}
@@ -474,7 +473,9 @@ class _MinimumHoldExecution:
         extreme = self.low[bar] if side > 0 else self.high[bar]
         return trade.stop_price if side * (extreme - trigger) <= 0 else None
 
-    def step(self, bar: int, desired: int, signal_fill: float | None) -> float | None:
+    def step(
+        self, bar: int, desired: int, signal_fill: float | None
+    ) -> tuple[int, float | None]:
         trade = self.trade
         broker_fill = self._protective_fill(bar, trade) if trade is not None else None
         broker_return = None
@@ -490,7 +491,6 @@ class _MinimumHoldExecution:
             end_of_day=self.day_ends[bar],
             broker_stop_return=broker_return,
         )
-        self.positions.append(position)
         # A stopped trade held exposure into the fill bar even though
         # the closing signal is flat.
         financed_position = (
@@ -533,7 +533,7 @@ class _MinimumHoldExecution:
                 self.trade = None
         if self.trade is None and position:
             self.trade = self._enter(bar, fill, position)
-        return broker_fill
+        return int(position), broker_fill
 
 
 def _simulate_signals(
@@ -560,8 +560,9 @@ def _simulate_signals(
             slippage_pips,
             financing,
         )
-        strategy.generate_signals(df, check_broker_stop=execution.step)
-        signals = pd.Series(execution.positions, index=df.index, dtype=float)
+        signals = strategy.generate_signals(df, execute_bar=execution.step).astype(
+            float
+        )
         result = execution.policy.result(signals)
         swap_ret = pd.Series(execution.swaps, index=df.index, dtype=float)
     else:

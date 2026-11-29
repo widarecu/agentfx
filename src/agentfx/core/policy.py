@@ -48,6 +48,15 @@ class PolicyWalk:
         end_of_day: bool,
         broker_stop_return: float | None = None,
     ) -> float:
+        day = ts.date()
+        if day != self._day:
+            self._day = day
+            self._equity = 1.0
+            self._peak = None
+            self._halted = False
+        if self._halted:
+            return 0.0
+
         broker_stop = broker_stop_return is not None
         desired = (
             0.0
@@ -71,27 +80,23 @@ class PolicyWalk:
                 self._accepted_trade_times.append(ts)
                 self._position = float(desired)
 
-        day = ts.date()
-        if day != self._day:
-            self._day = day
-            self._equity = 1.0
-            self._peak = None
-            self._halted = False
-        if not self._halted:
-            bar_return = (
-                broker_stop_return if broker_stop else price_return * self._position
-            )
-            self._equity *= 1.0 + bar_return
-            self._peak = (
-                self._equity if self._peak is None else max(self._peak, self._equity)
-            )
-            threshold = self.cfg.daily_loss_threshold
-            if (self._peak != 0 and 1.0 - self._equity / self._peak >= threshold) or (
-                (broker_stop or end_of_day) and 1.0 - self._equity >= threshold
-            ):
-                self._halted = True
-                self.halted_days += 1
-        return 0.0 if self._halted else self._position
+        bar_return = (
+            broker_stop_return
+            if broker_stop_return is not None
+            else price_return * self._position
+        )
+        self._equity *= 1.0 + bar_return
+        self._peak = (
+            self._equity if self._peak is None else max(self._peak, self._equity)
+        )
+        threshold = self.cfg.daily_loss_threshold
+        if (self._peak != 0 and 1.0 - self._equity / self._peak >= threshold) or (
+            (broker_stop or end_of_day) and 1.0 - self._equity >= threshold
+        ):
+            self._halted = True
+            self.halted_days += 1
+            self._position = 0.0
+        return self._position
 
     def result(self, signals: pd.Series) -> PolicyResult:
         return PolicyResult(signals, self.trades_blocked_rate, self.halted_days)
