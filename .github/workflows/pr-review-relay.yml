@@ -3,7 +3,8 @@ name: PR review relay
 # Review events can't reach secrets or the `fleet-bot` environment, so this
 # does nothing itself: finishing fires pr-policy.yml (workflow_run), which
 # re-checks the PR from `main`'s context (AFX-120). No permissions, no
-# checkout.
+# checkout. GitHub starts no run here while the PR conflicts with `main`;
+# pr-policy.yml's push and schedule sweeps cover that case (AFX-162).
 on:
   pull_request_review:
     types: [submitted, edited, dismissed]

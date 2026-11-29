@@ -937,3 +937,51 @@ class TestSweep:
     def test_status_unreadable_exits_error(self, gh, lin):
         gh.fail_on = "/status?"
         assert _run(gh, lin, "--sweep") == pp.EXIT_ERROR
+
+    def test_two_prs_cleared_together_both_get_auto_merge(self, gh, lin, tmp_path):
+        """One push clears conflicts on PRs 7 and 8: both are enabled, each
+        pinned to its own head."""
+        lin.add("AFX-2", "In Review")
+        gh.add_pr(
+            8,
+            mergeable=True,
+            mergeable_state="blocked",
+            title="Fix the other thing",
+            head={"ref": "agent/AFX-2-other", "sha": "sha8"},
+        )
+        gh.review(7, "widarecu", "APPROVED")
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--sweep", output=out) == pp.EXIT_OK
+        assert _outputs(out) == {
+            "eligible": "true",
+            "pr": "7 8",
+            "sha": f"{HEAD} sha8",
+            "disable": "",
+        }
+
+    def test_one_unreadable_pr_does_not_stop_the_sweep(self, gh, lin, tmp_path, capsys):
+        gh.add_pr(8, mergeable=True, mergeable_state="blocked", head={"sha": "sha8"})
+        gh.review(7, "widarecu", "APPROVED")
+        gh.fail_on = f"/commits/{HEAD}/status"
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--sweep", output=out) == pp.EXIT_ERROR
+        err = capsys.readouterr().err
+        assert "#7:" in err
+        assert [sha for sha, _ in gh.statuses] == ["sha8"]
+
+    def test_one_pr_failing_its_check_does_not_stop_the_sweep(self, gh, lin, capsys):
+        lin.add("AFX-2", "In Review")
+        gh.add_pr(
+            8,
+            mergeable=True,
+            mergeable_state="blocked",
+            head={"ref": "agent/AFX-2-other", "sha": "sha8"},
+        )
+        gh.fail_on = "/pulls/7/reviews"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_ERROR
+        assert "sha8" in [sha for sha, _ in gh.statuses]
+
+    def test_sweep_does_not_wait_for_unknown_mergeability(self, gh, lin):
+        gh.unsettled[7] = 10
+        _run(gh, lin, "--sweep")
+        assert gh.slept == []

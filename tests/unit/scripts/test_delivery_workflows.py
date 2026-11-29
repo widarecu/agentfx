@@ -146,6 +146,8 @@ class TestCutover:
         for path in _WORKFLOWS.glob("*.yml"):
             if path.name == "delivery-reconcile.yml":
                 continue  # the daily reconcile only reports
+            if path.name == "pr-policy.yml":
+                continue  # the conflict sweep (AFX-162), pinned below
             assert "schedule" not in _triggers(_load(path.name)), path.name
 
     def test_deploy_sync_is_the_only_done_writer(self):
@@ -201,7 +203,26 @@ class TestPrPolicyWorkflow:
         assert on["workflow_run"]["workflows"] == ["PR review relay", "CI"]
         assert "auto_merge_enabled" in on["pull_request_target"]["types"]
         assert "review_request_removed" in on["pull_request_target"]["types"]
-        assert "schedule" not in on and "pull_request" not in on
+        assert "pull_request" not in on
+
+    def test_sweeps_on_main_pushes_and_a_short_schedule(self, policy):
+        """AFX-162: no review relay runs on a conflicted PR, so pushes to
+        `main` and a schedule re-check the PRs whose status is stale."""
+        on = _triggers(policy)
+        assert on["push"]["branches"] == ["main"]
+        assert on["schedule"] == [{"cron": "*/5 * * * *"}]
+        job = policy["jobs"]["policy"]
+        assert "github.event_name == 'push'" in job["if"]
+        assert "github.event_name == 'schedule'" in job["if"]
+        run = _runs(job)
+        assert "target=(--sweep)" in run
+        assert run.index('-n "$PR_NUMBER"') < run.index('-n "$HEAD_SHA"')
+        assert run.index('-n "$HEAD_SHA"') < run.index("--sweep")
+        assert policy["concurrency"]["group"].endswith("|| 'sweep' }}")
+        # A cancelled sweep could leave a passing status with no auto-merge.
+        cancel = policy["concurrency"]["cancel-in-progress"]
+        assert "github.event_name != 'push'" in cancel
+        assert "github.event_name != 'schedule'" in cancel
 
     def test_relay_reruns_on_every_review_change(self, relay):
         assert set(_triggers(relay)["pull_request_review"]["types"]) == {
@@ -257,7 +278,9 @@ class TestPrPolicyWorkflow:
         assert "gh pr merge" in _runs(job) and "--auto" in _runs(job)
         merge = job["steps"][-1]
         assert merge["env"]["GH_TOKEN"] == "${{ steps.app-token.outputs.token }}"
-        assert '--match-head-commit "$HEAD_SHA"' in merge["run"]
+        # Every PR in the list is merged with its own pinned head (AFX-162).
+        assert '--match-head-commit "${shas[$i]}"' in merge["run"]
+        assert 'for i in "${!prs[@]}"' in merge["run"]
         assert "--disable-auto" in merge["run"]
         assert merge["env"]["HEAD_SHA"] == "${{ needs.policy.outputs.sha }}"
 
@@ -470,6 +493,7 @@ class TestDeliveryReconcileWorkflow:
         assert wf["jobs"]["reconcile"]["permissions"] == {
             "contents": "write",
             "pull-requests": "read",
+            "statuses": "read",
             "actions": "read",
         }
 

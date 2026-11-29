@@ -280,7 +280,10 @@ class GitHub:
         longer than the retries."""
         pr = pr if pr is not None else self.pull(number)
         for delay in MERGEABLE_RETRY_SECONDS:
-            if pr.get("mergeable") is not None or pr.get("mergeable_state") != "unknown":
+            if (
+                pr.get("mergeable") is not None
+                or pr.get("mergeable_state") != "unknown"
+            ):
                 break
             self._sleep(delay)
             pr = self.pull(number)
@@ -354,8 +357,7 @@ class GitHub:
 
 def _in_scope(pr: dict) -> bool:
     return (
-        pr.get("state") == "open"
-        and (pr.get("base") or {}).get("ref") == TARGET_BRANCH
+        pr.get("state") == "open" and (pr.get("base") or {}).get("ref") == TARGET_BRANCH
     )
 
 
@@ -391,16 +393,25 @@ def needs_recheck(github: GitHub, pr: dict, main_moved_at: str | None) -> bool:
     )
 
 
-def sweep(github: GitHub) -> list[int]:
-    """Open PRs into `main` whose `pr-policy` status needs a re-check."""
+def sweep(github: GitHub) -> tuple[list[int], int]:
+    """Open PRs into `main` whose `pr-policy` status needs a re-check, and
+    how many PRs could not be read. A PR GitHub hasn't yet worked out the
+    conflict state of is skipped, not waited for (the next sweep looks
+    again), so a sweep right after a push to `main` stays short; one
+    unreadable PR is logged and the rest are still swept."""
     numbers = github.open_pulls()
     main_moved_at = github.main_moved_at() if numbers else None
-    due = []
+    due: list[int] = []
+    failed = 0
     for number in numbers:
-        pr = github.settled_pull(number)
-        if _in_scope(pr) and needs_recheck(github, pr, main_moved_at):
-            due.append(number)
-    return due
+        try:
+            pr = github.pull(number)
+            if _in_scope(pr) and needs_recheck(github, pr, main_moved_at):
+                due.append(number)
+        except GitHubError as err:
+            failed += 1
+            print(f"#{number}: sweep could not read the PR: {err}", file=sys.stderr)
+    return due, failed
 
 
 def check(
@@ -469,19 +480,31 @@ def main(
             raise GitHubError("--repo or GITHUB_REPOSITORY is required")
         github = github or GitHub(os.environ.get("GH_TOKEN", "").strip(), args.repo)
         linear = linear or ld.LinearClient.from_env()
+        failed = 0
         if args.sweep:
-            numbers = sweep(github)
+            numbers, failed = sweep(github)
             print(f"sweep: re-checking {', '.join(map(str, numbers)) or 'none'}")
         elif args.pr:
             numbers = [args.pr]
         else:
             numbers = github.pulls_for_sha(args.head_sha)
-        code, enable, sha, disable = EXIT_OK, "", "", []
+        code = EXIT_ERROR if failed else EXIT_OK
+        enable: list[str] = []
+        shas: list[str] = []
+        disable: list[str] = []
         for number in numbers:
-            result, action = check(number, github, linear, args.approver, args.repo)
+            try:
+                result, action = check(number, github, linear, args.approver, args.repo)
+            except (ld.LinearError, GitHubError) as err:
+                if not args.sweep:
+                    raise
+                print(f"#{number}: pr-policy error: {err}", file=sys.stderr)
+                code = EXIT_ERROR
+                continue
             code = max(code, result)
-            if action.enable and not enable:
-                enable, sha = str(number), action.sha
+            if action.enable:
+                enable.append(str(number))
+                shas.append(action.sha)
             if action.disable:
                 disable.append(str(number))
     except (ld.LinearError, GitHubError) as err:
@@ -493,8 +516,10 @@ def main(
     _write_outputs(
         args.output,
         eligible="true" if enable else "false",
-        pr=enable,
-        sha=sha,
+        # Space-separated and aligned: one PR and its pinned head per
+        # auto-merge to set (a sweep can clear several PRs at once).
+        pr=" ".join(enable),
+        sha=" ".join(shas),
         disable=" ".join(disable),
     )
     return code
