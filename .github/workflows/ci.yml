@@ -1,6 +1,6 @@
 name: CI
 
-# Full PR gate for `main` (AFX-119): lint (src + tests), backend unit and
+# Full PR gate for `main` (AFX-119): lint, backend unit and
 # integration, frontend unit, type check, build and E2E.
 #
 # PRs have NO paths-ignore so `CI required` always reports. Only a confirmed
@@ -127,13 +127,13 @@ jobs:
       # Linting
       # ruff check: flags code errors and style violations.
       # ruff format --check: verifies formatting without modifying files.
-      # Both cover src/ and tests/.
+      # The format check uses the same target as local make lint.
       # ------------------------------------------------------------------
       - name: Lint — ruff check
         run: ruff check src/ tests/
 
       - name: Lint — ruff format check
-        run: ruff format --check src/ tests/
+        run: make lint-format RUFF=ruff
 
       # ------------------------------------------------------------------
       # Parity-fixture staleness guard

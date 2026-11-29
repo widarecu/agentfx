@@ -2,6 +2,8 @@ PY?=python3
 VENV?=.venv
 PIP?=$(VENV)/bin/pip
 PYBIN?=$(VENV)/bin/python
+RUFF?=$(VENV)/bin/ruff
+RUFF_FORMAT_DIRS := src/ tests/ scripts/
 
 # Backtest defaults (can be overridden at invocation)
 STRATEGY?=ma
@@ -121,17 +123,20 @@ test-file:
 test-pattern:
 	ENVIRONMENT=test PYTHONPATH=src $(VENV)/bin/pytest -v -k "$(PATTERN)" --ignore=tests/e2e
 
-# Mirrors the lint step in ci.yml and the
-# pre-commit hooks, which use ruff for both checks and formatting.
-lint:
-	$(VENV)/bin/ruff check .
-	$(VENV)/bin/ruff format --check src/
+.PHONY: lint-check lint-format
+lint: lint-check lint-format
+
+lint-check:
+	$(RUFF) check .
+
+lint-format:
+	$(RUFF) format --check $(RUFF_FORMAT_DIRS)
 
 typecheck:
 	$(VENV)/bin/mypy src || true
 
 format:
-	$(VENV)/bin/ruff format src/
+	$(RUFF) format $(RUFF_FORMAT_DIRS)
 
 # --- .env workflow and smoke run ---
 .PHONY: dotenv run-backfill smoke check-env-example check-settings-vitest
