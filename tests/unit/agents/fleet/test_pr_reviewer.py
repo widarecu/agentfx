@@ -218,12 +218,12 @@ def test_feedback_retries_branch_session_without_reposting(sweep, monkeypatch, r
     _request_changes(call)
     reviewer.poll_pipeline_reviews(db, now=NOW)
     row = _rows(db)[0]
-    assert row.feedback_linear_sent and not row.notified
+    assert row.feedback_linear_sent and not row.feedback_notified
     for _ in range(3):
         reviewer.poll_pipeline_reviews(db, now=NOW)
     assert len(gh.posts) == 1
     assert row.feedback_attempts == resume.call_count == 2
-    assert row.notified is recover
+    assert row.feedback_notified is recover
     assert resume.call_args.kwargs["row"].provider_run_id == "branch-session"
     comment.assert_called_once()
     call.assert_called_once()
@@ -266,7 +266,7 @@ def test_feedback_ends_when_there_is_no_resumable_session(
         reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[0][2] == "REQUEST_CHANGES"
     assert len(gh.posts) == 1
-    assert _rows(db)[0].notified
+    assert _rows(db)[0].feedback_notified
     assert _rows(db)[0].feedback_attempts == 1
     assert client.beta.sessions.retrieve.call_count == (unavailable != "no_pe_run")
     client.beta.sessions.events.send.assert_not_called()
@@ -289,11 +289,45 @@ def test_feedback_retries_linear_without_resuming_twice(sweep, monkeypatch):
     comment.side_effect = [False, True]
     _request_changes(call)
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert not _rows(db)[0].notified
+    assert not _rows(db)[0].feedback_notified
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert _rows(db)[0].notified
+    assert _rows(db)[0].feedback_notified
     assert comment.call_count == 2
     resume.assert_called_once()
+
+
+def test_pause_notice_does_not_suppress_findings_after_recovery(sweep, monkeypatch):
+    db, gh, _, call, comment = sweep
+    db.add(
+        AgentWorkspaceRun(
+            pr_number=7,
+            adapter="managed_agents",
+            provider_run_id="active-session",
+            pe_proposal_decision_key="AFX-7",
+        )
+    )
+    db.commit()
+    resume = Mock(return_value=(True, "resumed"))
+    monkeypatch.setattr(reviewer, "resume_managed_session", resume)
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 0)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    (row,) = _rows(db)
+    assert row.pause_notified and not row.feedback_notified
+    assert "review budget is 0" in comment.call_args.args[1]
+    assert not gh.posts
+    resume.assert_not_called()
+
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 2)
+    _request_changes(call)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert row.pause_notified and row.feedback_notified
+    assert gh.posts == [(7, HEAD, "REQUEST_CHANGES", "Fix the gate.")]
+    assert comment.call_count == 2
+    assert "Fix the gate." in comment.call_args.args[1]
+    resume.assert_called_once()
+    assert "Fix the gate." in resume.call_args.kwargs["message"]
 
 
 def test_billing_pause_survives_sweep_and_marks_new_heads(sweep):

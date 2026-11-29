@@ -265,24 +265,26 @@ def _status(gh: GitHub, row: PRReviewRun, state: str, message: str) -> None:
         )
 
 
-def _notify(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
-    if row.notified:
-        return
+def _notify_ticket(pr: dict, body: str) -> bool:
     issue, _ = ticket_for_pr(pr)
-    if issue is None or post_ticket_comment(issue, body):
-        row.notified = True
+    return issue is None or post_ticket_comment(issue, body)
+
+
+def _notify_pause(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
+    if not row.pause_notified and _notify_ticket(pr, body):
+        row.pause_notified = True
         db.commit()
 
 
 def _notify_feedback(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
-    if row.notified or row.feedback_attempts >= settings.AGENT_REVIEWER_MAX_ATTEMPTS:
+    if (
+        row.feedback_notified
+        or row.feedback_attempts >= settings.AGENT_REVIEWER_MAX_ATTEMPTS
+    ):
         return
     row.feedback_attempts += 1
     db.commit()
-    issue, _ = ticket_for_pr(pr)
-    if not row.feedback_linear_sent and (
-        issue is None or post_ticket_comment(issue, body)
-    ):
+    if not row.feedback_linear_sent and _notify_ticket(pr, body):
         row.feedback_linear_sent = True
         db.commit()
     if not row.feedback_session_done:
@@ -323,7 +325,7 @@ def _notify_feedback(db: Session, row: PRReviewRun, pr: dict, body: str) -> None
                     row.pr_number,
                     reason,
                 )
-    row.notified = row.feedback_linear_sent and row.feedback_session_done
+    row.feedback_notified = row.feedback_linear_sent and row.feedback_session_done
     db.commit()
 
 
@@ -342,13 +344,15 @@ def _pause(
     row.last_error = reason
     if announce:
         row.pause_day = now.date()
-        row.notified = False
+        row.pause_notified = False
     db.commit()
     message = _pause_message(reason, until)
     _status(gh, row, "pending", message)
     if announce:
         logger.error("pr_reviewer: %s (PR #%d)", message, row.pr_number)
-        _notify(db, row, pr, f"Pipeline review for PR #{row.pr_number} is {message}.")
+        _notify_pause(
+            db, row, pr, f"Pipeline review for PR #{row.pr_number} is {message}."
+        )
 
 
 def _pause_message(reason: str, until: datetime) -> str:
@@ -395,13 +399,13 @@ def _complete(db: Session, gh: GitHub, row: PRReviewRun, pr: dict) -> None:
         _status(
             gh, row, "error", "review attempts exhausted; Wilson can approve instead"
         )
-        _notify(
-            db,
-            row,
+        if not row.feedback_notified and _notify_ticket(
             pr,
             f"Pipeline review for PR #{row.pr_number} at {row.head_sha[:7]} exhausted its attempts "
             f"({row.last_error}). Wilson can approve this commit instead.",
-        )
+        ):
+            row.feedback_notified = True
+            db.commit()
 
 
 def _publish(
@@ -458,7 +462,7 @@ def _review_one(
         "error",
     ):
         if row.status != "error" or row.verdict is None:
-            if not row.notified and (
+            if not row.feedback_notified and (
                 row.status == "error"
                 or (
                     row.status == "changes_requested"
@@ -495,10 +499,10 @@ def _review_one(
     paused = db.scalar(select(PRReviewRun).where(PRReviewRun.pause_day == day).limit(1))
     if paused is not None:
         _pause(db, gh, row, pr, now, paused.last_error or "daily cap", announce=False)
-        if paused.id == row.id and not row.notified:
+        if paused.id == row.id and not row.pause_notified:
             until = datetime.combine(day + timedelta(days=1), time.min, UTC)
             message = _pause_message(row.last_error or "daily cap", until)
-            _notify(
+            _notify_pause(
                 db,
                 row,
                 pr,
