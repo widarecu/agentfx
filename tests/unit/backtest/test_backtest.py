@@ -171,14 +171,23 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
 
 
 @pytest.mark.parametrize(
-    ("side", "eval_mode", "bar_open", "expected_fill", "min_hold", "rate_limit"),
+    (
+        "side",
+        "eval_mode",
+        "bar_open",
+        "expected_fill",
+        "min_hold",
+        "rate_limit",
+        "start",
+    ),
     [
-        (1, "close", 1.10, 1.08, 3, 60),
-        (-1, "wick", 1.10, 1.12, 3, 60),
-        (1, "wick", 1.07, 1.07, 3, 1),
-        (-1, "close", 1.13, 1.13, 3, 1),
-        (1, "wick", 1.10, 1.098, 1, 60),
-        (1, "wick", 1.10, 1.098, 0, 60),
+        (1, "close", 1.10, 1.08, 3, 60, "12:00"),
+        (-1, "wick", 1.10, 1.12, 3, 60, "12:00"),
+        (1, "wick", 1.07, 1.07, 3, 1, "12:00"),
+        (-1, "close", 1.13, 1.13, 3, 1, "12:00"),
+        (1, "wick", 1.10, 1.098, 1, 60, "12:00"),
+        (1, "wick", 1.10, 1.098, 0, 60, "12:00"),
+        (1, "close", 1.10, 1.08, 3, 60, "20:58"),
     ],
     ids=[
         "long-touch",
@@ -187,12 +196,13 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
         "short-gap",
         "boundary",
         "no-min-hold",
+        "touch-at-rollover",
     ],
 )
 def test_backtest_min_hold_protective_fill(
-    monkeypatch, side, eval_mode, bar_open, expected_fill, min_hold, rate_limit
+    monkeypatch, side, eval_mode, bar_open, expected_fill, min_hold, rate_limit, start
 ):
-    index = pd.date_range("2026-06-10 12:00", periods=6, freq="min", tz="UTC")
+    index = pd.date_range(f"2026-06-10 {start}", periods=6, freq="min", tz="UTC")
     entry = 1.10
     shock = entry - side * 0.04
     candles = pd.DataFrame(
@@ -206,7 +216,7 @@ def test_backtest_min_hold_protective_fill(
         index=index,
     )
     monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
-    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (-0.0365, 0.0))
     condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
     spec = StrategySpec(
         entry=EntryConditions(**{"long" if side == 1 else "short": condition}),
@@ -237,7 +247,16 @@ def test_backtest_min_hold_protective_fill(
     loss = abs(expected_fill - entry) * units
     assert trade["position_size"] == units
     assert trade["gross_pnl_dollars"] == pytest.approx(-loss)
-    assert result["metrics"]["total_return"] == pytest.approx(-loss / 10_000)
+    swap_cost = entry * units * 0.0001 if start == "20:58" else 0.0
+    assert trade["swap_cost_dollars"] == pytest.approx(swap_cost)
+    assert result["metrics"]["total_return"] == pytest.approx(
+        -(loss + swap_cost) / 10_000
+    )
+    if min_hold > 1:
+        assert (
+            result["metrics"]["max_drawdown"]
+            <= -abs(expected_fill - entry) / entry + 1e-9
+        )
     if min_hold:
         summary = bt_module.run_backtest_from_db(
             instrument="EUR_USD",

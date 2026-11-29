@@ -482,9 +482,20 @@ class _MinimumHoldExecution:
             broker_stop_return=broker_return,
         )
         self.positions.append(position)
+        # A stopped trade held exposure into the fill bar even though
+        # the closing signal is flat.
+        financed_position = (
+            trade.direction
+            if trade is not None and broker_fill is not None
+            else position
+        )
         swap = (
             _bar_swap_return(
-                self.index[bar - 1], ts, position, self.long_rate, self.short_rate
+                self.index[bar - 1],
+                ts,
+                financed_position,
+                self.long_rate,
+                self.short_rate,
             )
             if bar
             else 0.0
