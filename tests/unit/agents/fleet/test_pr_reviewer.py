@@ -203,6 +203,7 @@ def test_feedback_retries_branch_session_without_reposting(sweep, monkeypatch, r
             agent_branch=head["ref"],
             adapter="managed_agents",
             provider_run_id="branch-session",
+            pe_proposal_decision_key="AFX-7",
         )
     )
     db.commit()
@@ -237,7 +238,10 @@ def test_feedback_ends_when_there_is_no_resumable_session(
     if unavailable != "no_pe_run":
         db.add(
             AgentWorkspaceRun(
-                pr_number=7, adapter="managed_agents", provider_run_id="old-session"
+                pr_number=7,
+                adapter="managed_agents",
+                provider_run_id="old-session",
+                pe_proposal_decision_key="AFX-7",
             )
         )
         db.commit()
@@ -273,7 +277,10 @@ def test_feedback_retries_linear_without_resuming_twice(sweep, monkeypatch):
     db, _, _, call, comment = sweep
     db.add(
         AgentWorkspaceRun(
-            pr_number=7, adapter="managed_agents", provider_run_id="active-session"
+            pr_number=7,
+            adapter="managed_agents",
+            provider_run_id="active-session",
+            pe_proposal_decision_key="AFX-7",
         )
     )
     db.commit()
