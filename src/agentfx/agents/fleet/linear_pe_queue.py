@@ -867,6 +867,70 @@ def post_ticket_comment(issue_identifier: str, body: str) -> bool:
     return bool(issue_id and _comment(client, issue_id=issue_id, body=body))
 
 
+def block_ticket(issue_identifier: str, question: str) -> bool:
+    """Park an active ticket on Wilson (Blocked + needs-wilson + comment once). Never raises."""
+    ok, reason = _linear_enabled()
+    if not ok:
+        logger.info("linear_pe_queue: block_ticket skipped — %s", reason)
+        return False
+    try:
+        result = linear_delivery.block(_delivery_client(), issue_identifier, question)
+    except Exception:
+        logger.exception(
+            "linear_pe_queue: block_ticket failed for %s", issue_identifier
+        )
+        return False
+    if not result.ok:
+        logger.warning(
+            "linear_pe_queue: block_ticket refused for %s — %s",
+            issue_identifier,
+            result.reason,
+        )
+    return result.ok
+
+
+def get_ticket_summary(issue_identifier: str) -> dict[str, Any] | None:
+    """Best-effort read of a ticket's title, state, labels, and truncated description."""
+    ok, _ = _linear_enabled()
+    if not ok:
+        return None
+    client = _pe_client()
+    if client is None:
+        return None
+    query = """
+    query GetIssueSummary($id: String!) {
+      issue(id: $id) {
+        identifier
+        title
+        description
+        state { name }
+        labels(first: 50) { nodes { name } }
+      }
+    }
+    """
+    try:
+        data = _gql(client, query, {"id": issue_identifier})
+    except Exception:
+        logger.warning(
+            "linear_pe_queue: get_ticket_summary failed for %s", issue_identifier
+        )
+        return None
+    issue = data.get("issue")
+    if not isinstance(issue, dict):
+        return None
+    return {
+        "id": issue.get("identifier") or issue_identifier,
+        "title": (issue.get("title") or "").strip()[:300],
+        "state": ((issue.get("state") or {}).get("name") or "").strip(),
+        "labels": [
+            n["name"]
+            for n in (issue.get("labels") or {}).get("nodes") or []
+            if isinstance(n, dict) and n.get("name")
+        ],
+        "description": (issue.get("description") or "").strip()[:MAX_COMMENT_CHARS],
+    }
+
+
 def _comment(client: requests.Session, *, issue_id: str, body: str) -> bool:
     mutation = """
     mutation CommentOnIssue($issueId: String!, $body: String!) {

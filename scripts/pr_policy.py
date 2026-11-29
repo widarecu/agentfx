@@ -72,6 +72,8 @@ MONEY_PATH_LABEL = "Money-path"
 AUTO_MERGE_LABEL = "agent-authored"
 DEFAULT_REVIEWER = "agentfx-reviewer[bot]"
 DEFAULT_APPROVER = "widarecu"
+REVIEW_PENDING_PHRASE = "review pending"
+REVIEW_CHANGES_PHRASE = "independent review requested changes"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
 CODEOWNERS_ENTRY = "/.github/CODEOWNERS"
@@ -429,27 +431,36 @@ def _after(ts: str | None, written: datetime | None) -> bool:
     return when is not None and (written is None or when > written)
 
 
+def _has_review_after(github: GitHub, number: int, written: datetime | None) -> bool:
+    return any(_after(r.get("submitted_at"), written) for r in github.reviews(number))
+
+
 def needs_recheck(github: GitHub, pr: dict, main_moved_at: str | None) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
-    its conflict state: never checked; says conflicted but no longer is;
-    conflicted, the status doesn't say so and `main` moved since it was
-    written; or conflicted and reviewed since (the relay never ran). Each
-    re-check writes a newer status, so none of these repeats by itself."""
+    its conflict or pipeline-review state: never checked; says conflicted
+    but no longer is; clean with a pending or rejected pipeline-review
+    status and a review submitted since (missed relay); conflicted, the
+    status doesn't say so and `main` moved since it was written; or
+    conflicted and reviewed since (the relay never ran). Each re-check
+    writes a newer status, so none of these repeats by itself."""
     mergeable = pr.get("mergeable")
     if mergeable is None:
         return False  # GitHub hasn't decided yet; the next sweep looks again
     status = github.policy_status(pr["head"]["sha"])
     if status is None:
         return True
-    says_conflict = dr.PR_CONFLICT_PHRASE in (status.get("description") or "")
-    if mergeable is True:
-        return says_conflict
+    description = status.get("description") or ""
+    says_conflict = dr.PR_CONFLICT_PHRASE in description
     written = _when(status.get("updated_at") or status.get("created_at"))
+    if mergeable is True:
+        if says_conflict:
+            return True
+        if REVIEW_PENDING_PHRASE in description or REVIEW_CHANGES_PHRASE in description:
+            return _has_review_after(github, pr["number"], written)
+        return False
     if not says_conflict and _after(main_moved_at, written):
         return True
-    return any(
-        _after(r.get("submitted_at"), written) for r in github.reviews(pr["number"])
-    )
+    return _has_review_after(github, pr["number"], written)
 
 
 def sweep(github: GitHub) -> tuple[list[int], int]:
