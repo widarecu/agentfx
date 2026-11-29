@@ -262,6 +262,23 @@ async def _pe_workspace_poll_loop() -> None:
         await asyncio.sleep(_PE_WORKSPACE_POLL_SECONDS)
 
 
+def _pr_reviewer_poll_tick() -> None:
+    from agentfx.agents.fleet.pr_reviewer import poll_pipeline_reviews
+
+    with SessionLocal() as db:
+        poll_pipeline_reviews(db)
+
+
+async def _pr_reviewer_poll_loop() -> None:
+    """Review pipeline PRs on the reviewer's independent cadence."""
+    while True:
+        try:
+            await _run_fleet_tick(_pr_reviewer_poll_tick)
+        except Exception:
+            logger.exception("agent_orchestrator: pipeline review iteration failed")
+        await asyncio.sleep(settings.AGENT_REVIEWER_POLL_SECONDS)
+
+
 def _pe_scan_tick() -> None:
     from agentfx.agents.fleet.pe_workspace import pe_workspace_operation_lock
     from agentfx.agents.fleet.platform_engineer import scan_and_dispatch
@@ -408,6 +425,10 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
         asyncio.create_task(_pe_scan_loop(), name="fleet_pe_scan"),
         asyncio.create_task(_pe_workspace_poll_loop(), name="fleet_pe_workspace_poll"),
     ]
+    if settings.AGENT_REVIEWER_ENABLED:
+        _active_tasks.append(
+            asyncio.create_task(_pr_reviewer_poll_loop(), name="fleet_pr_reviewer_poll")
+        )
     return _active_tasks
 
 

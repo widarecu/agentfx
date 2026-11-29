@@ -58,23 +58,33 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 - **Squash merge only**; the squash title is the PR title, so the ticket ID lands on `main`.
 - **`agent-authored`** is what lets `pr-policy` auto-merge. Never open an empty PR to ask a question: put it on the ticket with `afx.py block`. Old `[NEEDS DESIGN]` / `[NEEDS WILSON]` PRs merge only by hand.
 
-## 4. Review: normal and Money-path
+## 4. Review: normal, pipeline and Money-path
 
 `pr-policy` runs on every PR into `main` and checks:
 1. the PR names exactly one AFX ticket, in **In Progress** or **In Review**;
 2. `CI required` passed on the PR's latest commit;
 3. the PR has no merge conflict with `main`;
-4. if the ticket has **Risk: Money-path** (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates), Wilson has approved the PR's latest commit.
+4. if the ticket has **Risk: Money-path** (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates), Wilson has approved the PR's latest commit;
+5. if the PR changes pipeline paths, `agentfx-reviewer[bot]` or Wilson has approved the PR's latest commit.
 
 When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash) pinned to that commit. A new push re-runs everything.
 
 - **Normal risk:** auto-merges on green, no human review, unless the diff touches a path in `.github/CODEOWNERS`.
 - **Money-path code:** `.github/CODEOWNERS` lists the files that place, size and close orders, the kill switch, credentials, and the validation and risk gates (plus `CODEOWNERS` itself, so the list can't be dropped). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
-- **Not Money-path:** CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery and Linear automation, agent identities and tokens, docs. They merge without Wilson. This is the paper-trading-period rule (decided 2026-11-29); AFX-190 re-tightens it before live trading.
+- **Not Money-path:** CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery and Linear automation, agent identities and tokens, docs. This is the paper-trading-period rule (decided 2026-11-29); AFX-190 re-tightens it before live trading.
+- **Pipeline review (AFX-189):** PRs touching [pipeline paths](../../src/agentfx/integrations/pipeline_paths.py) merge without Wilson once `agentfx-reviewer[bot]` approves the head commit and the other checks pass. Wilson's approval of the head commit is the fallback. Neither can approve their own PR, and the App never replaces Wilson's Money-path or code-owner review.
 - A Money-path PR authored by the approver (Wilson's laptop PRs) can't be approved, since GitHub bars self-approval. `pr-policy` fails it saying so, and Wilson merges it by hand. Only a person's review counts, never a GitHub App's.
 - Don't add `needs-wilson` for risk alone; it is for real blockers.
 - A review triggers the "PR review relay" workflow, which re-runs `pr-policy`, so Wilson's approval takes effect without a new push. The `main` ruleset drops an approval on every new push, so he approves again after any later commit.
 - **Merge conflicts.** A PR that conflicts with `main` fails `pr-policy` with "has merge conflicts with main: the PR's author merges main in and fixes them" (plus ", then @widarecu approves the new commit" on Money-path), never with a request for an approval that can't take effect. The PR's author (the session or agent that raised it) merges `main` in, fixes the conflicts, re-runs the checks and pushes; Wilson then approves the new commit if the ticket is Money-path. GitHub starts no review workflow on a conflicted PR, so the relay can't see an approval there; instead `pr-policy` sweeps the open PRs into `main` on every push to `main` and every 5 minutes, and re-checks any whose status no longer matches its conflict state or that was reviewed since its last conflict status. If the author's session is gone, the daily drift digest lists PRs that stay in conflict for over a day (section 7).
+
+### Set up or recover the independent reviewer (AFX-189)
+
+1. Create the `agentfx-reviewer` GitHub App and install it only on `widarecu/agentfx`. Grant **Pull requests: write**, **Contents: read**, **Commit statuses: write**, and **Metadata: read**. Do not give it permission to bypass branch protections.
+2. In the Railway backend set `AGENT_REVIEWER_GITHUB_APP_CLIENT_ID`, `AGENT_REVIEWER_GITHUB_APP_PRIVATE_KEY`, and `AGENT_REVIEWER_MODEL` to an available Claude model. Set `AGENT_REVIEWER_ENABLED=true` with `AGENT_FLEET_ENABLED=true`. Use the existing backend Anthropic key. If the App login is not `agentfx-reviewer[bot]`, set both `AGENT_REVIEWER_GITHUB_LOGIN` on Railway and the repository Actions variable `PR_POLICY_REVIEWER` to the actual bot login.
+3. On the next pipeline PR, look for the review from the App and the informational `agent-review` status. Only `pr-policy` controls merging. A new commit needs a new review.
+
+Review attempts and Claude spend are tracked in UTC. An exhausted credit balance or daily limit pauses new Claude reviews until the next UTC midnight, and the backend posts one Linear notice on the triggering ticket. An oversized diff is not sent to Claude: split the PR or ask Wilson to approve the current commit. The same human fallback is available during any reviewer outage; it does not bypass Money-path rules. Failed reviews appear on the PR and are sent to the ticket and, for a resumable PE session, back to that session.
 
 ## 5. CI
 

@@ -42,6 +42,7 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.pulls: dict[int, dict] = {}
         self.reviews: dict[int, list[dict]] = {}
+        self.files: dict[int, list[dict]] = {}
         self.statuses: list[tuple[str, dict]] = []
         self.calls: list[tuple[str, str]] = []
         self.fail_on: str | None = None
@@ -65,6 +66,8 @@ class FakeGitHub:
             "base": {"ref": "main"},
             "auto_merge": None,
             "labels": [{"name": "agent-authored"}],
+            "changed_files": 0,
+            "user": {"login": "devin-ai-integration[bot]", "type": "Bot"},
             "head": {
                 "ref": "agent/AFX-1-fix",
                 "sha": HEAD,
@@ -76,7 +79,12 @@ class FakeGitHub:
         pr["head"].update(head)
         self.pulls[number] = pr
         self.reviews.setdefault(number, [])
+        self.files.setdefault(number, [])
         return pr
+
+    def set_files(self, number: int, files: list[dict]) -> None:
+        self.files[number] = files
+        self.pulls[number]["changed_files"] = len(files)
 
     def review(
         self,
@@ -101,9 +109,11 @@ class FakeGitHub:
         self.calls.append((method, path))
         if self.fail_on and self.fail_on in path:
             raise urllib.error.HTTPError(req.full_url, 502, "bad", {}, io.BytesIO())
-        if m := re.fullmatch(r"/pulls/(\d+)/reviews\?per_page=100&page=(\d+)", path):
-            items = self.reviews[int(m[1])]
-            page = int(m[2])
+        if m := re.fullmatch(
+            r"/pulls/(\d+)/(reviews|files)\?per_page=100&page=(\d+)", path
+        ):
+            items = (self.reviews if m[2] == "reviews" else self.files)[int(m[1])]
+            page = int(m[3])
             body = items[(page - 1) * 100 : page * 100]
         elif m := re.fullmatch(
             r"/pulls\?state=open&base=main&per_page=100&page=(\d+)", path
@@ -520,6 +530,173 @@ class TestMoneyPath:
         lin.issues["AFX-1"].labels = []
         gh.review(7, "widarecu", "CHANGES_REQUESTED")
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+
+class TestIndependentPipelineReview:
+    @pytest.fixture(autouse=True)
+    def _pipeline(self, gh, lin):
+        lin.add("AFX-1", "In Progress")
+        gh.add_pr()
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+
+    def test_pending_disables_auto_merge(self, gh, lin, tmp_path):
+        gh.pulls[7]["auto_merge"] = {"merge_method": "squash"}
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            f"pipeline paths changed: independent review pending on {HEAD[:7]}"
+        )
+        assert _outputs(out)["disable"] == "7"
+        assert not any("/check-runs" in path for _, path in gh.calls)
+
+    def test_latest_bot_approval_allows_auto_merge_after_ci(self, gh, lin, tmp_path):
+        gh.review(7, pp.DEFAULT_REVIEWER.upper(), "APPROVED", kind="Bot")
+        gh.review(7, pp.DEFAULT_REVIEWER, "COMMENTED", kind="Bot")
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--head-sha", HEAD, output=out) == pp.EXIT_OK
+        assert _outputs(out) == {
+            "eligible": "true",
+            "pr": "7",
+            "sha": HEAD,
+            "disable": "",
+        }
+
+    def test_self_review_does_not_count_even_with_different_case(self, gh, lin):
+        gh.pulls[7]["user"]["login"] = pp.DEFAULT_REVIEWER.upper()
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert (
+            gh.last["description"] == "reviewer is the PR author: review does not count"
+        )
+
+    @pytest.mark.parametrize(
+        ("login", "kind", "sha"),
+        [
+            (pp.DEFAULT_REVIEWER, "Bot", OLD),
+            (pp.DEFAULT_REVIEWER, "User", HEAD),
+            ("different-app[bot]", "Bot", HEAD),
+        ],
+        ids=["older-commit", "not-an-app", "wrong-app"],
+    )
+    def test_invalid_approval_leaves_review_pending(self, gh, lin, login, kind, sha):
+        gh.review(7, login, "APPROVED", sha, kind)
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review pending" in gh.last["description"]
+
+    @pytest.mark.parametrize(
+        ("state", "reason"),
+        [
+            ("CHANGES_REQUESTED", "independent review requested changes"),
+            ("DISMISSED", "independent review pending"),
+        ],
+    )
+    def test_latest_verdict_replaces_approval(self, gh, lin, state, reason):
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        gh.review(7, pp.DEFAULT_REVIEWER, state, kind="Bot")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert reason in gh.last["description"]
+
+    def test_human_fallback_requires_current_non_author_approval(self, gh, lin):
+        gh.review(7, "widarecu", "APPROVED", OLD)
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        gh.review(7, "widarecu", "APPROVED")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+        gh.pulls[7]["user"]["login"] = "Widarecu"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+
+    def test_bot_approval_never_replaces_money_path_approval(self, gh, lin):
+        lin.add("AFX-1", "In Progress", labels=["Money-path"])
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "Money-path" in gh.last["description"]
+        assert not any("/files?" in path for _, path in gh.calls)
+
+    @pytest.mark.parametrize("configured_by_flag", [False, True])
+    def test_reviewer_login_is_configurable(
+        self, gh, lin, monkeypatch, configured_by_flag
+    ):
+        gh.review(7, "custom[bot]", "APPROVED", kind="Bot")
+        args = []
+        if configured_by_flag:
+            monkeypatch.setenv("PR_POLICY_REVIEWER", "wrong[bot]")
+            args = ["--reviewer", "custom[bot]"]
+        else:
+            monkeypatch.setenv("PR_POLICY_REVIEWER", "custom[bot]")
+        assert _run(gh, lin, "--pr", "7", *args) == pp.EXIT_OK
+
+    @pytest.mark.parametrize(
+        "filename",
+        [
+            "src/agentfx/agents/fleet/llm.py",
+            "src/agentfx/agents/fleet/github_app.py",
+            "src/agentfx/api/models/pr_review_run.py",
+        ],
+    )
+    def test_reviewer_dependencies_require_independent_review(self, gh, lin, filename):
+        gh.set_files(7, [{"filename": filename}])
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review pending" in gh.last["description"]
+
+    def test_non_pipeline_paths_do_not_require_review(self, gh, lin):
+        gh.set_files(
+            7,
+            [
+                {"filename": "scripts/pr_policy.py.bak"},
+                {"filename": "src/agentfx/integrations/linear_client.py"},
+                {"filename": ".github-example/ci.yml"},
+            ],
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+    @pytest.mark.parametrize(
+        ("filename", "previous"),
+        [
+            ("docs/ci.yml", ".github/workflows/ci.yml"),
+            ("Dockerfile", "docs/Dockerfile"),
+        ],
+    )
+    def test_pipeline_rename_on_later_page_requires_review(
+        self, gh, lin, filename, previous
+    ):
+        gh.set_files(
+            7,
+            [{"filename": f"docs/{i}.md"} for i in range(100)]
+            + [
+                {
+                    "status": "renamed",
+                    "filename": filename,
+                    "previous_filename": previous,
+                }
+            ],
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert ("GET", "/pulls/7/files?per_page=100&page=2") in gh.calls
+        assert "independent review pending" in gh.last["description"]
+
+    @pytest.mark.parametrize(
+        ("listed", "reported"),
+        [(1, 2), (3000, 3000), (3000, 3001), (1, None)],
+        ids=["truncated", "at-cap", "above-cap", "unknown-count"],
+    )
+    def test_incomplete_file_list_requires_review(self, gh, lin, listed, reported):
+        gh.set_files(7, [{"filename": f"docs/{i}.md"} for i in range(listed)])
+        gh.pulls[7]["changed_files"] = reported
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review pending" in gh.last["description"]
+        assert ("GET", "/pulls/7/files?per_page=100&page=31") not in gh.calls
+
+    def test_unreadable_files_fail_closed(self, gh, lin):
+        gh.fail_on = "/files?"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_ERROR
+        assert gh.last["state"] == "error"
+
+    def test_decision_marks_when_pipeline_review_applies(self, gh):
+        decision = pp.Decision(True, "active ticket")
+        result = pp.evaluate_pipeline_review(
+            decision, gh.pulls[7], gh.files[7], [], "widarecu", pp.DEFAULT_REVIEWER
+        )
+        assert result.pipeline_review and not result.ok
+        assert not decision.pipeline_review
 
 
 class TestEligibilityAndScope:

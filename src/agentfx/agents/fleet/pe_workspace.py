@@ -65,8 +65,8 @@ from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import github_app
 from agentfx.api.core.config import settings
-from agentfx.integrations import linear_agent_api
 from agentfx.api.models import AgentWorkspaceRun, AgentWorkspaceRunStatus
+from agentfx.integrations import linear_agent_api, pipeline_paths
 
 logger = logging.getLogger(__name__)
 
@@ -1097,6 +1097,20 @@ class ManagedAgentsAdapter:
         return result
 
 
+_SESSION_ARCHIVED = "session is already archived"
+_SESSION_TERMINATED = "session is terminated"
+_SESSION_NOT_FOUND = "session not found"
+_SESSION_NO_PROVIDER_ID = "not a managed_agents session with a provider id"
+PERMANENT_SESSION_RESUME_FAILURES = frozenset(
+    {
+        _SESSION_ARCHIVED,
+        _SESSION_TERMINATED,
+        _SESSION_NOT_FOUND,
+        _SESSION_NO_PROVIDER_ID,
+    }
+)
+
+
 def resume_managed_session(
     db: Session,
     *,
@@ -1117,7 +1131,7 @@ def resume_managed_session(
     """
     now = now or datetime.now(UTC)
     if row.adapter != "managed_agents" or not row.provider_run_id:
-        return False, "not a managed_agents session with a provider id"
+        return False, _SESSION_NO_PROVIDER_ID
 
     session_id = row.provider_run_id
     if client is None:
@@ -1128,14 +1142,16 @@ def resume_managed_session(
     try:
         session = client.beta.sessions.retrieve(session_id=session_id)  # type: ignore[attr-defined]
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (404, 410):
+            return False, _SESSION_NOT_FOUND
         return False, f"sessions.retrieve failed ({type(exc).__name__})"
 
     status = (getattr(session, "status", "") or "").lower()
     archived_at = getattr(session, "archived_at", None)
     if archived_at is not None:
-        return False, "session is already archived"
+        return False, _SESSION_ARCHIVED
     if status == _SESSION_TERMINAL_STATUS:
-        return False, "session is terminated"
+        return False, _SESSION_TERMINATED
 
     # Best-effort GitHub App vault token refresh in case the session
     # sat idle past the 1-hour installation token TTL.
@@ -1168,6 +1184,8 @@ def resume_managed_session(
             ],
         )
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (404, 410):
+            return False, _SESSION_NOT_FOUND
         return (
             False,
             _redact_secrets(
@@ -2222,6 +2240,7 @@ class PrCiStatus:
     pr_url: str = ""
     failed_checks: tuple[dict[str, str], ...] = ()
     reason: str = ""
+    pipeline_review_pending: bool = False
 
 
 _CI_REQUIRED_CHECK_NAME = "CI required"
@@ -2393,7 +2412,14 @@ class BranchPrFinder:
         conclusion = (latest.get("conclusion") or "").lower()
         if conclusion in _CI_PASS_CONCLUSIONS:
             return PrCiStatus(
-                ok=True, ci_state="passed", head_sha=head_sha, pr_url=pr_url
+                ok=True,
+                ci_state="passed",
+                head_sha=head_sha,
+                pr_url=pr_url,
+                pipeline_review_pending=settings.AGENT_REVIEWER_ENABLED
+                and self._pipeline_review_pending(
+                    pr_number, head_sha, pr_data.get("changed_files"), headers
+                ),
             )
 
         # Collect details from every failed check run on this SHA so the
@@ -2428,6 +2454,70 @@ class BranchPrFinder:
             pr_url=pr_url,
             failed_checks=tuple(failed_checks),
         )
+
+    def _pull_items(
+        self,
+        pr_number: int,
+        resource: str,
+        headers: dict[str, str],
+        *,
+        limit: int | None = None,
+    ) -> list[dict] | None:
+        items: list[dict] = []
+        page = 1
+        while limit is None or len(items) < limit:
+            try:
+                response = requests.get(
+                    f"{_GITHUB_API_ROOT}/repos/{_TARGET_OWNER}/{_TARGET_REPO}/pulls/{pr_number}/{resource}",
+                    params={"per_page": 100, "page": page},
+                    headers=headers,
+                    timeout=_GITHUB_HTTP_TIMEOUT_SECONDS,
+                )
+                if response.status_code != 200:
+                    return None
+                batch = response.json()
+            except (requests.RequestException, ValueError):
+                return None
+            if not isinstance(batch, list) or any(
+                not isinstance(item, dict) for item in batch
+            ):
+                return None
+            items.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        return items
+
+    def _pipeline_review_pending(
+        self,
+        pr_number: int,
+        head_sha: str,
+        changed_files: object,
+        headers: dict[str, str],
+    ) -> bool:
+        files = self._pull_items(
+            pr_number, "files", headers, limit=pipeline_paths.GITHUB_PR_FILE_LIMIT
+        )
+        if files is not None and not pipeline_paths.touches_pipeline(
+            files, changed_files
+        ):
+            return False
+        login = settings.AGENT_REVIEWER_GITHUB_LOGIN.strip().casefold()
+        reviews = self._pull_items(pr_number, "reviews", headers)
+        for review in reversed(reviews or []):
+            user = review.get("user")
+            if (
+                isinstance(user, dict)
+                and user.get("type") == "Bot"
+                and str(user.get("login") or "").casefold() == login
+                and review.get("state")
+                in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+            ):
+                return not (
+                    review["state"] == "APPROVED"
+                    and review.get("commit_id") == head_sha
+                )
+        return True
 
 
 def _archive_managed_session(client: object, session_id: str) -> bool:
@@ -3184,8 +3274,8 @@ def poll_open_pr_ci(
 ) -> dict[str, int]:
     """Watch open PE-authored PRs for `CI required` results (AFX-183).
 
-    - Passed / closed PR -> mark `ci_watch_done=True`, archive the
-      Managed Agents session.
+    - Passed CI with no independent review outstanding, or a closed PR ->
+      mark `ci_watch_done=True`, archive the Managed Agents session.
     - Failed `CI required` on a new head SHA:
       - If `ci_fix_attempts < AGENT_PE_MAX_CI_FIX_ATTEMPTS`: increment
         attempts and send the failing check output to the originating
@@ -3251,6 +3341,9 @@ def poll_open_pr_ci(
 
         ci = finder.inspect_pr_ci(int(row.pr_number))
         if not ci.ok or ci.ci_state == "pending":
+            continue
+
+        if ci.ci_state == "passed" and ci.pipeline_review_pending:
             continue
 
         if ci.ci_state in ("passed", "closed"):

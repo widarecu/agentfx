@@ -14,7 +14,7 @@ These files control what reaches `main` and staging. These are **Risk: Normal**:
 
 Read `planning/runbooks/delivery-pipeline.md` before changing any of:
 - `ci.yml`: the only PR gate; `CI required` must fail when any job fails. The OANDA practice key stays out of PR runs.
-- `pr-policy.yml` / `scripts/pr_policy.py` / `pr-review-relay.yml`: one AFX ticket per PR, ticket state, Money-path approval (trading code only), squash auto-merge only for `agent-authored`.
+- `pr-policy.yml` / `scripts/pr_policy.py` / `pr-review-relay.yml`: one AFX ticket per PR, ticket state, Money-path approval (trading code only), independent pipeline review, squash auto-merge only for `agent-authored`.
 - `deploy.yml` "Sync tickets" (`scripts/afx.py deploy-sync`): the only thing allowed to set Linear issues to Done or (after a failed deploy) Blocked.
 - `delivery-reconcile.yml`: daily replay of a missed sync plus the drift digest; it never moves other tickets.
 

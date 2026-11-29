@@ -149,7 +149,7 @@ def test_canonical_runbook_covers_the_flow() -> None:
     text = _read(_CANONICAL)
     for section in (
         "Who owns each status",
-        "Review: normal and Money-path",
+        "Review: normal, pipeline and Money-path",
         "## 5. CI",
         "Retries",
         "Daily reconciliation",

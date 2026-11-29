@@ -858,6 +858,15 @@ def should_file_for_attention(prior_failed_summaries: list[str]) -> bool:
 # ─────────────────────────────────────────────────────────────────────
 
 
+def post_ticket_comment(issue_identifier: str, body: str) -> bool:
+    """Post feedback as the PE app without changing the issue state or labels."""
+    client = _pe_client()
+    if client is None:
+        return False
+    issue_id = _resolve_issue_uuid(client, issue_identifier)
+    return bool(issue_id and _comment(client, issue_id=issue_id, body=body))
+
+
 def _comment(client: requests.Session, *, issue_id: str, body: str) -> bool:
     mutation = """
     mutation CommentOnIssue($issueId: String!, $body: String!) {
