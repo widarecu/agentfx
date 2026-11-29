@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import Lock
 
@@ -107,10 +108,20 @@ def build_app_jwt(
     return jwt.encode(claims, private_key_pem, algorithm="RS256")
 
 
-def mint_installation_token(*, owner: str, repo: str) -> MintResult:
+def mint_installation_token(
+    *,
+    owner: str,
+    repo: str,
+    client_id: str | None = None,
+    pem: str | None = None,
+    permissions: Mapping[str, str] | None = None,
+) -> MintResult:
     """Mint a one-hour token for `owner/repo`. Never raises."""
-    client_id = (settings.AGENT_PE_GITHUB_APP_CLIENT_ID or "").strip()
-    pem = normalise_pem(settings.AGENT_PE_GITHUB_APP_PRIVATE_KEY)
+    if client_id is None and pem is None and permissions is None:
+        client_id = settings.AGENT_PE_GITHUB_APP_CLIENT_ID
+        pem = settings.AGENT_PE_GITHUB_APP_PRIVATE_KEY
+    client_id = (client_id or "").strip()
+    pem = normalise_pem(pem or "")
     if not client_id or not pem:
         return MintResult(reason="GitHub App client ID or private key is not set")
 
@@ -141,7 +152,7 @@ def mint_installation_token(*, owner: str, repo: str) -> MintResult:
         return MintResult(
             reason=(
                 f"GitHub installation lookup for {owner}/{repo} failed: "
-                f"{_github_error(resp)}. Is the agentfx-pe App installed on the repository?"
+                f"{_github_error(resp)}. Is the GitHub App installed on the repository?"
             )
         )
     try:
@@ -155,7 +166,12 @@ def mint_installation_token(*, owner: str, repo: str) -> MintResult:
         resp = requests.post(
             f"{_API_ROOT}/app/installations/{installation_id}/access_tokens",
             headers=headers,
-            json={"repositories": [repo], "permissions": dict(_PERMISSIONS)},
+            json={
+                "repositories": [repo],
+                "permissions": dict(
+                    _PERMISSIONS if permissions is None else permissions
+                ),
+            },
             timeout=_HTTP_TIMEOUT_SECONDS,
         )
     except requests.RequestException as exc:

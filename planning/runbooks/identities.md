@@ -77,11 +77,12 @@ One row per actor. Each has exactly one GitHub identity and one Linear identity.
 
 | Actor | GitHub identity | GitHub permissions | Linear identity | Linear permissions |
 |---|---|---|---|---|
-| Wilson, by hand | `widarecu` | Admin. The only identity that can approve, and the only one on the ruleset's bypass list | Wilson Reyes | Admin. The only identity that moves tickets out of Triage, into Ready, or sets priority |
+| Wilson, by hand | `widarecu` | Admin. The only identity that can approve Money-path and code-owned changes, and the only one on the ruleset's bypass list | Wilson Reyes | Admin. The only identity that moves tickets out of Triage, into Ready, or sets priority |
 | Wilson through Claude Code on the laptop | `widarecu` (decision 1) | Same account. Normal-risk PRs auto-merge as now | Wilson Reyes | Same account |
 | Devin | `devin-ai-integration[bot]` (exists) | Contents and Pull requests write on this repo. No personal token of Wilson's in any session | Devin (exists) | Read, create issues, create comments |
 | Cloud Claude Code sessions | `agentfx-claude[bot]` (new GitHub App) | Contents write, Pull requests write, Metadata read, this repo only | AgentFX Claude (new app user) | Read, create issues, create comments |
 | Hosted PE (Managed Agents) and the in-platform PE role | `agentfx-pe[bot]` (new GitHub App) | Contents write, Pull requests write, Metadata read, this repo only | AgentFX Platform Engineer (exists) | Read, write (it replies in agent sessions), assignable, mentionable |
+| Independent pipeline reviewer (AFX-189) | `agentfx-reviewer[bot]` (separate GitHub App) | Pull requests write, Contents read, Metadata read, Commit statuses write, this repo only. App client ID and private key are on the Railway backend; no GitHub token reaches Claude | AgentFX Platform Engineer (backend comments only) | Read and post review feedback; the reviewer never changes ticket state |
 | In-platform QA agent | None. It does not write to GitHub | None | AgentFX QA (app user, AFX-174) | Read, create issues, create comments |
 | In-platform PM agent | None | None | None. It does not write to Linear | None |
 | In-platform Research agent | None | None | None. It does not write to Linear | None |
@@ -92,7 +93,7 @@ One row per actor. Each has exactly one GitHub identity and one Linear identity.
 ### How the practices are met
 
 - **Humans use personal accounts; machines use app identities.** After migration no personal token or personal API key of Wilson's is stored anywhere except his own laptop keychain and his own browser.
-- **Least privilege.** No agent identity is a repo collaborator, so none can approve with effect, bypass the ruleset or change settings. In Linear, agents that only file and comment get the narrow "create issues" and "create comments" permissions instead of general write, so they cannot change a ticket's status at all: "agents cannot move tickets into Ready" becomes something Linear enforces. They claim work through `afx start`, which already has a keyless path that asks the pipeline to do it. Whether Linear's narrow permissions cover adding labels at creation needs a test before relying on this (section 7).
+- **Least privilege.** No agent identity can approve Money-path or code-owned changes, bypass the ruleset or change settings. For pipeline paths, `pr-policy` separately recognizes the independent reviewer App's current-commit review. In Linear, agents that only file and comment get the narrow "create issues" and "create comments" permissions instead of general write, so they cannot change a ticket's status at all: "agents cannot move tickets into Ready" becomes something Linear enforces. They claim work through `afx start`, which already has a keyless path that asks the pipeline to do it. Whether Linear's narrow permissions cover adding labels at creation needs a test before relying on this (section 7).
 - **No shared credentials.** One credential per actor, stored in one place. The hosted PE and cloud Claude Code stop sharing an account with each other and with Wilson.
 - **Attribution from the platform.** The Source label and signed comments stay as a convenience for reading, but checks (the reconcile digest, `pr-policy`) read the recorded author or actor.
 - **Rotation and revocation:** section 5.
@@ -111,7 +112,7 @@ Changes proposed to make this hold without relying on convention:
 
 1. **Ruleset on `main`: "dismiss stale pull request approvals when new commits are pushed" is on** (applied 2026-11-27). Every approval refers to the commit that merges.
 2. **Ruleset bypass list stays "admin role, pull request only", and Wilson stays the only admin.** No App is ever added to the bypass list. This is a standing rule for the new-actor checklist.
-3. **`pr-policy` approver.** Keep one named approver, but take it from the repo's code owners rather than a login written in the script, and accept a review only from a person's account with admin permission on the repo, never from an App. The login `widarecu` then lives in one place (`.github/CODEOWNERS`), which is itself code-owned.
+3. **`pr-policy` Money-path approver.** Take the named human approver from the self-ownership entry for `.github/CODEOWNERS` (with the existing default if unreadable). A GitHub App's review never satisfies this rule. For separate pipeline review and credential setup, see the [delivery runbook](delivery-pipeline.md#set-up-or-recover-the-independent-reviewer-afx-189).
 4. **`pr-policy` when author and approver are the same person:** fail with a clear message naming the by-hand merge, and never enable auto-merge on such a PR when the ticket is Money-path or the diff is code-owned.
 5. **Reconcile digest:** list every merge to `main` not made by `agentfx-fleet-bot` (that is, every by-hand merge) so each one is seen the next morning. With the pipeline on its own Linear identity (AgentFX Pipeline), "moves not made by Wilson" also becomes a true statement.
 6. **The `fleet-fast-gate` ruleset is deleted** (2026-11-27).

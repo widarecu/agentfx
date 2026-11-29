@@ -1,9 +1,9 @@
 name: PR policy
 
 # `pr-policy` (AFX-120): a PR into `main` must name exactly one AFX ticket
-# (title + branch), that ticket must be In Progress or In Review, the PR
-# must not conflict with `main` (AFX-162), and a Money-path ticket needs
-# Wilson's approval of the latest commit. The
+# (title + branch), that ticket must be In Progress or In Review, and the PR
+# must not conflict with `main` (AFX-162). Money-path tickets need Wilson's
+# approval, and pipeline paths need independent review of the latest commit. The
 # result is the `pr-policy` commit status on the PR head; the logic lives
 # in scripts/pr_policy.py.
 #
@@ -95,9 +95,10 @@ jobs:
 
       # Exit 1 (policy failed) is reported through the `pr-policy` status,
       # so the job stays green; exit 2 (GitHub/Linear unreachable) fails it.
-      - name: Check ticket state and Money-path approval
+      - name: Check ticket, Money-path approval, and pipeline review
         id: check
         env:
+          PR_POLICY_REVIEWER: ${{ vars.PR_POLICY_REVIEWER }}
           GH_TOKEN: ${{ github.token }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_PIPELINE_CLIENT_ID: ${{ secrets.LINEAR_PIPELINE_CLIENT_ID }}

@@ -75,6 +75,15 @@ MODEL_PRICING: dict[str, ModelPricing] = {
 }
 
 
+def estimate_max_call_cost(model: str, input_bytes: int, max_tokens: int) -> float:
+    """Conservative reservation: one token per byte and room for schema overhead."""
+    pricing = MODEL_PRICING.get(model, MODEL_PRICING["claude-opus-5"])
+    return (
+        (input_bytes + 4096) * pricing.cache_write_per_mtok
+        + max_tokens * pricing.output_per_mtok
+    ) / 1_000_000
+
+
 def _price_call(model: str, usage: Any) -> float:
     """Compute USD cost from an SDK usage object.
 
@@ -138,6 +147,8 @@ def structured_call(
     schema: type[T],
     max_tokens: int = 2048,
     client: Any = None,
+    max_retries: int = 4,
+    log_details: bool = True,
 ) -> LLMCallResult:
     """Make one structured Claude call for a fleet agent.
 
@@ -177,7 +188,9 @@ def structured_call(
         # 4 retries covers ~1–2 min of API trouble before the SDK
         # gives up; the application-level retry wrapper
         # (`structured_call_with_backoff`) covers the longer tail.
-        client = anthropic.Anthropic(max_retries=4)
+        client = anthropic.Anthropic(
+            max_retries=max_retries, **({} if log_details else {"timeout": 90.0})
+        )
 
     try:
         # Use streaming (not `messages.parse`) because Sonnet 5 with
@@ -205,6 +218,14 @@ def structured_call(
         ) as stream:
             resp = stream.get_final_message()
     except Exception as exc:  # noqa: BLE001 — logged + wrapped
+        if _is_billing_error(exc):
+            logger.warning("fleet.llm: Anthropic billing error for model=%s", model)
+            return _skipped_result(model, "billing_error")
+        if not log_details:
+            logger.warning(
+                "fleet.llm: call failed model=%s err_type=%s", model, type(exc).__name__
+            )
+            return _skipped_result(model, "api_failure")
         # For a Pydantic ValidationError, `exc.errors()` returns a
         # structured list of (loc, msg, type, input) tuples that
         # names the failing field + value. str(exc) gives a
@@ -228,14 +249,14 @@ def structured_call(
         )
         return _skipped_result(model, "api_failure")
 
-    output = _extract_parsed(resp, schema)
+    output = _extract_parsed(resp, schema, log_details=log_details)
     reasoning = _extract_reasoning(resp)
 
     # When extraction returned None despite a successful API call,
     # dump the response shape so the next investigation has evidence.
     # This fires only on the failing path — healthy calls incur zero
     # extra logging.
-    if output is None:
+    if output is None and log_details:
         stop_reason = getattr(resp, "stop_reason", None)
         content = getattr(resp, "content", None) or []
         content_summary: list[dict[str, Any]] = []
@@ -278,6 +299,17 @@ def structured_call(
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         usd_cost=usd,
+    )
+
+
+def _is_billing_error(exc: Exception) -> bool:
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else {}
+    if isinstance(error, dict) and error.get("type") == "billing_error":
+        return True
+    return getattr(exc, "status_code", None) in (400, 402) and any(
+        word in str(exc).lower()
+        for word in ("credit balance", "billing", "spend limit")
     )
 
 
@@ -373,7 +405,9 @@ def structured_call_with_backoff(
     return result
 
 
-def _extract_parsed(resp: Any, schema: type[T]) -> T | None:
+def _extract_parsed(
+    resp: Any, schema: type[T], *, log_details: bool = True
+) -> T | None:
     """Pull the parsed Pydantic object out of a `messages.parse` response.
 
     Known locations across SDK versions:
@@ -402,12 +436,13 @@ def _extract_parsed(resp: Any, schema: type[T]) -> T | None:
             try:
                 return schema.model_validate(direct)
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "fleet.llm: schema validation failed at resp.%s for %s: %s",
-                    attr,
-                    schema.__name__,
-                    exc,
-                )
+                if log_details:
+                    logger.warning(
+                        "fleet.llm: schema validation failed at resp.%s for %s: %s",
+                        attr,
+                        schema.__name__,
+                        exc,
+                    )
 
     # Fallback: inspect content blocks.
     import json as _json
@@ -422,14 +457,15 @@ def _extract_parsed(resp: Any, schema: type[T]) -> T | None:
                 try:
                     return schema.model_validate(parsed)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "fleet.llm: schema validation failed at content[%d].%s "
-                        "for %s: %s",
-                        i,
-                        attr,
-                        schema.__name__,
-                        exc,
-                    )
+                    if log_details:
+                        logger.warning(
+                            "fleet.llm: schema validation failed at content[%d].%s "
+                            "for %s: %s",
+                            i,
+                            attr,
+                            schema.__name__,
+                            exc,
+                        )
                     continue
         # Last resort: the SDK serialises structured output into the
         # text block as a JSON string.
@@ -438,14 +474,15 @@ def _extract_parsed(resp: Any, schema: type[T]) -> T | None:
             try:
                 return schema.model_validate(_json.loads(text))
             except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "fleet.llm: schema validation failed at content[%d].text "
-                    "(JSON parse) for %s: %s — raw text head: %r",
-                    i,
-                    schema.__name__,
-                    exc,
-                    text[:200],
-                )
+                if log_details:
+                    logger.warning(
+                        "fleet.llm: schema validation failed at content[%d].text "
+                        "(JSON parse) for %s: %s — raw text head: %r",
+                        i,
+                        schema.__name__,
+                        exc,
+                        text[:200],
+                    )
                 continue
     logger.warning(
         "fleet.llm: could not extract %s from response — no known location "
