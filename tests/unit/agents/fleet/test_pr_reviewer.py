@@ -334,6 +334,39 @@ def test_daily_caps_pause_before_next_model_call(sweep, monkeypatch, limit):
     assert "daily cap" in gh.statuses[-1][2]
 
 
+@pytest.mark.parametrize(
+    ("setting", "restored"),
+    [
+        ("AGENT_REVIEWER_MAX_USD_PER_DAY", 2.0),
+        ("AGENT_REVIEWER_MAX_REVIEWS_PER_DAY", 3),
+    ],
+)
+@pytest.mark.parametrize("disabled", [0, -1])
+def test_disabled_budget_pauses_then_reviews_same_head(
+    sweep, monkeypatch, setting, restored, disabled
+):
+    db, gh, _, call, comment = sweep
+    monkeypatch.setattr(reviewer.settings, setting, disabled)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    (row,) = _rows(db)
+    assert (row.status, row.last_error, row.attempts) == (
+        "paused",
+        "review budget is 0",
+        0,
+    )
+    assert gh.statuses[-1][1] == "pending"
+    assert "until the budget is raised" in gh.statuses[-1][2]
+    assert not gh.posts
+    call.assert_not_called()
+    comment.assert_called_once()
+
+    monkeypatch.setattr(reviewer.settings, setting, restored)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert row.pause_day is None
+    assert gh.posts == [(7, HEAD, "APPROVE", "Looks good.")]
+
+
 def test_unaffordable_review_gets_comment_without_pausing_queue(sweep, monkeypatch):
     db, gh, _, call, _ = sweep
     gh.add(8, head={"ref": "agent/AFX-8-change", "sha": NEW})

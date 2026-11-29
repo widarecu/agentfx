@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 import requests  # type: ignore[import-untyped]
 from pydantic import BaseModel
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -52,6 +52,7 @@ MAX_RULE_BYTES = 64_000
 MAX_OUTPUT_TOKENS = 4096
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
 COST_NOTICE = "Estimated review cost exceeds the daily budget. Split the PR or ask Wilson to approve this commit."
+ZERO_BUDGET = "review budget is 0"
 _LOCK = Lock()
 _LOCK_KEY = 189_189_189
 _reported_mint_failures: set[str] = set()
@@ -343,13 +344,27 @@ def _pause(
         row.pause_day = now.date()
         row.notified = False
     db.commit()
-    message = (
-        f"paused: {reason} until {until:%Y-%m-%d %H:%M UTC}; Wilson can approve instead"
-    )
+    message = _pause_message(reason, until)
     _status(gh, row, "pending", message)
     if announce:
         logger.error("pr_reviewer: %s (PR #%d)", message, row.pr_number)
         _notify(db, row, pr, f"Pipeline review for PR #{row.pr_number} is {message}.")
+
+
+def _pause_message(reason: str, until: datetime) -> str:
+    when = (
+        "until the budget is raised"
+        if reason == ZERO_BUDGET
+        else f"until {until:%Y-%m-%d %H:%M UTC}"
+    )
+    return f"paused: {reason} {when}; Wilson can approve instead"
+
+
+def _budget_disabled() -> bool:
+    return (
+        settings.AGENT_REVIEWER_MAX_USD_PER_DAY <= 0
+        or settings.AGENT_REVIEWER_MAX_REVIEWS_PER_DAY <= 0
+    )
 
 
 def _failed(db: Session, gh: GitHub, row: PRReviewRun, reason: str) -> None:
@@ -481,12 +496,13 @@ def _review_one(
     if paused is not None:
         _pause(db, gh, row, pr, now, paused.last_error or "daily cap", announce=False)
         if paused.id == row.id and not row.notified:
-            until = day + timedelta(days=1)
+            until = datetime.combine(day + timedelta(days=1), time.min, UTC)
+            message = _pause_message(row.last_error or "daily cap", until)
             _notify(
                 db,
                 row,
                 pr,
-                f"Pipeline review is paused: {row.last_error} until {until} 00:00 UTC. Wilson can approve instead.",
+                f"Pipeline review for PR #{row.pr_number} is {message}.",
             )
         return
     if row.verdict is not None:
@@ -494,6 +510,9 @@ def _review_one(
         row.status = "running"
         db.commit()
         _publish(db, gh, row, pr, reviewer)
+        return
+    if _budget_disabled():
+        _pause(db, gh, row, pr, now, ZERO_BUDGET, announce=True)
         return
     attempts, cost = db.execute(
         select(
@@ -610,6 +629,16 @@ def poll_pipeline_reviews(db: Session, *, now: datetime | None = None) -> None:
         with _sweep_lock(db) as locked:
             if not locked:
                 return
+            if not _budget_disabled():
+                db.execute(
+                    update(PRReviewRun)
+                    .where(
+                        PRReviewRun.pause_day == now.date(),
+                        PRReviewRun.last_error == ZERO_BUDGET,
+                    )
+                    .values(pause_day=None)
+                )
+                db.commit()
             minted = github_app.mint_installation_token(
                 owner=OWNER,
                 repo=REPO,
