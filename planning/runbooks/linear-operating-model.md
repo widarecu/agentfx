@@ -9,7 +9,7 @@ The workspace structure is defined in `config/linear/workspace.yaml` and applied
 2. **Approval happens in two places only:** (a) a ticket leaving Triage, and (b) a pull request into `main` that is Money-path or touches trading code (the paths in `.github/CODEOWNERS`). Everything else, pipeline work included, runs without Wilson. This is the paper-trading-period rule; AFX-190 re-tightens it before live.
 3. **Linear is the single source of truth for work items.** ROADMAP.md stays as the narrative. BACKLOG.md becomes a pointer to Linear.
 4. **The setup is code.** States, labels, templates and projects are defined in `config/linear/workspace.yaml` and applied by `scripts/linear/bootstrap.py`. The script can be re-run safely, so changes are reviewed like any other PR and the workspace can be rebuilt.
-5. **Every agent action is attributable.** Each agent identifies itself with a Source label and signs its comments.
+5. **Every agent action is attributable.** Use the author or actor GitHub or Linear records. Source labels and comment signatures help readers, but they are not proof of identity. Claude Code on Wilson's laptop uses his accounts, so the platforms record those actions as Wilson's.
 
 ## 2. Structure
 
@@ -102,17 +102,9 @@ Linear is not a test-case manager. We don't need one.
 - **Escapes:** Bugs carry a *Found in* label. A bug found in Paper/UAT/Staging rather than CI means a test was missing, so the coding agent files a *Test gap* issue alongside the fix.
 - **Coverage drift:** the QA agent may file Test gap issues as findings.
 
-## 9. Who does the work, in phases
+## 9. Who does the work
 
-| Phase | Picks up Ready work | Files Triage issues |
-|---|---|---|
-| **1 (now)** | Cloud Claude Code via the Linear MCP connector. Either a scheduled routine (e.g. nightly: "take the top Ready issue") or Wilson from the phone: "work on AFX-12". | Claude Code sessions |
-| **2** | Same | In-platform fleet agents (QA/PE/PM) through a small `linear_client.py`. Replaces "email Wilson a proposal" with "file Triage issue + daily email digest". |
-| **3 (optional)** | Delegating an issue to the AgentFX app in Linear triggers a cloud coding run via webhook | All agents |
-
-Phase 2 also answers the PE Phase 2b question (ticket T6). PE files issues, and the same coding agent does the work.
-
-**Which identity each actor uses in Linear and GitHub** (today and the target) is in [identities.md](identities.md), not here.
+Devin, Claude Code on Wilson's laptop, and the fleet Platform Engineer use the shared claim to take Ready work. The fleet QA and Platform Engineer can file findings into Triage under their own app identities. See [identities.md](identities.md#1-current-inventory) for the current GitHub and Linear accounts.
 
 ## 10. Wilson's routine (on the phone)
 
@@ -131,11 +123,10 @@ Phase 2 also answers the PE Phase 2b question (ticket T6). PE files issues, and 
 Done:
 - Workspace `AgentFX`, team `AFX`; states, labels, projects and templates applied by `scripts/linear/bootstrap.py`.
 - Open BACKLOG.md items imported to **Backlog**. New work drafted by Claude is in **Triage** for Wilson.
-- Linear MCP server: user-level config plus project `.mcp.json`, so cloud sessions get it too.
+- Linear MCP server: user-level config plus project `.mcp.json`.
+- GitHub integration: PR opened → In Review. Done is set only by deploy sync after a verified staging deploy (see `delivery-pipeline.md`).
 
 Wilson, still to do:
-- Connect the GitHub integration (Settings → Integrations → GitHub), with PR opened → In Review and no merge-driven status change. Done is set only by deploy sync after a verified staging deploy (see `delivery-pipeline.md` and `delivery-cutover-checklist.md`).
 - Install the mobile app and turn on notifications for Triage and "assigned to me".
-- Revoke the `bootstrap` personal API key once structure changes settle. Re-create it when the YAML changes.
 
-To change the workspace: edit `config/linear/workspace.yaml` in a PR, then run `python scripts/linear/bootstrap.py --dry-run` followed by `python scripts/linear/bootstrap.py`. The script never deletes anything.
+To change the workspace: edit `config/linear/workspace.yaml` in a PR. Wilson creates a temporary `bootstrap` personal API key, runs `python scripts/linear/bootstrap.py --dry-run` followed by `python scripts/linear/bootstrap.py`, and revokes the key just after use. The script never deletes anything.
