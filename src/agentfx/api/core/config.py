@@ -559,6 +559,15 @@ class Settings(BaseSettings):
             "cumulative cost for the UTC day would exceed this."
         ),
     )
+    AGENT_PE_MAX_CI_FIX_ATTEMPTS: int = Field(
+        default=3,
+        env="AGENT_PE_MAX_CI_FIX_ATTEMPTS",
+        description=(
+            "Maximum number of CI-failure fix rounds the backend will send "
+            "back to a PE session (or successor on the same branch) before "
+            "blocking the ticket on Wilson with the failing output (AFX-183)."
+        ),
+    )
     GITHUB_TOKEN: str = Field(
         default="",
         env="GITHUB_TOKEN",

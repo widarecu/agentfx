@@ -24,6 +24,7 @@ import uuid
 from enum import Enum
 
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -148,12 +149,28 @@ class AgentWorkspaceRun(Base):
     ended_at = Column(DateTime(timezone=True), nullable=True)
     merged_at = Column(DateTime(timezone=True), nullable=True)
 
-    # Linear agent-session linkage (AFX-66 Phase 2). Both nullable so
-    # scan-loop dispatches (pre-Phase 2 and the parallel safety path)
-    # keep working. Indexed on `linear_agent_session_id` because the
-    # resume path (action=prompted) looks a row up by it.
+    # Linear agent-session linkage (AFX-66 Phase 2, AFX-183). Indexed on
+    # `linear_agent_session_id` because the resume path (action=prompted)
+    # looks a row up by it.
     linear_agent_session_id = Column(String(64), nullable=True, index=True)
     linear_webhook_delivery_id = Column(String(64), nullable=True)
+
+    # Interactive waiting + CI-failure retry lifecycle (AFX-183).
+    # - `elicitation_sent_at`: set once when an `elicitation` is sent to
+    #   Linear so the poll loop does not repeat it; cleared when Wilson's
+    #   `prompted` reply resumes the session.
+    # - `ci_fix_attempts`: bounded count of CI-failure fix rounds on this
+    #   PR (default cap: AGENT_PE_MAX_CI_FIX_ATTEMPTS = 3).
+    # - `last_ci_failure_sha`: PR head commit SHA we last acted on for a
+    #   CI failure, preventing loops on the same failing commit.
+    # - `ci_watch_done`: True once `CI required` passes, the PR is closed/
+    #   merged, or CI fix attempts are exhausted and handed off to Wilson.
+    elicitation_sent_at = Column(DateTime(timezone=True), nullable=True)
+    ci_fix_attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    last_ci_failure_sha = Column(String(64), nullable=True)
+    ci_watch_done = Column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
 
     # Daily-cap query hits this heavily; indexed accordingly.
     __table_args__ = (

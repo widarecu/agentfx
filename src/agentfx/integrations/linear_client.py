@@ -26,6 +26,7 @@ Not in scope here (follow-ups):
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -95,13 +96,22 @@ class FilingResult:
 # ─────────────────────────────────────────────────────────────────────
 
 
-def file_finding(spec: FindingSpec, *, now: datetime | None = None) -> FilingResult:
+def file_finding(
+    spec: FindingSpec,
+    *,
+    now: datetime | None = None,
+    actor: str = "qa",
+) -> FilingResult:
     """Agents call this. Dedupes, caps, and files. Never raises.
 
+    - `actor="qa"` (default): authenticates as "AgentFX QA"
+      (`LINEAR_QA_CLIENT_ID` / `LINEAR_QA_CLIENT_SECRET`).
+    - `actor="pe"`: authenticates as "AgentFX Platform Engineer"
+      (`LINEAR_AGENT_CLIENT_ID` / `LINEAR_AGENT_CLIENT_SECRET`).
+      Never falls back across roles.
     - If `AGENT_LINEAR_ENABLED=False` → returns `filed=False, action="skipped:flag_off"`.
-    - If the QA client ID / secret are missing → `filed=False,
-      action="skipped:no_credentials"`; if no token can be minted →
-      `action="skipped:token_error"`. The PE credentials are never used.
+    - If credentials are missing → `filed=False, action="skipped:no_credentials"`;
+      if no token can be minted → `action="skipped:token_error"`.
     - If an open issue carries the same `Fingerprint:` → comments on
       it with the new evidence; returns `filed=True, action="commented"`.
     - If the per-agent daily cap is already hit → returns
@@ -113,28 +123,39 @@ def file_finding(spec: FindingSpec, *, now: datetime | None = None) -> FilingRes
     if not bool(getattr(settings, "AGENT_LINEAR_ENABLED", False)):
         return FilingResult(filed=False, action="skipped:flag_off")
 
-    token, token_err = linear_agent_api.get_qa_token()
+    if actor == "pe":
+        token, token_err = linear_agent_api.get_app_token()
+        refresh_fn = _refresh_pe_token
+        cred_env_names = "LINEAR_AGENT_CLIENT_ID / LINEAR_AGENT_CLIENT_SECRET"
+        actor_label = "AgentFX Platform Engineer"
+    else:
+        token, token_err = linear_agent_api.get_qa_token()
+        refresh_fn = _refresh_qa_token
+        cred_env_names = "LINEAR_QA_CLIENT_ID / LINEAR_QA_CLIENT_SECRET"
+        actor_label = "AgentFX QA"
+
     if token is None:
         if token_err == "no_credentials":
             logger.warning(
-                "linear_client: AGENT_LINEAR_ENABLED=true but LINEAR_QA_CLIENT_ID / "
-                "LINEAR_QA_CLIENT_SECRET not set; skipping finding %r",
+                "linear_client: AGENT_LINEAR_ENABLED=true but %s not set; "
+                "skipping finding %r",
+                cred_env_names,
                 spec.fingerprint,
             )
             return FilingResult(
                 filed=False,
                 action="skipped:no_credentials",
-                reason="LINEAR_QA_CLIENT_ID / LINEAR_QA_CLIENT_SECRET not set",
+                reason=f"{cred_env_names} not set",
             )
         logger.warning(
-            "linear_client: could not get an AgentFX QA token (%s); "
-            "skipping finding %r",
+            "linear_client: could not get an %s token (%s); skipping finding %r",
+            actor_label,
             token_err,
             spec.fingerprint,
         )
         return FilingResult(filed=False, action="skipped:token_error", reason=token_err)
 
-    client = _build_client(token, refresh=_refresh_qa_token)
+    client = _build_client(token, refresh=refresh_fn)
     team_key = getattr(settings, "AGENT_LINEAR_TEAM_KEY", "AFX") or "AFX"
 
     # 1. Dedupe search — if an open issue already carries this
@@ -246,6 +267,12 @@ def file_finding(spec: FindingSpec, *, now: datetime | None = None) -> FilingRes
 def _refresh_qa_token() -> str | None:
     """Force-refresh the AgentFX QA token (used after a 401)."""
     token, _ = linear_agent_api.get_qa_token(force_refresh=True)
+    return token
+
+
+def _refresh_pe_token() -> str | None:
+    """Force-refresh the AgentFX Platform Engineer token (used after a 401)."""
+    token, _ = linear_agent_api.get_app_token(force_refresh=True)
     return token
 
 
@@ -930,8 +957,112 @@ def _daily_cap_per_agent() -> int:
         return 5
 
 
+_FOLLOWUP_HEADING_RE = re.compile(
+    r"^\s*#{2,3}\s+follow[\s-]?up\s+findings\s*$", re.IGNORECASE
+)
+_ANY_H2_RE = re.compile(r"^\s*#{1,2}\s+\S")
+_FOLLOWUP_FIELD_RE = re.compile(
+    r"^\s*[-*]\s*(?:\*\*)?(Title|Type|Area|Risk|Fingerprint|Details)(?::\*\*|\*\*\s*:|:)\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _followup_slug(text: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return slug[:60] or "finding"
+
+
+def parse_followup_findings(
+    final_message: str, *, source_issue: str = ""
+) -> list[FindingSpec]:
+    """Extract structured follow-up findings from a PE session's final message.
+
+    The PE prompt (AFX-183) tells the session not to write to Linear
+    directly; instead, out-of-scope discoveries go under a
+    `## Follow-up findings` section with `- **Title:** ...` items and
+    optional `Type`, `Area`, `Risk`, `Fingerprint`, and `Details`
+    sub-bullets. The backend then files each into Triage as the PE app.
+    """
+    if not final_message:
+        return []
+
+    lines = final_message.splitlines()
+    in_section = False
+    raw_items: list[dict[str, str]] = []
+    current: dict[str, str] | None = None
+
+    for line in lines:
+        if _FOLLOWUP_HEADING_RE.match(line):
+            in_section = True
+            continue
+        if not in_section:
+            continue
+        if _ANY_H2_RE.match(line):
+            break
+        m = _FOLLOWUP_FIELD_RE.match(line)
+        if m:
+            key = m.group(1).lower()
+            val = m.group(2).strip()
+            if key == "title":
+                if current is not None and current.get("title"):
+                    raw_items.append(current)
+                current = {"title": val}
+            elif current is not None:
+                current[key] = val
+
+    if current is not None and current.get("title"):
+        raw_items.append(current)
+
+    specs: list[FindingSpec] = []
+    for item in raw_items:
+        title = item["title"]
+        if title.lower() in ("none", "(none)", "n/a"):
+            continue
+        fp = item.get("fingerprint") or f"pe-followup:{_followup_slug(title)}"
+        details = item.get("details") or title
+        body_parts = [details]
+        if source_issue:
+            body_parts.append(f"\nDiscovered during PE session on {source_issue}.")
+        specs.append(
+            FindingSpec(
+                fingerprint=fp,
+                title=title,
+                body="\n".join(body_parts),
+                source_label="PE agent",
+                type_label=item.get("type") or "Improvement",
+                area_label=item.get("area") or "Agent fleet",
+                risk_label=item.get("risk") or "Normal",
+            )
+        )
+    return specs
+
+
+def file_followup_findings(
+    final_message: str,
+    *,
+    source_issue: str = "",
+    now: datetime | None = None,
+) -> list[FilingResult]:
+    """Parse and file any follow-up findings from a PE session's final
+    message into Linear Triage as the PE app (under the existing dedupe
+    and daily-cap rules). Never raises."""
+    specs = parse_followup_findings(final_message, source_issue=source_issue)
+    results: list[FilingResult] = []
+    for spec in specs:
+        try:
+            results.append(file_finding(spec, now=now, actor="pe"))
+        except Exception:
+            logger.exception(
+                "linear_client: unexpected error filing PE follow-up %r",
+                spec.fingerprint,
+            )
+    return results
+
+
 __all__ = [
     "FindingSpec",
     "FilingResult",
     "file_finding",
+    "parse_followup_findings",
+    "file_followup_findings",
 ]
