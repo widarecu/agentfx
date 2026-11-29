@@ -31,6 +31,9 @@ def upgrade() -> None:
         sa.Column("verdict", sa.String(24)),
         sa.Column("review_body", sa.Text()),
         sa.Column("notified", sa.Boolean(), nullable=False),
+        sa.Column("feedback_attempts", sa.Integer(), nullable=False),
+        sa.Column("feedback_linear_sent", sa.Boolean(), nullable=False),
+        sa.Column("feedback_session_done", sa.Boolean(), nullable=False),
         sa.Column(
             "created_at",
             sa.DateTime(timezone=True),

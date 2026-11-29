@@ -1097,6 +1097,20 @@ class ManagedAgentsAdapter:
         return result
 
 
+_SESSION_ARCHIVED = "session is already archived"
+_SESSION_TERMINATED = "session is terminated"
+_SESSION_NOT_FOUND = "session not found"
+_SESSION_NO_PROVIDER_ID = "not a managed_agents session with a provider id"
+PERMANENT_SESSION_RESUME_FAILURES = frozenset(
+    {
+        _SESSION_ARCHIVED,
+        _SESSION_TERMINATED,
+        _SESSION_NOT_FOUND,
+        _SESSION_NO_PROVIDER_ID,
+    }
+)
+
+
 def resume_managed_session(
     db: Session,
     *,
@@ -1117,7 +1131,7 @@ def resume_managed_session(
     """
     now = now or datetime.now(UTC)
     if row.adapter != "managed_agents" or not row.provider_run_id:
-        return False, "not a managed_agents session with a provider id"
+        return False, _SESSION_NO_PROVIDER_ID
 
     session_id = row.provider_run_id
     if client is None:
@@ -1128,14 +1142,16 @@ def resume_managed_session(
     try:
         session = client.beta.sessions.retrieve(session_id=session_id)  # type: ignore[attr-defined]
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (404, 410):
+            return False, _SESSION_NOT_FOUND
         return False, f"sessions.retrieve failed ({type(exc).__name__})"
 
     status = (getattr(session, "status", "") or "").lower()
     archived_at = getattr(session, "archived_at", None)
     if archived_at is not None:
-        return False, "session is already archived"
+        return False, _SESSION_ARCHIVED
     if status == _SESSION_TERMINAL_STATUS:
-        return False, "session is terminated"
+        return False, _SESSION_TERMINATED
 
     # Best-effort GitHub App vault token refresh in case the session
     # sat idle past the 1-hour installation token TTL.
@@ -1168,6 +1184,8 @@ def resume_managed_session(
             ],
         )
     except Exception as exc:
+        if getattr(exc, "status_code", None) in (404, 410):
+            return False, _SESSION_NOT_FOUND
         return (
             False,
             _redact_secrets(

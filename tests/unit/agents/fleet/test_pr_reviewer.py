@@ -187,6 +187,108 @@ def test_changes_request_reaches_ticket_and_author_session_once(sweep, monkeypat
     assert resume.call_args.kwargs["row"].provider_run_id == "originating-session"
 
 
+def _request_changes(call):
+    call.return_value = _result(
+        reviewer.Review(verdict="request_changes", summary="Fix the gate.", findings=[])
+    )
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_feedback_retries_branch_session_without_reposting(sweep, monkeypatch, recover):
+    db, gh, _, call, comment = sweep
+    head = gh.pulls[7]["head"]
+    head["repo"] = {"full_name": "widarecu/agentfx"}
+    db.add(
+        AgentWorkspaceRun(
+            agent_branch=head["ref"],
+            adapter="managed_agents",
+            provider_run_id="branch-session",
+        )
+    )
+    db.commit()
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 2)
+    resume = Mock(
+        side_effect=[
+            (False, "timed out"),
+            (recover, "resumed" if recover else "timeout"),
+        ]
+    )
+    monkeypatch.setattr(reviewer, "resume_managed_session", resume)
+    _request_changes(call)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    row = _rows(db)[0]
+    assert row.feedback_linear_sent and not row.notified
+    for _ in range(3):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert len(gh.posts) == 1
+    assert row.feedback_attempts == resume.call_count == 2
+    assert row.notified is recover
+    assert resume.call_args.kwargs["row"].provider_run_id == "branch-session"
+    comment.assert_called_once()
+    call.assert_called_once()
+
+
+@pytest.mark.parametrize("unavailable", ["archived", "gone", "no_pe_run"])
+def test_feedback_ends_when_there_is_no_resumable_session(
+    sweep, monkeypatch, unavailable
+):
+    db, gh, _, call, comment = sweep
+    client = Mock()
+    if unavailable != "no_pe_run":
+        db.add(
+            AgentWorkspaceRun(
+                pr_number=7, adapter="managed_agents", provider_run_id="old-session"
+            )
+        )
+        db.commit()
+    if unavailable == "gone":
+
+        class SessionNotFound(Exception):
+            status_code = 404
+
+        client.beta.sessions.retrieve.side_effect = SessionNotFound()
+    else:
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            archived_at=NOW, status="idle"
+        )
+    resume = reviewer.resume_managed_session
+    monkeypatch.setattr(
+        reviewer,
+        "resume_managed_session",
+        lambda *a, **kw: resume(*a, **kw, client=client),
+    )
+    _request_changes(call)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[0][2] == "REQUEST_CHANGES"
+    assert len(gh.posts) == 1
+    assert _rows(db)[0].notified
+    assert _rows(db)[0].feedback_attempts == 1
+    assert client.beta.sessions.retrieve.call_count == (unavailable != "no_pe_run")
+    client.beta.sessions.events.send.assert_not_called()
+    comment.assert_called_once()
+
+
+def test_feedback_retries_linear_without_resuming_twice(sweep, monkeypatch):
+    db, _, _, call, comment = sweep
+    db.add(
+        AgentWorkspaceRun(
+            pr_number=7, adapter="managed_agents", provider_run_id="active-session"
+        )
+    )
+    db.commit()
+    resume = Mock(return_value=(True, "resumed"))
+    monkeypatch.setattr(reviewer, "resume_managed_session", resume)
+    comment.side_effect = [False, True]
+    _request_changes(call)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert not _rows(db)[0].notified
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert _rows(db)[0].notified
+    assert comment.call_count == 2
+    resume.assert_called_once()
+
+
 def test_billing_pause_survives_sweep_and_marks_new_heads(sweep):
     db, gh, _, call, comment = sweep
     gh.add(8)

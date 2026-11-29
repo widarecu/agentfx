@@ -28,6 +28,9 @@ class PRReviewRun(Base):
     verdict: Mapped[str | None] = mapped_column(String(24))
     review_body: Mapped[str | None] = mapped_column(Text)
     notified: Mapped[bool] = mapped_column(default=False)
+    feedback_attempts: Mapped[int] = mapped_column(default=0)
+    feedback_linear_sent: Mapped[bool] = mapped_column(default=False)
+    feedback_session_done: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
