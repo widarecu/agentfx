@@ -375,8 +375,8 @@ class _OpenTrade:
     bar: int
     direction: float
     price: float
-    units: int
-    pip_value: float
+    units: int | None
+    pip_value: float | None
     was_capped: bool
     stop_price: float | None
     swap_return: float = 0.0
@@ -400,7 +400,11 @@ class _MinimumHoldExecution:
         from agentfx.api.core.config import settings
 
         self.strategy = strategy
-        self.instrument = instrument
+        pair = instrument.upper().replace("/", "_")
+        if len(pair) == 6 and pair.isalpha():
+            pair = f"{pair[:3]}_{pair[3:]}"
+        base, _, quote = pair.partition("_")
+        self.usd_pair = pair if "USD" in (base, quote) else None
         self.balance = float(balance)
         self.leverage = leverage
         self.spread_pips = spread_pips
@@ -426,10 +430,14 @@ class _MinimumHoldExecution:
         strategy = self.strategy
         pip_size = strategy.pip_size
         stop_pips = strategy.spec.exit.stop_pips
-        pip_value = _pip_value_usd(self.instrument, price)
-        units, was_capped = _dsl_position_size(
-            strategy, self.instrument, price, max(self.balance, 0.0), self.leverage
-        )
+        if self.usd_pair is None:
+            # Without a USD conversion rate, keep the legacy distance.
+            pip_value, units, was_capped = None, None, False
+        else:
+            pip_value = _pip_value_usd(self.usd_pair, price)
+            units, was_capped = _dsl_position_size(
+                strategy, self.usd_pair, price, max(self.balance, 0.0), self.leverage
+            )
         stop = compute_catastrophic_sl_pips(
             stop_pips=stop_pips,
             balance=self.balance,
@@ -519,7 +527,8 @@ class _MinimumHoldExecution:
                     self.slippage_pips,
                     trade.swap_return,
                 )
-                self.balance += net_pips * trade.pip_value * trade.units
+                if trade.pip_value is not None and trade.units is not None:
+                    self.balance += net_pips * trade.pip_value * trade.units
                 self.closed[bar] = trade
                 self.trade = None
         if self.trade is None and position:
@@ -960,7 +969,7 @@ def run_backtest_from_db(
                         executed = (
                             execution.closed.get(i) if execution is not None else None
                         )
-                        if executed is not None:
+                        if executed is not None and executed.units is not None:
                             trade_units = executed.units
                             leverage_cap_hits += int(executed.was_capped)
                         elif is_dsl:

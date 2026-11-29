@@ -232,6 +232,14 @@ def test_backtest_min_hold_protective_fill(
     candles["volume"] = 1
     monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
     monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (-0.0365, 0.0))
+    if not min_hold:
+
+        def unexpected_hold_execution(*args, **kwargs):
+            pytest.fail("zero minimum hold must stay on the original backtest path")
+
+        monkeypatch.setattr(
+            bt_module, "_MinimumHoldExecution", unexpected_hold_execution
+        )
     condition = Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
     spec = StrategySpec(
         entry=EntryConditions(**{"long" if side == 1 else "short": condition}),
@@ -287,6 +295,39 @@ def test_backtest_min_hold_protective_fill(
             max_trades_per_hour=rate_limit,
         )["metrics"]
         assert summary["n_trades"] == 1
+
+
+@pytest.mark.parametrize("instrument", ["EUR_GBP", "EURGBP"])
+def test_cross_pair_without_usd_value_uses_legacy_stop(monkeypatch, instrument):
+    index = pd.date_range("2026-06-10 12:00", periods=5, freq="min", tz="UTC")
+    candles = pd.DataFrame(
+        {
+            "open": [1.09, 1.10, 1.10, 1.10, 1.10],
+            "high": [1.09, 1.10, 1.10, 1.10, 1.10],
+            "low": [1.09, 1.10, 1.087, 1.10, 1.10],
+            "close": [1.09, 1.10, 1.10, 1.10, 1.10],
+            "volume": 1,
+        },
+        index=index,
+    )
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "load_price_df", lambda *_, **__: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    spec = StrategySpec(
+        entry=EntryConditions(
+            long=Comparison(lhs=IndicatorCall(ind="close"), cmp="<", rhs=1.095)
+        ),
+        exit=ExitRules(stop_pips=40, target_pips=60, min_hold_bars=3, max_hold_bars=8),
+        size=SizeRules(risk_pct=0.005),
+    )
+    kwargs = dict(strategy_name="dsl", strategy_params={"spec": spec}, spread_pips=0.0)
+    result = (
+        bt_module.run_backtest_from_db(instrument, **kwargs)
+        if "_" in instrument
+        else bt_module.run_backtest(".", instrument, **kwargs)
+    )
+    assert result["metrics"]["n_trades"] == 1
+    assert result["metrics"]["max_drawdown"] == pytest.approx(-0.012 / 1.10)
 
 
 @pytest.mark.parametrize("daily_loss_threshold", [1.0, 0.02], ids=["compound", "halt"])
