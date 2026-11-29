@@ -216,21 +216,33 @@ def test_daily_caps_pause_before_next_model_call(sweep, monkeypatch, limit):
     monkeypatch.setattr(
         reviewer.settings, limit, 1 if limit.endswith("REVIEWS_PER_DAY") else 0.2
     )
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert [r.status for r in _rows(db)] == ["approved", "paused"]
+    assert _rows(db)[1].pause_day == NOW.date()
     call.assert_called_once()
     comment.assert_called_once()
     assert "daily cap" in gh.statuses[-1][2]
 
 
-def test_reservation_prevents_review_that_would_exceed_usd_cap(sweep, monkeypatch):
+def test_unaffordable_review_gets_comment_without_pausing_queue(sweep, monkeypatch):
     db, gh, _, call, _ = sweep
-    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 0.001)
+    gh.add(8, head={"ref": "agent/AFX-8-change", "sha": NEW})
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 0.2)
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(side_effect=[0.3, 0.1]))
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    call.assert_not_called()
-    assert not gh.posts
-    (row,) = _rows(db)
-    assert (row.status, row.attempts, row.cost_usd) == ("paused", 0, 0.0)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert gh.posts == [
+        (7, HEAD, "COMMENT", reviewer.COST_NOTICE),
+        (8, NEW, "APPROVE", "Looks good."),
+    ]
+    assert (HEAD, "failure", reviewer.COST_NOTICE) in gh.statuses
+    skipped, approved = _rows(db)
+    assert skipped.status == "skipped_too_large"
+    assert skipped.daily_attempts == skipped.cost_usd == 0
+    assert skipped.pause_day is None
+    assert approved.status == "approved"
 
 
 @pytest.mark.parametrize("reason", ["api_failure", "malformed", "timeout"])

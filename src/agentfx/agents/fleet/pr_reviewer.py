@@ -48,6 +48,7 @@ RULES = (
 MAX_RULE_BYTES = 64_000
 MAX_OUTPUT_TOKENS = 4096
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
+COST_NOTICE = "Estimated review cost exceeds the daily budget. Split the PR or ask Wilson to approve this commit."
 _LOCK = Lock()
 _LOCK_KEY = 189_189_189
 _reported_mint_failures: set[str] = set()
@@ -346,7 +347,7 @@ def _complete(db: Session, gh: GitHub, row: PRReviewRun, pr: dict) -> None:
                 feedback=True,
             )
     elif row.status == "skipped_too_large":
-        _status(gh, row, "failure", DIFF_NOTICE)
+        _status(gh, row, "failure", row.review_body or DIFF_NOTICE)
     elif row.status == "error":
         _status(
             gh, row, "error", "review attempts exhausted; Wilson can approve instead"
@@ -396,7 +397,7 @@ def _existing_verdict(gh: GitHub, row: PRReviewRun, reviewer: str) -> str | None
             elif (
                 latest is None
                 and state == "COMMENTED"
-                and review.get("body") == DIFF_NOTICE
+                and review.get("body") in (DIFF_NOTICE, COST_NOTICE)
             ):
                 latest = state
     return latest
@@ -465,9 +466,7 @@ def _review_one(
             func.sum(PRReviewRun.daily_attempts), func.sum(PRReviewRun.daily_cost_usd)
         ).where(PRReviewRun.attempt_day == day)
     ).one()
-    if (attempts or 0) >= settings.AGENT_REVIEWER_MAX_REVIEWS_PER_DAY or (
-        cost or 0
-    ) >= settings.AGENT_REVIEWER_MAX_USD_PER_DAY:
+    if (attempts or 0) >= settings.AGENT_REVIEWER_MAX_REVIEWS_PER_DAY:
         _pause(db, gh, row, pr, now, "daily cap", announce=True)
         return
     row.attempts += 1
@@ -501,7 +500,13 @@ def _review_one(
     estimate = llm.estimate_max_call_cost(
         model, len(user.encode("utf-8")), MAX_OUTPUT_TOKENS
     )
-    if (cost or 0) + estimate > settings.AGENT_REVIEWER_MAX_USD_PER_DAY:
+    daily_budget = settings.AGENT_REVIEWER_MAX_USD_PER_DAY
+    if estimate > daily_budget:
+        row.verdict, row.review_body = "COMMENT", COST_NOTICE
+        db.commit()
+        _publish(db, gh, row, pr, reviewer)
+        return
+    if (cost or 0) + estimate > daily_budget:
         row.attempts -= 1
         _pause(db, gh, row, pr, now, "daily cap", announce=True)
         return
