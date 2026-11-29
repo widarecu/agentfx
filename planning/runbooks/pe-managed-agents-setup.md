@@ -94,16 +94,16 @@ HARD RULES:
    only through the deploy pipeline on `main`.
 ```
 
-## Where the GitHub and Linear tokens come from (AFX-172, not yet live)
+## Where the GitHub and Linear tokens come from (AFX-172)
 
 With `AGENT_PE_GITHUB_APP_CLIENT_ID` and `AGENT_PE_GITHUB_APP_PRIVATE_KEY` set on Railway, each dispatch does this, in order, immediately before `sessions.create`:
 
 1. Mint **one** installation token for the `agentfx-pe` GitHub App (restricted to `widarecu/agentfx`; Contents write, Pull requests write, Metadata read; no Workflows).
 2. Write that token into the vault's `GITHUB_TOKEN` environment-variable credential (`AGENT_PE_GITHUB_VAULT_CREDENTIAL_ID`) with `client.beta.vaults.credentials.update(credential_id, vault_id=..., auth={"type": "environment_variable", "secret_value": token})`. This is what `gh` uses, so PRs are authored by `agentfx-pe[bot]`.
 3. Pass the same token as the mounted repository's `authorization_token`. This is what `git clone` and `git push` use.
-4. If `AGENT_PE_LINEAR_VAULT_CREDENTIAL_ID` is set: write the "AgentFX Platform Engineer" Linear application's token (`linear_agent_api.get_app_token()`, about 30 days, cached) into that vault credential with `auth={"type": "static_bearer", "token": token}`, so the Linear connector acts as the app instead of as Wilson. If it is empty, the connector keeps whatever sign-in the vault holds (today Wilson's).
+4. If `AGENT_PE_LINEAR_VAULT_CREDENTIAL_ID` is set (as on staging): write the "AgentFX Platform Engineer" Linear application's token (`linear_agent_api.get_app_token()`, about 30 days, cached) into that vault credential with `auth={"type": "static_bearer", "token": token}`, so the Linear connector signs in as the app instead of as Wilson. If it is empty, the connector keeps whatever sign-in the vault holds.
 
-Refusals (the dispatch is marked failed with the reason; no session is created; the personal token is never used): the App is configured but `AGENT_PE_GITHUB_VAULT_CREDENTIAL_ID` is empty; only one of the two App settings is set; minting fails; either vault update fails; the Linear credential ID is set but the Linear token cannot be obtained. With neither App setting set, nothing changes: the personal `GITHUB_TOKEN` is used and no vault call is made.
+Refusals (the dispatch is marked failed with the reason; no session is created): the App is configured but `AGENT_PE_GITHUB_VAULT_CREDENTIAL_ID` is empty; only one of the two App settings is set; minting fails; either vault update fails; the Linear credential ID is set but the Linear token cannot be obtained. The old personal token was revoked and removed from Railway; do not restore it.
 
 **Overlap.** The vault credential is shared, so a later dispatch replaces the GitHub token seen by a session that is still running. That is safe because every token is valid for one hour from its own minting, and it is why the kickoff tells the agent to publish within about 40 minutes and to stop and report on an auth error.
 
@@ -111,7 +111,7 @@ Refusals (the dispatch is marked failed with the reason; no session is created; 
 
 **By design.** The App has no Workflows permission, so a PE change touching `.github/workflows/` cannot be pushed.
 
-**Not verified without a live session:** that the Console accepts the `environment_variable` update on the installed SDK's endpoint (the SDK type hint only exists from anthropic 2.14.0; the code sends a plain dict), that the sandbox's `gh` picks up the updated value in a new session, and that the Linear connector accepts a static bearer credential in place of the sign-in.
+**Observed on staging:** the vault updates were accepted and [PR #219](https://github.com/widarecu/agentfx/pull/219) was opened by `agentfx-pe[bot]`. See the [identity inventory](identities.md#1-current-inventory) for connector access and its limits.
 
 ## How a session's outcome is decided (AFX-182)
 
@@ -136,7 +136,7 @@ Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?h
 
 **Bounded CI failure retries (AFX-183).** When a PE session opens a PR, the backend leaves the Managed Agents session unarchived and watches `CI required` on the PR's latest commit. If `CI required` passes or the PR closes, the session is archived. If `CI required` fails on a new head SHA, the backend sends the failing check names and output back to the same session (or spawns a same-branch successor if the original session cannot be resumed), up to `AGENT_PE_MAX_CI_FIX_ATTEMPTS` (default 3). After those attempts are exhausted, the backend archives the session, emits an `error` activity with the failing output, and adds `needs-wilson` so it never loops.
 
-**Linear connector recommendation (AFX-183).** Keep the hosted PE's Linear MCP connector **read-only** in the Console (disable all write tools, matching the Railway connector's read-only pattern), or remove it altogether if sessions do not need to read sibling tickets. All Linear writes now go through the backend under the AgentFX Platform Engineer OAuth app (L5), so the connector never needs write access and Wilson's Linear identity can never be used for PE writes.
+**Linear connector recommendation (AFX-183).** Keep the hosted PE's Linear MCP connector **read-only** in the Console (disable all write tools, matching the Railway connector's read-only pattern), or remove it altogether if sessions do not need to read sibling tickets. The backend writes as AgentFX Platform Engineer; the connector does not need write access.
 
 **Linear state movement on Agent Session activation (AFX-183).** Linear's GraphQL `agentSessionCreateOnIssue` and `agentActivityCreate` mutations do not themselves force a ticket state change, though Linear's Agent Interaction docs note that when a user delegates an issue to an agent, Linear moves the issue to the team's first "Started" state unless it is already started. Because the backend runs the shared claim (`transition_to_in_progress` / `afx.py start`) before starting work — and never asks the agent or connector to move states — the shared claim remains the single owner of ticket state.
 
@@ -149,7 +149,7 @@ Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?h
 | a | Console prompt: replace rule 8 with the read-only wording above (conclusion + `## Follow-up findings` in final message; never write to Linear directly) | The backend reports outcomes and files follow-ups as AgentFX Platform Engineer |
 | b | Console MCP `linear`: restrict to read-only tools (default disabled, enable only read/get/list/search tools) — or remove the connector | Prevents the hosted PE from writing to Linear as Wilson even if the prompt is ignored |
 
-**AFX-172 (the PE's own GitHub and Linear identities), for Wilson to apply in order after merge. Not yet live:**
+**AFX-172 (the PE's own GitHub and Linear identities), applied on staging:**
 
 | Step | Change | Why |
 |---|---|---|
