@@ -45,7 +45,12 @@ from agentfx.api.models.agent_workspace_run import (
     AgentWorkspaceRun,
     AgentWorkspaceRunStatus,
 )
-from agentfx.integrations.linear_agent_api import emit_error, emit_thought
+from agentfx.integrations.linear_agent_api import (
+    emit_error,
+    emit_thought,
+    managed_session_url,
+    update_agent_session_urls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +103,20 @@ _ERROR_DUPLICATE_TEMPLATE = (
 # would see the generic "Dispatched to Managed Agents workspace.
 # Watching for PR." success thought even though nothing actually
 # dispatched. `summary` comes from the AgentWorkspaceRun row.
+_THOUGHT_PROMPTED_RECEIVED = "Received your reply — passing it to the active session..."
+_THOUGHT_PROMPTED_RESUMED_TEMPLATE = (
+    "Passed your reply to session `{provider_id}`. Resuming work."
+)
+_ERROR_SESSION_NOT_RESUMABLE_TEMPLATE = (
+    "**Cannot resume this session** — Managed Agents session `{provider_id}` "
+    "can no longer accept new messages ({reason}). No second session was "
+    "started automatically; delegate the ticket again to start a fresh run."
+)
+_ERROR_PROMPTED_EMPTY = (
+    "Received a reply with no message text to forward to the session."
+)
+
+
 _ERROR_DISPATCH_PERSISTED_BUT_FAILED_TEMPLATE = (
     "**Dispatch failed** — workspace row recorded (run `{run_id}`) but "
     "the underlying provider call did not start a session: {summary}. "
@@ -112,40 +131,40 @@ def dispatch_from_linear_webhook(
     payload: dict[str, Any],
     now: datetime | None = None,
 ) -> tuple[bool, str]:
-    """Dispatch a Managed Agents session from a Linear agent-session
-    `action=created` event.
+    """Dispatch or resume a Managed Agents session from a Linear
+    agent-session event (`action=created` or `action=prompted`).
 
     Opens its own DB session so it can safely run as a background
     task after the webhook request has returned. Never raises.
 
-    Returns `(dispatched, reason)` for logging. `dispatched=True`
-    means we accepted the task and a `agent_workspace_runs` row
-    exists; the actual PR open happens asynchronously via the poll
-    loop as usual.
+    Returns `(handled, reason)` for logging.
     """
     extracted = _extract_payload_fields(payload)
     if extracted is None:
         return False, "payload_missing_required_fields"
 
+    action = payload.get("action")
+    event_action = action if isinstance(action, str) and action else "created"
     session_id = extracted["agent_session_id"]
     identifier = extracted["issue_identifier"]
     title = extracted["issue_title"]
     narrative = extracted["narrative"]
+    user_prompt = extracted["user_prompt"]
 
-    # Step 1 — Emit the "picking up" thought FIRST. Linear's 10s
-    # responsiveness timer starts at webhook-send, and by the time
-    # the background task runs we've already spent ~1s acknowledging.
-    # Fire-and-forget the result: a transient Linear outage shouldn't
-    # block the dispatch itself.
-    ok, err = emit_thought(
-        session_id,
-        _THOUGHT_PICKED_UP_TEMPLATE.format(identifier=identifier),
+    # Step 1 — Emit the immediate acknowledgement `thought` FIRST.
+    # Linear's 10s responsiveness timer starts at webhook-send.
+    ack_text = (
+        _THOUGHT_PROMPTED_RECEIVED
+        if event_action == "prompted"
+        else _THOUGHT_PICKED_UP_TEMPLATE.format(identifier=identifier)
     )
+    ok, err = emit_thought(session_id, ack_text)
     if not ok:
         logger.warning(
-            "linear_webhook_dispatch: emit_thought (picking up) failed "
-            "session=%s reason=%s — continuing with dispatch",
+            "linear_webhook_dispatch: emit_thought (ack) failed "
+            "session=%s action=%s reason=%s — continuing",
             session_id,
+            event_action,
             err,
         )
 
@@ -154,10 +173,12 @@ def dispatch_from_linear_webhook(
     with pe_workspace_operation_lock:
         return _dispatch_workspace(
             delivery_id=delivery_id,
+            event_action=event_action,
             session_id=session_id,
             identifier=identifier,
             title=title,
             narrative=narrative,
+            user_prompt=user_prompt,
             now=now or datetime.now(UTC),
         )
 
@@ -165,10 +186,12 @@ def dispatch_from_linear_webhook(
 def _dispatch_workspace(
     *,
     delivery_id: str,
+    event_action: str,
     session_id: str,
     identifier: str,
     title: str,
     narrative: str,
+    user_prompt: str,
     now: datetime,
 ) -> tuple[bool, str]:
     # Everything from here on needs a DB session. Open a fresh one —
@@ -176,15 +199,22 @@ def _dispatch_workspace(
     # the webhook handler returned.
     db: Session = SessionLocal()
     try:
-        # Step 2 — Idempotency. If a workspace run already carries
-        # this linear_agent_session_id, we've already dispatched —
-        # don't double-dispatch on a Linear retry or a bug upstream.
+        # Step 2 — Check for an existing workspace run linked to this
+        # Linear agent session.
         existing = (
             db.query(AgentWorkspaceRun)
             .filter(AgentWorkspaceRun.linear_agent_session_id == session_id)
             .first()
         )
         if existing is not None:
+            if event_action == "prompted":
+                return _resume_existing_session(
+                    db,
+                    existing=existing,
+                    session_id=session_id,
+                    user_prompt=user_prompt,
+                    now=now,
+                )
             logger.info(
                 "linear_webhook_dispatch: session=%s already dispatched as "
                 "workspace_run=%s — skipping",
@@ -363,6 +393,17 @@ def _dispatch_workspace(
             )
             return False, "adapter_persisted_but_failed"
 
+        if result.provider_run_id:
+            update_agent_session_urls(
+                session_id,
+                added_external_urls=[
+                    {
+                        "label": "Managed Agents session",
+                        "url": managed_session_url(result.provider_run_id),
+                    }
+                ],
+            )
+
         emit_thought(
             session_id,
             _THOUGHT_DISPATCHED_TEMPLATE.format(
@@ -443,6 +484,10 @@ def _extract_payload_fields(payload: dict[str, Any]) -> dict[str, Any] | None:
             body = content.get("body")
             if isinstance(body, str) and body.strip():
                 user_prompt = body.strip()
+        if not user_prompt:
+            direct_body = activity.get("body")
+            if isinstance(direct_body, str) and direct_body.strip():
+                user_prompt = direct_body.strip()
 
     prompt_context = payload.get("promptContext")
     if isinstance(prompt_context, str) and prompt_context.strip():
@@ -461,7 +506,59 @@ def _extract_payload_fields(payload: dict[str, Any]) -> dict[str, Any] | None:
         "issue_identifier": identifier,
         "issue_title": title,
         "narrative": narrative,
+        "user_prompt": user_prompt,
     }
+
+
+def _resume_existing_session(
+    db: Session,
+    *,
+    existing: AgentWorkspaceRun,
+    session_id: str,
+    user_prompt: str,
+    now: datetime,
+) -> tuple[bool, str]:
+    """Pass Wilson's `prompted` reply into the existing Managed Agents
+    session if it can still be resumed; otherwise say so plainly in the
+    Linear thread and do NOT silently start a second session (AFX-183)."""
+    if not user_prompt.strip():
+        emit_error(session_id, _ERROR_PROMPTED_EMPTY)
+        return False, "prompted_empty"
+
+    from agentfx.agents.fleet.pe_workspace import (
+        _redact_secrets,
+        resume_managed_session,
+    )
+
+    ok, reason = resume_managed_session(db, row=existing, message=user_prompt, now=now)
+    if ok:
+        emit_thought(
+            session_id,
+            _THOUGHT_PROMPTED_RESUMED_TEMPLATE.format(
+                provider_id=existing.provider_run_id or "<unknown>"
+            ),
+        )
+        logger.info(
+            "linear_webhook_dispatch: resumed session=%s provider=%s",
+            session_id,
+            existing.provider_run_id,
+        )
+        return True, "resumed"
+
+    logger.info(
+        "linear_webhook_dispatch: cannot resume session=%s provider=%s reason=%s",
+        session_id,
+        existing.provider_run_id,
+        reason,
+    )
+    emit_error(
+        session_id,
+        _ERROR_SESSION_NOT_RESUMABLE_TEMPLATE.format(
+            provider_id=existing.provider_run_id or "(none)",
+            reason=_redact_secrets(reason),
+        ),
+    )
+    return False, f"not_resumable:{reason}"
 
 
 def _build_task_spec(

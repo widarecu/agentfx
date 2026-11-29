@@ -317,11 +317,21 @@ def find_merged_pr(identifier: str, pr_urls: list[str]) -> str | None:
     return None
 
 
+def _pe_token_for_delivery(force_refresh: bool) -> str:
+    """Token source for the delivery client: the one `get_app_token` hands
+    out. The client must not mint its own: Linear cancels the PE
+    application's earlier tokens when it sees a different scope set
+    (AFX-184). The error carries the reason only, never a token."""
+    token, reason = linear_agent_api.get_app_token(force_refresh=force_refresh)
+    if token is None:
+        raise linear_delivery.LinearError(
+            f"could not get AgentFX Platform Engineer token ({reason})"
+        )
+    return token
+
+
 def _delivery_client() -> linear_delivery.LinearClient:
-    return linear_delivery.LinearClient(
-        client_id=settings.LINEAR_AGENT_CLIENT_ID,
-        client_secret=settings.LINEAR_AGENT_CLIENT_SECRET,
-    )
+    return linear_delivery.LinearClient(token_provider=_pe_token_for_delivery)
 
 
 FLEET_TAKER = "AgentFX fleet PE"
@@ -668,13 +678,17 @@ def handle_stuck_session_failure(
     *,
     comment_body: str,
     escalate: bool,
+    post_comment: bool = True,
 ) -> bool:
     """Linear hygiene for a reclaimed PE session (AFX-72).
 
     The session had started, so the claim is never rolled back to
     Ready (AFX-118): the issue stays In Progress, gets `needs-wilson`
-    and `comment_body`. `escalate` (second consecutive stuck failure)
-    only changes the comment the caller renders.
+    and (when `post_comment=True`) `comment_body`. When the caller
+    already reported the outcome via the Linear agent session
+    (AFX-183), it passes `post_comment=False` so no duplicate comment
+    is posted. `escalate` (second consecutive stuck failure) only
+    changes the comment the caller renders.
 
     Accepts the identifier ("AFX-40") the workspace row carries.
     Never raises; returns True when the state/label change succeeded.
@@ -714,11 +728,50 @@ def handle_stuck_session_failure(
             issue_id=issue_uuid,
             label_id=settings.PE_LINEAR_NEEDS_WILSON_LABEL_ID,
         )
-        _comment(client, issue_id=issue_uuid, body=comment_body)
+        if post_comment and comment_body:
+            _comment(client, issue_id=issue_uuid, body=comment_body)
         return changed
     except Exception:
         logger.exception(
             "linear_pe_queue: handle_stuck_session_failure failed for %s",
+            issue_identifier,
+        )
+        return False
+
+
+def add_needs_wilson_label(
+    issue_identifier: str,
+    *,
+    comment_body: str | None = None,
+) -> bool:
+    """Add `needs-wilson` (and an optional fallback comment) to an open
+    ticket, including one already `In Review` (e.g. PR CI exhausted all
+    fix attempts, AFX-183). Skips completed/canceled issues. Never raises."""
+    ok, reason = _linear_enabled()
+    if not ok:
+        logger.info("linear_pe_queue: add_needs_wilson_label skipped — %s", reason)
+        return False
+    try:
+        client = _pe_client()
+        if client is None:
+            return False
+        issue_uuid = _resolve_issue_uuid(client, issue_identifier)
+        if issue_uuid is None:
+            return False
+        state = _issue_state(client, issue_uuid)
+        if state and state.get("type") in ("completed", "canceled"):
+            return False
+        changed = _add_label(
+            client,
+            issue_id=issue_uuid,
+            label_id=settings.PE_LINEAR_NEEDS_WILSON_LABEL_ID,
+        )
+        if comment_body:
+            _comment(client, issue_id=issue_uuid, body=comment_body)
+        return changed
+    except Exception:
+        logger.exception(
+            "linear_pe_queue: add_needs_wilson_label failed for %s",
             issue_identifier,
         )
         return False

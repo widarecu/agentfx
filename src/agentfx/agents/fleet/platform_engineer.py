@@ -213,6 +213,7 @@ def scan_and_dispatch(*, db: Session, now: datetime | None = None) -> tuple[int,
             # The adapter writes the row's status (RUNNING on success,
             # WORKSPACE_FAILED on managed-agents SDK failure). Both
             # outcomes return accepted=True — distinguish by status.
+            row: AgentWorkspaceRun | None = None
             if result.workspace_run_id:
                 row = (
                     db.query(AgentWorkspaceRun)
@@ -234,6 +235,21 @@ def scan_and_dispatch(*, db: Session, now: datetime | None = None) -> tuple[int,
                         result.reason,
                     )
                     continue
+            # AFX-183: Every scan-started PE session (non-Devin) gets a
+            # Linear agent session on the issue so its entire lifecycle
+            # reports through one thread as AgentFX Platform Engineer.
+            if (
+                row is not None
+                and row.adapter != "devin"
+                and not row.linear_agent_session_id
+            ):
+                _attach_linear_agent_session_for_scan(
+                    db=db,
+                    row=row,
+                    issue_id=issue.id,
+                    provider_run_id=result.provider_run_id,
+                    agent_branch=result.agent_branch,
+                )
             logger.info(
                 "pe_agent: dispatched Linear %s to workspace "
                 "(workspace_run_id=%s, agent_branch=%s)",
@@ -246,6 +262,57 @@ def scan_and_dispatch(*, db: Session, now: datetime | None = None) -> tuple[int,
                 "pe_agent: dispatch failed unexpectedly for %s", issue.identifier
             )
     return (0, attempted)
+
+
+def _attach_linear_agent_session_for_scan(
+    *,
+    db: Session,
+    row: AgentWorkspaceRun,
+    issue_id: str,
+    provider_run_id: str | None,
+    agent_branch: str | None,
+) -> None:
+    """Open a Linear agent session on a scan-started issue and store its
+    ID on the workspace run (AFX-183). Never raises: a Linear failure
+    leaves `linear_agent_session_id` unset and the closing step falls
+    back to one ordinary PE comment."""
+    try:
+        from agentfx.integrations import linear_agent_api
+
+        external_urls = (
+            [
+                {
+                    "label": "Managed Agents session",
+                    "url": linear_agent_api.managed_session_url(provider_run_id),
+                }
+            ]
+            if provider_run_id
+            else None
+        )
+        session_id, err = linear_agent_api.create_agent_session_on_issue(
+            issue_id, external_urls=external_urls
+        )
+        if not session_id:
+            logger.warning(
+                "pe_agent: could not open Linear agent session for %s (%s) — "
+                "continuing without one",
+                row.linear_issue_identifier or issue_id,
+                err,
+            )
+            return
+        row.linear_agent_session_id = session_id
+        db.commit()
+        linear_agent_api.emit_thought(
+            session_id,
+            f"Dispatched to Managed Agents workspace. Session: "
+            f"`{provider_run_id or '<unknown>'}`. Branch: "
+            f"`{agent_branch or '<unknown>'}`. Watching for PR.",
+        )
+    except Exception:
+        logger.exception(
+            "pe_agent: unexpected error opening Linear agent session for row=%s",
+            row.id,
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -439,6 +506,23 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
     lines.append("")
 
     lines.extend(_render_publishing_section(issue.identifier))
+
+    lines.append("## Reporting & follow-up findings")
+    lines.append("")
+    lines.append(
+        "- **Do NOT post comments to Linear or create Linear issues yourself.** "
+        "The backend relays your final message to Linear as AgentFX Platform "
+        "Engineer.\n"
+        "- Write your conclusion clearly in your final message. If you need "
+        "Wilson's answer before proceeding, end your final message with "
+        "`QUESTION: <your question>` so the backend surfaces it in the Linear "
+        "thread and passes his reply back to you.\n"
+        "- If you discover out-of-scope follow-up findings, list them at the "
+        "end of your final message under `## Follow-up findings` using "
+        "`- **Title:** ...` with `Type`, `Area`, `Risk`, and `Details` "
+        "sub-bullets; the backend files them into Triage as the PE."
+    )
+    lines.append("")
 
     lines.append("## Escape hatch — `[NEEDS DESIGN]`")
     lines.append("")
