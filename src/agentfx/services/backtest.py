@@ -449,12 +449,11 @@ class _MinimumHoldExecution:
         return _OpenTrade(bar, direction, price, units, pip_value, was_capped, level)
 
     def _protective_fill(self, bar: int, trade: _OpenTrade) -> float | None:
-        # At the first strategy-eligible bar, paper already rests the
-        # ordinary SL/TP for wick mode. This model only covers the hold.
-        if (
-            trade.stop_price is None
-            or bar - trade.bar >= self.strategy.spec.exit.min_hold_bars
-        ):
+        # Wick SL/TP takes over before the boundary bar. Close-mode
+        # strategy exits are only evaluated at that bar's close.
+        exit_rules = self.strategy.spec.exit
+        last_protected_bar = exit_rules.min_hold_bars - (exit_rules.eval_mode == "wick")
+        if trade.stop_price is None or bar - trade.bar > last_protected_bar:
             return None
         side = trade.direction
         # Candles are mid prices; a long stop is triggered on bid and a
