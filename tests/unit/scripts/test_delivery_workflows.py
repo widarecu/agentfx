@@ -1,8 +1,8 @@
 """Workflow contracts: the `main` PR gate (AFX-119) and Deploy (AFX-121).
 
-Pins what `.github/workflows/ci.yml` must keep doing: run the whole
-required suite on every PR into `main` (docs-only included), fail the
-single required check when any job fails, and run E2E only against the
+Pins what `.github/workflows/ci.yml` must keep doing: report the required
+check on every PR into `main`, skip the suite only for docs-only PRs,
+fail the required check when any suite job fails, and run E2E only against the
 disposable Docker `test` profile. Also pins that the fleet pipeline
 (promote, back-merge, legacy Done writer, fleet fast gate) stays removed
 after the cutover (AFX-125).
@@ -10,12 +10,17 @@ after the cutover (AFX-125).
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
 
 _WORKFLOWS = Path(__file__).resolve().parents[3] / ".github" / "workflows"
+_DOCS_ONLY = (
+    "needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true'"
+)
 
 
 def _load(name: str) -> dict:
@@ -44,9 +49,100 @@ class TestTriggers:
         pr = _triggers(ci)["pull_request"]
         assert "paths-ignore" not in pr and "paths" not in pr
 
-    def test_no_job_is_skipped_on_pull_requests(self, ci):
+    def test_only_confirmed_docs_only_prs_skip_the_suite(self, ci):
+        assert ci["jobs"]["changes"]["if"] == "github.event_name == 'pull_request'"
         for name in ("backend", "frontend", "e2e"):
-            assert "if" not in ci["jobs"][name], name
+            job = ci["jobs"][name]
+            assert job["needs"] == "changes"
+            assert job["if"] == "${{ !cancelled() && !(" + _DOCS_ONLY + ") }}"
+
+
+@pytest.fixture
+def git_repo(tmp_path):
+    def git(*args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "GIT_AUTHOR_NAME": "CI test",
+                "GIT_AUTHOR_EMAIL": "ci@example.com",
+                "GIT_COMMITTER_NAME": "CI test",
+                "GIT_COMMITTER_EMAIL": "ci@example.com",
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    git("init")
+    git("commit", "--allow-empty", "-m", "Base")
+    return git
+
+
+@pytest.mark.parametrize(
+    ("paths", "expected"),
+    [
+        (
+            (
+                "README.md",
+                ".claude/rules/ci.md",
+                "planning/nested/diagram.svg",
+                "LICENSE",
+                ".gitignore",
+                "portal/web/wireframes/sample.html",
+            ),
+            "docs_only=true\n",
+        ),
+        ((".claude/hooks/check.sh", "README.md"), "docs_only=false\n"),
+        ((".github/workflows/ci.yml", "README.md"), "docs_only=false\n"),
+        (("notes\nscript.py", "README.md"), "docs_only=false\n"),
+        ((), "docs_only=false\n"),
+    ],
+)
+def test_classifier_checks_the_whole_pr(ci, tmp_path, git_repo, paths, expected):
+    base = git_repo("rev-parse", "HEAD")
+    for name in paths:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("changed\n")
+        git_repo("add", "--", name)
+        git_repo("commit", "-m", "Change file")
+
+    result, output = _run_classifier(ci, tmp_path, base, git_repo("rev-parse", "HEAD"))
+    assert result.returncode == 0, result.stderr
+    assert output == expected
+
+
+def test_classifier_does_not_report_docs_only_if_diff_fails(ci, tmp_path, git_repo):
+    result, output = _run_classifier(
+        ci, tmp_path, "missing-base", git_repo("rev-parse", "HEAD")
+    )
+    assert result.returncode != 0
+    assert output is None
+
+
+def _run_classifier(ci, tmp_path, base, head):
+    job = ci["jobs"]["changes"]
+    assert job["outputs"]["docs_only"] == "${{ steps.classify.outputs.docs_only }}"
+    step = next(step for step in job["steps"] if step.get("id") == "classify")
+    assert step["env"]["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
+    assert step["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
+    output = tmp_path / "github-output"
+    result = subprocess.run(
+        [step["shell"], "-eo", "pipefail", "-c", step["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PR_BASE": base,
+            "PR_HEAD": head,
+            "GITHUB_OUTPUT": str(output),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, output.read_text() if output.exists() else None
 
 
 class TestRequiredSuite:
@@ -78,10 +174,36 @@ class TestRequiredSuite:
     def test_required_check_needs_every_job(self, ci):
         gate = ci["jobs"]["ci-required"]
         assert gate["name"] == "CI required"
-        assert set(gate["needs"]) == {"backend", "frontend", "e2e"}
+        assert set(gate["needs"]) == {"changes", "backend", "frontend", "e2e"}
         assert gate["if"] == "always()"
-        script = _runs(gate)
-        assert '"success"' in script and "exit 1" in script
+        env = gate["steps"][0]["env"]
+        assert env["DOCS_ONLY"] == "${{ " + _DOCS_ONLY + " }}"
+        for job in ("backend", "frontend", "e2e"):
+            assert env[job.upper()] == "${{ needs." + job + ".result }}"
+
+    @pytest.mark.parametrize(
+        ("docs_only", "results", "returncode"),
+        [
+            ("true", ("skipped", "skipped", "skipped"), 0),
+            ("false", ("success", "success", "success"), 0),
+            ("false", ("skipped", "success", "success"), 1),
+            ("false", ("success", "failure", "success"), 1),
+            ("false", ("success", "success", "cancelled"), 1),
+            ("true", ("skipped", "failure", "skipped"), 1),
+        ],
+    )
+    def test_required_check_only_accepts_deliberate_skips(
+        self, ci, docs_only, results, returncode
+    ):
+        env = dict(zip(("BACKEND", "FRONTEND", "E2E"), results, strict=True))
+        result = subprocess.run(
+            ["bash", "-e", "-c", _runs(ci["jobs"]["ci-required"])],
+            env={**os.environ, **env, "DOCS_ONLY": docs_only},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == returncode, result.stdout
 
 
 class TestE2ESafety:
