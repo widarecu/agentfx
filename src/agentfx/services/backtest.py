@@ -448,11 +448,11 @@ class _MinimumHoldExecution:
         return _OpenTrade(bar, direction, price, units, pip_value, was_capped, level)
 
     def _protective_fill(self, bar: int, trade: _OpenTrade) -> float | None:
-        # The broker order is still resting intrabar when the hold ends
-        # at the close. The runner can only replace it after that candle.
+        # At the first strategy-eligible bar, paper already rests the
+        # ordinary SL/TP for wick mode. This model only covers the hold.
         if (
             trade.stop_price is None
-            or bar - trade.bar > self.strategy.spec.exit.min_hold_bars
+            or bar - trade.bar >= self.strategy.spec.exit.min_hold_bars
         ):
             return None
         side = trade.direction

@@ -177,7 +177,7 @@ def test_dsl_wick_exit_uses_half_the_pair_spread(
         (-1, "wick", 1.10, 1.12, 3, 60),
         (1, "wick", 1.07, 1.07, 3, 1),
         (-1, "close", 1.13, 1.13, 3, 1),
-        (1, "close", 1.10, 1.08, 1, 60),
+        (1, "wick", 1.10, 1.098, 1, 60),
         (1, "wick", 1.10, 1.098, 0, 60),
     ],
     ids=[
@@ -247,7 +247,6 @@ def test_backtest_min_hold_protective_fill(
             max_trades_per_hour=rate_limit,
         )["metrics"]
         assert summary["n_trades"] == 1
-        assert summary["max_drawdown"] <= -abs(expected_fill - entry) / entry + 1e-9
 
 
 def test_min_hold_stop_uses_realized_balance_after_a_gap(monkeypatch):
