@@ -714,6 +714,16 @@ def test_invalid_severity_is_rejected_by_schema():
             None,
         ),
         (
+            "diff --git a/.github/sub b/.github/sub\n"
+            "index 1111111..2222222 160000\n"
+            "--- a/.github/sub\n"
+            "+++ b/.github/sub\n"
+            "@@ -1 +1 @@\n"
+            "-Subproject commit 1111111111111111111111111111111111111111\n"
+            "+Subproject commit 2222222222222222222222222222222222222222\n",
+            None,
+        ),
+        (
             "diff --git a/.github/empty b/.github/empty\n"
             "new file mode 100644\n"
             "index 0000000..e69de29\n",
@@ -729,6 +739,7 @@ def test_invalid_severity_is_rejected_by_schema():
         "mode-only",
         "mode-with-edit",
         "symlink",
+        "submodule",
         "empty-no-hunk",
         "missing-patch",
     ],

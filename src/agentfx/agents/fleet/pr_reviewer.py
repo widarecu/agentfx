@@ -84,8 +84,9 @@ SYSTEM_PROMPT = (
     "Summarize your judgment and provide actionable findings."
 )
 _MODE_CHANGE_PREFIXES = ("old mode ", "new mode ")
-_SYMLINK_MODE = " 120000"
-_BINARY_PREFIXES = ("Binary files ", "GIT binary patch", "Subproject commit ")
+_MODE_HEADER_PREFIXES = ("index ", "new file mode ", "deleted file mode ")
+_SPECIAL_FILE_MODES = (" 120000", " 160000")
+_BINARY_PREFIXES = ("Binary files ", "GIT binary patch")
 _TERMINAL_STATUSES = (
     "approved",
     "changes_requested",
@@ -313,7 +314,10 @@ def _diff_has_unreadable_file(files: list[dict], sections: list[list[str]]) -> b
             if in_header and (
                 line.startswith(_MODE_CHANGE_PREFIXES)
                 or line.startswith(_BINARY_PREFIXES)
-                or line.endswith(_SYMLINK_MODE)
+                or (
+                    line.startswith(_MODE_HEADER_PREFIXES)
+                    and line.endswith(_SPECIAL_FILE_MODES)
+                )
             ):
                 return True
         if not has_readable_content:
