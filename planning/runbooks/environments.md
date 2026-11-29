@@ -8,7 +8,7 @@ There are **three local Docker profiles**. Each has its own containers, database
 | **test** | Automated tests and E2E (`make e2e`, `make test-integration`) | `:8001` | `:5174` | `:5433` | `postgres_test_data` | **Ephemeral.** Every `make e2e` wipes it |
 | **uat** | Wilson's day-to-day exploratory stack | `:8002` | `:5175` | `:5434` | `postgres_uat_data` | **Long-lived.** Holds real OANDA backfills and Wilson's portal account. Never wiped automatically |
 
-Each profile reads its own env file: `.env.development` (dev, database `agentfx_dev`), `.env.test` (test, `agentfx_test`), `.env.uat` (uat, `agentfx_uat`, with its own user and password). These files hold secrets, are gitignored, and agents must not edit them. New settings go into `.env.example`.
+Each profile reads its own environment file: `.env.development` (dev, database `agentfx_dev`), `.env.test` (test, `agentfx_test`), `.env.uat` (uat, `agentfx_uat`, with its own user and password). These files hold secrets, are gitignored, and agents must not edit them. New settings go into `.env.example`.
 
 ## Hard rule: never run `make e2e` against uat or dev
 
