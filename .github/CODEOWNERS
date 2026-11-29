@@ -1,22 +1,16 @@
-# Agent PRs auto-merge into main once pr-policy passes. Anything that
-# controls CI, merging, or runs with the agentfx-fleet-bot App token needs
-# Wilson's review. Enforced by "Require review from Code Owners" in the
-# main ruleset.
-/.github/                    @widarecu
-# The merge gate and the delivery automation that moves Linear statuses
-# (AFX-130): an agent PR must not weaken them and auto-merge itself.
-/scripts/pr_policy.py                            @widarecu
-/scripts/afx.py                                  @widarecu
-/src/agentfx/integrations/linear_delivery.py     @widarecu
-/src/agentfx/integrations/claim_store.py         @widarecu
-/src/agentfx/integrations/deploy_sync.py         @widarecu
-/src/agentfx/integrations/github_refs.py         @widarecu
-/src/agentfx/integrations/delivery_reconcile.py  @widarecu
+# Wilson approves only trading code and product decisions (AFX-188).
+# While the platform is paper-only, pipeline work (CI, workflows, deploy
+# scripts, the merge gate, identities, docs) merges without him.
+# AFX-190 revisits this before any live trading.
+# Enforced by "Require review from Code Owners" in the main ruleset.
 
-# Money-path code (CLAUDE.md rule 3: order execution, sizing, kill switch,
-# credentials, deploy gates). Before the cutover Wilson saw these on the
-# promote PR; now his review is required on any PR that touches them,
-# whatever the ticket's Risk label (AFX-125).
+# This file stays owned, so an agent cannot drop the trading protection
+# below without Wilson's review.
+/.github/CODEOWNERS                              @widarecu
+
+# Trading code: orders, sizing, kill switch, broker and user credentials,
+# and the strategy validation and risk gates. His review is required on any
+# PR that touches these, whatever the ticket's Risk label (AFX-125).
 /src/agentfx/adapters/oanda.py                   @widarecu
 /src/agentfx/services/paper_runner.py            @widarecu
 /src/agentfx/services/paper_reconciler.py        @widarecu
@@ -31,7 +25,3 @@
 /src/agentfx/api/core/security.py                @widarecu
 /src/agentfx/api/models/user_credentials.py      @widarecu
 /src/agentfx/api/routers/user_credentials.py     @widarecu
-/scripts/deploy_staging.py                       @widarecu
-/scripts/railway_deploy.py                       @widarecu
-/Dockerfile                                      @widarecu
-/.railway/                                       @widarecu

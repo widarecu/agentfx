@@ -53,13 +53,13 @@ CI_CHECK = "CI required"
 TARGET_BRANCH = "main"
 ALLOWED_STATES = (ld.IN_PROGRESS, ld.IN_REVIEW)
 MONEY_PATH_LABEL = "Money-path"
-# Only agent PRs that finished their work auto-merge; `[NEEDS DESIGN]` /
+# Only agent PRs that finished their work auto-merge; old `[NEEDS DESIGN]` /
 # `[NEEDS WILSON]` handoff PRs and human PRs merge by hand.
 AUTO_MERGE_LABEL = "agent-authored"
 DEFAULT_APPROVER = "widarecu"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
-CODEOWNERS_ENTRY = "/scripts/pr_policy.py"
+CODEOWNERS_ENTRY = "/.github/CODEOWNERS"
 
 _TICKET = re.compile(r"(?<![A-Za-z0-9])AFX-(\d+)(?![0-9])", re.IGNORECASE)
 _REVIEW_VERDICTS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
@@ -86,7 +86,7 @@ def ticket_ids(*texts: str | None) -> list[str]:
 
 
 def codeowners_approver(path: Path = CODEOWNERS_PATH) -> str | None:
-    """The single owner CODEOWNERS lists for this script, without the `@`.
+    """The single owner CODEOWNERS lists for itself, without the `@`.
 
     None when the file is missing or unreadable, or the entry is absent or
     names no owner, a team, or more than one owner."""
@@ -337,7 +337,7 @@ def main(
     parser.add_argument(
         "--approver",
         default=os.environ.get("PR_POLICY_APPROVER"),
-        help="overrides the CODEOWNERS owner of scripts/pr_policy.py",
+        help="overrides the owner of /.github/CODEOWNERS in CODEOWNERS",
     )
     parser.add_argument("--output", default=os.environ.get("GITHUB_OUTPUT"))
     args = parser.parse_args(argv)

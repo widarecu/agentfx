@@ -6,7 +6,7 @@ The workspace structure is defined in `config/linear/workspace.yaml` and applied
 ## 1. Principles
 
 1. **Wilson is the only human and the only one who approves work.** Agents can *propose* work. They can never approve it.
-2. **Approval happens in two places only:** (a) a ticket leaving Triage, and (b) a pull request into `main` that is Money-path or touches a code-owned path. Everything else runs without Wilson.
+2. **Approval happens in two places only:** (a) a ticket leaving Triage, and (b) a pull request into `main` that is Money-path or touches trading code (the paths in `.github/CODEOWNERS`). Everything else, pipeline work included, runs without Wilson. This is the paper-trading-period rule; AFX-190 re-tightens it before live.
 3. **Linear is the single source of truth for work items.** ROADMAP.md stays as the narrative. BACKLOG.md becomes a pointer to Linear.
 4. **The setup is code.** States, labels, templates and projects are defined in `config/linear/workspace.yaml` and applied by `scripts/linear/bootstrap.py`. The script can be re-run safely, so changes are reviewed like any other PR and the workspace can be rebuilt.
 5. **Every agent action is attributable.** Each agent identifies itself with a Source label and signs its comments.
@@ -52,7 +52,7 @@ Linear can't stop an agent from moving a ticket out of Triage. The rule is enfor
 - **Area:** Backtest · Evolution/DSL · Validator · Paper runner · OANDA/data · Agent fleet · Portal · Infra/CI · Notifications
 - **Source:** Wilson · PM agent · QA agent · PE agent · Research agent · Coding agent · CI
 - **Found in** (Bugs only): CI · Paper trading · UAT · Staging. Shows where defects escape to and therefore where tests are missing.
-- **Risk:** Money-path (order execution, position sizing, kill switch, credentials, live/paper deploy gates) · Normal
+- **Risk:** Money-path (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates) · Normal (everything else: CI, workflows, deploy scripts, `pr-policy`, `afx.py`, delivery automation, identities, docs)
 - **Flags** (several allowed): `needs-wilson` (an agent is blocked on a decision) · `agent-filed`
 
 ## 5. Priority
@@ -91,8 +91,8 @@ Working tickets (step by step in `delivery-pipeline.md` §1):
 5. **Pick only from Ready**, highest priority first, and claim with `python3 scripts/afx.py start AFX-<n> --taker "<who>" --link <session or branch>` (Ready → In Progress for exactly one taker; everyone else and every other state is refused). It works with or without `LINEAR_API_KEY`. Wilson stays the assignee and delegate is never set; never claim by editing the ticket yourself.
 6. **Branch** `agent/AFX-123-slug` off `main`. Open one PR into `main` whose title and branch name exactly one AFX ticket, the one it closes. Linear also reads the PR body: closing words ("Fixes/Closes/Resolves AFX-n") close that ticket and linking words ("Part of/Related to/Refs AFX-n") link it, so mention other tickets only when needed, without those words.
 7. **Before opening the PR:** `make lint` and `make test-unit` green. Label the PR `agent-authored`, post a comment listing what was tested and the CI link, then stop. Merge, deploy and Done are automatic.
-8. **Money-path issues:** label the PR `agent-authored` like any other. `pr-policy` holds it until Wilson approves its latest commit, and any PR touching a path in `.github/CODEOWNERS` needs his code-owner review.
-9. **When blocked:** `python3 scripts/afx.py block AFX-<n> "question"` (Blocked + `needs-wilson` + the question), and stop. Don't guess on product decisions.
+8. **Money-path issues:** label the PR `agent-authored` like any other. `pr-policy` holds it until Wilson approves its latest commit, and any PR touching a path in `.github/CODEOWNERS` (trading code) needs his review.
+9. **When blocked:** `python3 scripts/afx.py block AFX-<n> "question"` (Blocked + `needs-wilson` + the question), and stop. Don't guess on product decisions, and never open an empty PR to ask: the question goes on the ticket. Check the ticket's comments first, since Wilson may have answered.
 10. All the existing repo rules still apply: test profile only, practice OANDA keys only, never push to `main`.
 
 ## 8. How testing is tracked
@@ -117,7 +117,7 @@ Phase 2 also answers the PE Phase 2b question (ticket T6). PE files issues, and 
 ## 10. Wilson's routine (on the phone)
 
 - **Daily, ~5 min:** clear the Triage inbox (accept → Backlog/Ready, or decline), and answer anything tagged `needs-wilson`.
-- **On notification:** review PRs into `main` that need you (Money-path tickets and code-owned paths) and approve their latest commit; `pr-policy` then merges them.
+- **On notification:** review PRs into `main` that need you (Money-path tickets and trading-code paths) and approve their latest commit; `pr-policy` then merges them.
 - **Daily:** read the delivery reconcile digest.
 - **Weekly, ~15 min:** reorder Ready, and glance at the *Found in* counts.
 
