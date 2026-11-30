@@ -339,6 +339,14 @@ def _already_reported(db: Session, *, run_id: str, today: date) -> bool:
     return exists is not None
 
 
+def _run_granularity(run: Any) -> str | None:
+    parameters = getattr(run, "parameters", None)
+    if not isinstance(parameters, dict):
+        return None
+    granularity = parameters.get("granularity") or parameters.get("timeframe")
+    return granularity if isinstance(granularity, str) else None
+
+
 def _silence_deadline(
     created_at: datetime | None, granularity: str | None
 ) -> datetime | None:
@@ -384,7 +392,7 @@ def _run_has_meaningful_activity(
     # shouldn't synthesise activity from silence).
     if closed_count == 0 and run.status == RunStatus.RUNNING:
         deadline = _silence_deadline(
-            getattr(run, "created_at", None), getattr(run, "granularity", None)
+            getattr(run, "created_at", None), _run_granularity(run)
         )
         return deadline is not None and (now or datetime.now(UTC)) >= deadline
 
@@ -513,7 +521,8 @@ def _snapshot_run(
         else None
     )
     silence = None
-    deadline = _silence_deadline(created_at_aware, getattr(run, "granularity", None))
+    granularity = _run_granularity(run)
+    deadline = _silence_deadline(created_at_aware, granularity)
     if (
         run.status == RunStatus.RUNNING
         and not trade_payload
@@ -529,7 +538,7 @@ def _snapshot_run(
         "run_status": run.status.value if run.status else None,
         "run_name": getattr(run, "name", None),
         "pair": getattr(run, "pair", None),
-        "granularity": getattr(run, "granularity", None),
+        "granularity": granularity,
         "created_at": created_at_aware.isoformat() if created_at_aware else None,
         "run_age_hours": round(run_age_hours, 1) if run_age_hours is not None else None,
         "stop_reason": getattr(run, "stop_reason", None),

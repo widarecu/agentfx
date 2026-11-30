@@ -111,7 +111,7 @@ def test_trade_free_run_cites_when_silence_threshold_was_crossed():
 
     run = Run(
         id="run_1",
-        granularity="M30",
+        parameters={"granularity": "M30"},
         status=RunStatus.RUNNING,
         created_at=datetime(2026, 11, 27, tzinfo=UTC),
     )
@@ -121,6 +121,7 @@ def test_trade_free_run_cites_when_silence_threshold_was_crossed():
     query.order_by.return_value.limit.return_value.all.return_value = []
     query.filter.return_value.count.return_value = 0
     deadline = datetime(2026, 11, 28, tzinfo=UTC)
+    assert qa._run_has_meaningful_activity(db, run=run, now=deadline)
     before = qa._snapshot_run(db, run_id=run.id, now=deadline - timedelta(seconds=1))
     assert before["run_silence"] is None
     first = qa._snapshot_run(db, run_id=run.id, now=deadline)
@@ -505,7 +506,7 @@ class TestMeaningfulActivity:
         run.id = run_id
         run.status = status if isinstance(status, RunStatus) else RunStatus(status)
         run.created_at = created_at
-        run.granularity = granularity
+        run.parameters = {"granularity": granularity}
         run.stop_reason = stop_reason
         return run
 
