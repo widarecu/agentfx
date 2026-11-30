@@ -54,7 +54,7 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
-from agentfx.integrations.linear_client import FindingEvidence
+from agentfx.integrations.linear_client import FindingEvidence, LegacyTradeCitation
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +196,7 @@ class QAWorkOrder(BaseModel):
     )
     evidence_ids: list[str] = Field(
         default_factory=list,
-        description="Exact IDs of supporting trades or the genome from the snapshot.",
+        description="Exact trade entry (id), trade exit (exit_evidence_id), or genome IDs from the snapshot.",
     )
     proposed_fix: str = Field(
         default="",
@@ -402,6 +402,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         {
             "id": t.id,
             "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
+            "exit_evidence_id": f"trade_exit_{t.id}" if t.exit_timestamp else None,
             "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
             "side": getattr(t, "side", None),
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,
@@ -571,9 +572,10 @@ proposed fix in separate fields. Give High, Medium or Low confidence
 and a done_when checklist of observable results that verify the fix.
 Keep the spec field for the report and cite the specific trades or
 measurements there as usual.
-For every work order, set evidence_ids to the exact IDs of the supporting
-trades or the genome in the snapshot. Cite only evidence for the specific
-observation, not all trades in the run.
+For every work order, set evidence_ids to the exact supporting IDs from
+the snapshot: use a trade's id for its entry and its exit_evidence_id for
+its exit, realised P/L, or stop/target outcome; use the genome id for
+validation findings. Cite only evidence for the specific observation.
 Put any guessed repo path only in target_file; you cannot verify it.
 
 Style:
@@ -885,8 +887,8 @@ def _cited_evidence(
 
 def _legacy_trade_citations(
     run_id: str, trades: Sequence[dict[str, Any]]
-) -> dict[str, tuple[str, str]]:
-    minutes = {}
+) -> dict[str, LegacyTradeCitation]:
+    entries: dict[str, datetime] = {}
     for trade in trades:
         if trade.get("id") and trade.get("entry_time"):
             try:
@@ -894,13 +896,32 @@ def _legacy_trade_citations(
             except ValueError:
                 continue
             if entry.tzinfo is not None:
-                minutes[trade["id"]] = entry.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
-    counts = Counter(minutes.values())
-    return {
-        trade_id: (run_id, minute)
-        for trade_id, minute in minutes.items()
-        if counts[minute] == 1
-    }
+                entries[trade["id"]] = entry.astimezone(UTC)
+    counts = Counter(entry.strftime("%Y-%m-%dT%H:%M") for entry in entries.values())
+    citations = {}
+    for trade in trades:
+        trade_id = trade.get("id")
+        if trade_id not in entries:
+            continue
+        entry = entries[trade_id]
+        minute = entry.strftime("%Y-%m-%dT%H:%M")
+        if counts[minute] != 1:
+            continue
+        citations[trade_id] = LegacyTradeCitation(run_id, minute)
+        exit_id = trade.get("exit_evidence_id")
+        if not exit_id or not trade.get("exit_time"):
+            continue
+        try:
+            exit_at = datetime.fromisoformat(trade["exit_time"])
+        except ValueError:
+            continue
+        if exit_at.tzinfo is not None:
+            exit_at = exit_at.astimezone(UTC)
+            if entry.date() == exit_at.date():
+                citations[exit_id] = LegacyTradeCitation(
+                    run_id, minute, exit_at.strftime("%H:%M")
+                )
+    return citations
 
 
 def _file_work_orders_to_linear(
@@ -934,6 +955,13 @@ def _file_work_orders_to_linear(
     evidence_index = {
         trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
     }
+    evidence_index.update(
+        {
+            trade["exit_evidence_id"]: trade["exit_time"]
+            for trade in trades
+            if trade.get("exit_evidence_id") and trade.get("exit_time")
+        }
+    )
     genome = snapshot.get("genome") or {}
     if genome.get("id"):
         evidence_index[genome["id"]] = genome.get("validation_time")
