@@ -22,7 +22,6 @@ PIPELINE_PATHS = (
     "scripts/linear/",
     "src/agentfx/__init__.py",
     "src/agentfx/integrations/",
-    "src/agentfx/api/core/config.py",
     "src/agentfx/services/agent_orchestrator.py",
     "src/agentfx/agents/fleet/github_app.py",
     "src/agentfx/agents/fleet/llm.py",

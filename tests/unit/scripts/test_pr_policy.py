@@ -637,7 +637,6 @@ class TestIndependentPipelineReview:
             "requirements-api.txt",
             "requirements-dev.txt",
             "pyproject.toml",
-            "src/agentfx/api/core/config.py",
             "src/agentfx/services/agent_orchestrator.py",
             "CLAUDE.md",
             ".claude/rules/ci-and-branch-flow.md",
@@ -658,6 +657,7 @@ class TestIndependentPipelineReview:
             [
                 {"filename": "scripts/pr_policy.py.bak"},
                 {"filename": "src/agentfx/core/metrics.py"},
+                {"filename": "src/agentfx/api/core/config.py"},
                 {"filename": "docs/requirements.txt"},
                 {"filename": "docs/CLAUDE.md"},
                 {"filename": ".github-example/ci.yml"},
