@@ -28,10 +28,13 @@ Still under the $2/day cap.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Sequence
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,6 +54,7 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
+from agentfx.integrations.linear_client import FindingEvidence
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +193,10 @@ class QAWorkOrder(BaseModel):
     evidence: str = Field(
         default="",
         description="Relevant run IDs, trades, measured values and the UTC time window.",
+    )
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="Exact IDs of supporting trades or the genome from the snapshot.",
     )
     proposed_fix: str = Field(
         default="",
@@ -392,6 +400,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     )
     trade_payload = [
         {
+            "id": t.id,
             "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
             "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
             "side": getattr(t, "side", None),
@@ -440,6 +449,13 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
                 db.query(ValidationFold)
                 .filter(ValidationFold.genome_id == genome_id)
                 .all()
+            )
+            validation_time = max(
+                (f.created_at for f in folds if f.created_at is not None),
+                default=None,
+            )
+            genome_payload["validation_time"] = (
+                validation_time.isoformat() if validation_time else None
             )
             folds_payload = [
                 {
@@ -555,6 +571,9 @@ proposed fix in separate fields. Give High, Medium or Low confidence
 and a done_when checklist of observable results that verify the fix.
 Keep the spec field for the report and cite the specific trades or
 measurements there as usual.
+For every work order, set evidence_ids to the exact IDs of the supporting
+trades or the genome in the snapshot. Cite only evidence for the specific
+observation, not all trades in the run.
 Put any guessed repo path only in target_file; you cannot verify it.
 
 Style:
@@ -695,7 +714,7 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
     #    every finding. Never raises — email and decision log still run
     #    on a Linear outage.
     filing_results = _file_work_orders_to_linear(
-        report=report, run_id=run_id, today=today
+        report=report, run_id=run_id, today=today, snapshot=snapshot
     )
 
     body_md = _render_markdown(report, run_id, today, filing_results=filing_results)
@@ -712,7 +731,10 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
             action="divergence_report",
             decision_key=_report_key_for(run_id, today),
             inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
-            outputs={"report": report.model_dump()},
+            outputs={
+                "report": report.model_dump(),
+                "findings": _filing_decisions(filing_results),
+            },
             reasoning=reasoning,
             model=model_used,
             input_tokens=input_tokens,
@@ -844,8 +866,49 @@ def _without_unverified_target(wo: QAWorkOrder, target: str) -> QAWorkOrder:
     return wo.model_copy(update=updates)
 
 
+def _filing_decisions(results: list[Any]) -> list[dict[str, Any]]:
+    return [
+        asdict(result) if result is not None else {"action": "skipped:error"}
+        for result in results
+    ]
+
+
+def _cited_evidence(
+    ids: Sequence[str], evidence_index: dict[str, str | None]
+) -> tuple[FindingEvidence, ...]:
+    return tuple(
+        FindingEvidence(id=item, observed_at=evidence_index[item])
+        for item in dict.fromkeys(ids)
+        if item in evidence_index
+    )
+
+
+def _legacy_trade_citations(
+    run_id: str, trades: Sequence[dict[str, Any]]
+) -> dict[str, tuple[str, str]]:
+    minutes = {}
+    for trade in trades:
+        if trade.get("id") and trade.get("entry_time"):
+            try:
+                entry = datetime.fromisoformat(trade["entry_time"])
+            except ValueError:
+                continue
+            if entry.tzinfo is not None:
+                minutes[trade["id"]] = entry.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
+    counts = Counter(minutes.values())
+    return {
+        trade_id: (run_id, minute)
+        for trade_id, minute in minutes.items()
+        if counts[minute] == 1
+    }
+
+
 def _file_work_orders_to_linear(
-    *, report: QADivergenceReport, run_id: str, today: date
+    *,
+    report: QADivergenceReport,
+    run_id: str,
+    today: date,
+    snapshot: dict[str, Any] | None = None,
 ) -> list[Any]:
     """File each QA work order as a Linear Triage issue (AFX-11, AFX-149).
 
@@ -865,8 +928,19 @@ def _file_work_orders_to_linear(
         logger.exception("qa_agent: linear_client import failed")
         return [None for _ in report.work_orders]
 
+    snapshot = snapshot or {}
+    trades = snapshot.get("trades_recent", ())
+    legacy_citations = _legacy_trade_citations(run_id, trades)
+    evidence_index = {
+        trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
+    }
+    genome = snapshot.get("genome") or {}
+    if genome.get("id"):
+        evidence_index[genome["id"]] = genome.get("validation_time")
+
     results: list[FilingResult] = []
     for wo in report.work_orders:
+        items = _cited_evidence(wo.evidence_ids, evidence_index)
         try:
             area = _area_label_for(wo.target_file)
             fingerprint = _work_order_fingerprint(wo.category, area)
@@ -892,6 +966,12 @@ def _file_work_orders_to_linear(
                 ),
                 extra_labels=["Paper trading"],
                 evidence=evidence,
+                evidence_items=items,
+                legacy_trade_citations={
+                    item.id: legacy_citations[item.id]
+                    for item in items
+                    if item.id in legacy_citations
+                },
             )
             result = file_finding(spec)
             if result.action.startswith("skipped:"):
@@ -906,7 +986,9 @@ def _file_work_orders_to_linear(
                 "qa_agent: unexpected failure filing work order %r to Linear",
                 wo.title,
             )
-            results.append(FilingResult(filed=False, action="skipped:error"))
+            results.append(
+                FilingResult(filed=False, action="skipped:error", evidence_items=items)
+            )
     return results
 
 
@@ -1019,6 +1101,10 @@ class TechnicalAnomaly(BaseModel):
             "Not the full traceback — just enough to identify the class."
         ),
     )
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="Exact IDs of the log records that support this anomaly.",
+    )
     recommended_action: str = Field(
         default="investigate",
         description=(
@@ -1121,11 +1207,15 @@ def _snapshot_logs(*, hours_back: int = 24) -> dict[str, Any]:
     """Pull the recent log window into a prompt-shaped dict."""
     buffer = get_global_buffer()
     records = buffer.snapshot_recent(minutes=hours_back * 60, limit=200)
+    payload = [r.to_prompt_dict() for r in records]
+    for entry in payload:
+        key = json.dumps(entry, sort_keys=True).encode()
+        entry["id"] = "log_" + hashlib.sha256(key).hexdigest()
     return {
         "window_hours": hours_back,
         "window_end_utc": datetime.now(UTC).isoformat(),
         "record_count": len(records),
-        "records": [r.to_prompt_dict() for r in records],
+        "records": payload,
     }
 
 
@@ -1133,7 +1223,8 @@ def _render_tech_user_prompt(snapshot: dict[str, Any]) -> str:
     return (
         "Backend WARNING+ log window — classify any technical anomalies:\n\n"
         f"{json.dumps(snapshot, indent=2, default=str)}\n\n"
-        "Produce a TechnicalHealthReport. Group by pattern. Empty list "
+        "Produce a TechnicalHealthReport. Group by pattern and cite the exact "
+        "supporting log record IDs in evidence_ids. Empty list "
         "is valid when nothing is wrong."
     )
 
@@ -1457,13 +1548,23 @@ def _file_tech_anomalies_to_linear(
 
     anomalies = report.anomalies
     results: list[FilingResult | None] = [None] * len(anomalies)
+    evidence_index = {
+        record["id"]: record.get("ts")
+        for record in snapshot.get("records", ())
+        if record.get("id")
+    }
+    citations = [
+        _cited_evidence(anomaly.evidence_ids, evidence_index) for anomaly in anomalies
+    ]
 
     # Partition benign anomalies and group non-benign symptoms under their root.
     root_to_symptoms: dict[int, list[int]] = {}
     root_order: list[int] = []
     for idx, anomaly in enumerate(anomalies):
         if _is_benign_anomaly(anomaly):
-            results[idx] = FilingResult(filed=False, action="benign")
+            results[idx] = FilingResult(
+                filed=False, action="benign", evidence_items=citations[idx]
+            )
             continue
         root_idx = _resolve_root_anomaly_index(idx, anomalies)
         if root_idx not in root_to_symptoms:
@@ -1500,6 +1601,13 @@ def _file_tech_anomalies_to_linear(
                 area_label=area,
                 risk_label="Normal",
                 extra_labels=["Staging"],
+                evidence_items=tuple(
+                    dict.fromkeys(
+                        item
+                        for i in (root_idx, *symptom_indices)
+                        for item in citations[i]
+                    )
+                ),
             )
             result = file_finding(spec)
             if result.action.startswith("skipped:"):
@@ -1515,9 +1623,8 @@ def _file_tech_anomalies_to_linear(
             )
             result = FilingResult(filed=False, action="skipped:error")
 
-        results[root_idx] = result
-        for sym_idx in symptom_indices:
-            results[sym_idx] = result
+        for idx in (root_idx, *symptom_indices):
+            results[idx] = replace(result, evidence_items=citations[idx])
 
     return results
 
@@ -1607,7 +1714,10 @@ def _write_tech_report(
                 "record_count": snapshot["record_count"],
                 "pool_flag_count": len(pool_anomalies),
             },
-            outputs={"report": report.model_dump()},
+            outputs={
+                "report": report.model_dump(),
+                "findings": _filing_decisions(filing_results),
+            },
             reasoning=reasoning,
             model=model_used,
             input_tokens=input_tokens,

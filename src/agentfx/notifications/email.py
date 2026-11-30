@@ -813,6 +813,16 @@ def _render_scheduling_results_html(
 
 
 def _not_filed_reason(action: str) -> str:
+    evidence_reasons = {
+        "skipped:declined": "finding matches a declined ticket",
+        "skipped:explained": "no verified evidence after the fix",
+        "skipped:no_new_evidence": "no new evidence",
+        "skipped:nightly_comment_limit": "already commented this UTC day",
+        "skipped:recurrence_exists": "a recurrence ticket already exists",
+        "skipped:unresolved_match": "matched ticket could not be verified",
+    }
+    if action in evidence_reasons:
+        return evidence_reasons[action]
     if action == "skipped:cap_hit":
         return "daily ticket limit reached"
     if action == "skipped:flag_off":
@@ -845,7 +855,8 @@ def format_filing_result_text(result: Any | None) -> str:
         return f"Reopened: {ref}{status_part}, evidence added"
     if action in ("benign", "skipped:benign"):
         return "No ticket needed (benign)"
-    return f"Not filed: {_not_filed_reason(action)}"
+    ticket_part = f" ({ref})" if ident else ""
+    return f"Not filed: {_not_filed_reason(action)}{ticket_part}"
 
 
 def format_filing_result_html(result: Any | None) -> str:
@@ -877,7 +888,8 @@ def format_filing_result_html(result: Any | None) -> str:
     if action in ("benign", "skipped:benign"):
         return '<span style="color:#6b7280;">No ticket needed (benign)</span>'
     reason = _escape(_not_filed_reason(action))
-    return f'<span style="color:#6b7280;">Not filed: {reason}</span>'
+    ticket_part = f" ({ref_html})" if ident else ""
+    return f'<span style="color:#6b7280;">Not filed: {reason}{ticket_part}</span>'
 
 
 def render_qa_divergence_html(
