@@ -215,7 +215,7 @@ class QAWorkOrder(_AllRequiredModel):
     )
     evidence_ids: list[str] = Field(
         default_factory=list,
-        description="Exact trade entry (id), trade exit (exit_evidence_id), or genome IDs from the snapshot.",
+        description="Exact trade entry, trade exit, genome or run-silence IDs from the snapshot.",
     )
     proposed_fix: str = Field(
         default="",
@@ -339,6 +339,17 @@ def _already_reported(db: Session, *, run_id: str, today: date) -> bool:
     return exists is not None
 
 
+def _silence_deadline(
+    created_at: datetime | None, granularity: str | None
+) -> datetime | None:
+    if created_at is None:
+        return None
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    hours = _SILENCE_HOURS_BY_GRANULARITY.get(granularity or "", _DEFAULT_SILENCE_HOURS)
+    return created_at.astimezone(UTC) + timedelta(hours=hours)
+
+
 def _run_has_meaningful_activity(
     db: Session, *, run: Any, now: datetime | None = None
 ) -> bool:
@@ -372,20 +383,10 @@ def _run_has_meaningful_activity(
     # wasn't; if it was, we returned True; if it wasn't, we
     # shouldn't synthesise activity from silence).
     if closed_count == 0 and run.status == RunStatus.RUNNING:
-        now = now or datetime.now(UTC)
-        created_at = getattr(run, "created_at", None)
-        if created_at is None:
-            return False
-        # Normalise to UTC for the comparison — DB rows may come
-        # back as timezone-naive depending on dialect.
-        if created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=UTC)
-        elapsed_hours = (now - created_at).total_seconds() / 3600.0
-        silence_hours = _SILENCE_HOURS_BY_GRANULARITY.get(
-            getattr(run, "granularity", ""), _DEFAULT_SILENCE_HOURS
+        deadline = _silence_deadline(
+            getattr(run, "created_at", None), getattr(run, "granularity", None)
         )
-        if elapsed_hours >= silence_hours:
-            return True
+        return deadline is not None and (now or datetime.now(UTC)) >= deadline
 
     return False
 
@@ -395,7 +396,9 @@ def _run_has_meaningful_activity(
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
+def _snapshot_run(
+    db: Session, *, run_id: str, now: datetime | None = None
+) -> dict[str, Any]:
     """Pull the data the LLM needs to reason about a paper run.
 
     Reads trades (last 30), equity series (last 50 points), and
@@ -404,7 +407,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     paper run doesn't blow the prompt.
     """
     from agentfx.api.models.evolution import StrategyGenome, ValidationFold
-    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+    from agentfx.api.models.run import PaperEquitySnapshot, Run, RunStatus, Trade
 
     run = db.get(Run, run_id)
     if run is None:
@@ -503,11 +506,23 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         created_at_aware = created_at.replace(tzinfo=UTC)
     else:
         created_at_aware = created_at
+    now = now or datetime.now(UTC)
     run_age_hours = (
-        (datetime.now(UTC) - created_at_aware).total_seconds() / 3600.0
+        (now - created_at_aware).total_seconds() / 3600.0
         if created_at_aware is not None
         else None
     )
+    silence = None
+    deadline = _silence_deadline(created_at_aware, getattr(run, "granularity", None))
+    if (
+        run.status == RunStatus.RUNNING
+        and not trade_payload
+        and closed_trades_count == 0
+        and deadline is not None
+        and now >= deadline
+    ):
+        key = hashlib.sha256(run_id.encode()).hexdigest()
+        silence = {"id": f"run_silence_{key}", "observed_at": deadline.isoformat()}
 
     return {
         "run_id": run_id,
@@ -527,6 +542,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         "pnl": float(run.pnl) if run.pnl is not None else None,
         "closed_trades_count": closed_trades_count,
         "trades_recent": trade_payload,
+        "run_silence": silence,
         "equity_recent": equity_payload,
         "genome": genome_payload,
         "validation_folds": folds_payload,
@@ -594,7 +610,8 @@ measurements there as usual.
 For every work order, set evidence_ids to the exact supporting IDs from
 the snapshot: use a trade's id for its entry and its exit_evidence_id for
 its exit, realised P/L, or stop/target outcome; use the genome id for
-validation findings. Cite only evidence for the specific observation.
+validation findings; cite run_silence.id when a trade-free run has passed
+its silence threshold. Cite only evidence for the specific observation.
 Put any guessed repo path only in target_file; you cannot verify it.
 
 Style:
@@ -984,6 +1001,9 @@ def _file_work_orders_to_linear(
     genome = snapshot.get("genome") or {}
     if genome.get("id"):
         evidence_index[genome["id"]] = genome.get("validation_time")
+    silence = snapshot.get("run_silence") or {}
+    if silence.get("id"):
+        evidence_index[silence["id"]] = silence.get("observed_at")
 
     results: list[FilingResult] = []
     for wo in report.work_orders:

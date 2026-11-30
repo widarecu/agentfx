@@ -10,7 +10,7 @@ Tests focus on:
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -103,6 +103,53 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     assert snapshot["trades_recent"][0]["entry_time"] == entered.isoformat()
     assert snapshot["genome"]["id"] == "genome_1"
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
+
+
+def test_trade_free_run_cites_when_silence_threshold_was_crossed():
+    from agentfx.api.models.run import Run, RunStatus, Trade
+    from agentfx.integrations.linear_client import FilingResult
+
+    run = Run(
+        id="run_1",
+        granularity="M30",
+        status=RunStatus.RUNNING,
+        created_at=datetime(2026, 11, 27, tzinfo=UTC),
+    )
+    db = MagicMock()
+    db.get.return_value = run
+    query = db.query.return_value.filter.return_value
+    query.order_by.return_value.limit.return_value.all.return_value = []
+    query.filter.return_value.count.return_value = 0
+    deadline = datetime(2026, 11, 28, tzinfo=UTC)
+    before = qa._snapshot_run(db, run_id=run.id, now=deadline - timedelta(seconds=1))
+    assert before["run_silence"] is None
+    first = qa._snapshot_run(db, run_id=run.id, now=deadline)
+    later = qa._snapshot_run(db, run_id=run.id, now=deadline + timedelta(days=2))
+    assert first["run_silence"] == later["run_silence"]
+    assert first["run_silence"]["observed_at"] == deadline.isoformat()
+
+    evidence_id = first["run_silence"]["id"]
+    report = qa.QADivergenceReport(
+        work_orders=[
+            qa.QAWorkOrder(title="Check zero trades", evidence_ids=[evidence_id])
+        ]
+    )
+    with patch(
+        "agentfx.integrations.linear_client.file_finding",
+        return_value=FilingResult(filed=False),
+    ) as file:
+        qa._file_work_orders_to_linear(
+            report=report, run_id=run.id, today=deadline.date(), snapshot=later
+        )
+    assert file.call_args.args[0].evidence_items == (
+        qa.FindingEvidence(evidence_id, deadline.isoformat()),
+    )
+
+    query.order_by.return_value.limit.return_value.all.side_effect = [
+        [Trade(id="open_trade", entry_timestamp=deadline)],
+        [],
+    ]
+    assert qa._snapshot_run(db, run_id=run.id, now=deadline)["run_silence"] is None
 
 
 class TestTechHealthKeys:
