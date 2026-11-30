@@ -716,16 +716,90 @@ class TestEvidenceGates:
                 linear_client.FindingEvidence("trade_25", "2026-11-25T03:30:00Z"),
             ),
             legacy_trade_citations={
-                "trade_20": ("run_older", "2026-11-20T13:00"),
-                "trade_25": ("run_older", "2026-11-25T03:30"),
+                "trade_20": linear_client.LegacyTradeCitation(
+                    "run_older", "2026-11-20T13:00"
+                ),
+                "trade_25": linear_client.LegacyTradeCitation(
+                    "run_older", "2026-11-25T03:30"
+                ),
             },
         )
         assert linear_client.file_finding(spec).action == "skipped:no_new_evidence"
         assert not linear.writes
-        spec.legacy_trade_citations["trade_25"] = ("run_new", "2026-11-25T03:30")
+        spec.legacy_trade_citations["trade_25"] = linear_client.LegacyTradeCitation(
+            "run_new", "2026-11-25T03:30"
+        )
         assert linear_client.file_finding(spec).action == "commented"
         assert "trade_25" in linear.writes[0][1]["body"]
         assert "trade_20" not in linear.writes[0][1]["body"]
+
+    def test_trade_entered_before_fix_can_recur_at_a_later_exit(self, linear):
+        from datetime import date
+
+        from agentfx.agents.fleet import quant_analyst as qa
+
+        case = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-25T04:00:00Z"
+        )
+        linear.issues[case["id"]] = case
+        linear.closed_matches = [case]
+        snapshot = {
+            "trades_recent": [
+                {
+                    "id": "trade_25",
+                    "entry_time": "2026-11-25T03:30:00Z",
+                    "exit_evidence_id": "trade_exit_trade_25",
+                    "exit_time": "2026-11-25T08:30:00Z",
+                }
+            ]
+        }
+
+        def submit(evidence_id):
+            report = qa.QADivergenceReport(
+                work_orders=[
+                    qa.QAWorkOrder(
+                        title="Check trade timing", evidence_ids=[evidence_id]
+                    )
+                ]
+            )
+            return qa._file_work_orders_to_linear(
+                report=report,
+                run_id="run_older",
+                today=date(2026, 11, 26),
+                snapshot=snapshot,
+            )[0]
+
+        assert submit("trade_25").action == "skipped:explained"
+        assert not linear.writes
+        result = submit("trade_exit_trade_25")
+        assert result.action == "created"
+        assert result.evidence_items[0].observed_at == "2026-11-25T08:30:00Z"
+        assert [kind for kind, _ in linear.writes] == ["issueCreate"]
+
+    def test_legacy_range_cannot_hide_a_different_exit(self, linear):
+        ticket = _issue(
+            "AFX-115",
+            "started",
+            "In Progress",
+            description="Run run_older: 2026-11-25T03:30→08:30Z",
+        )
+        linear.issues[ticket["id"]] = ticket
+        linear.open_matches = [ticket]
+        item = linear_client.FindingEvidence("trade_exit_trade_25", None)
+        spec = _spec(
+            evidence_items=(item,),
+            legacy_trade_citations={
+                item.id: linear_client.LegacyTradeCitation(
+                    "run_older", "2026-11-25T03:30", "08:30"
+                ),
+            },
+        )
+        assert linear_client.file_finding(spec).action == "skipped:no_new_evidence"
+        assert not linear.writes
+        spec.legacy_trade_citations[item.id] = linear_client.LegacyTradeCitation(
+            "run_older", "2026-11-25T03:30", "10:00"
+        )
+        assert linear_client.file_finding(spec).action == "commented"
 
     def test_pe_followup_adds_new_details_without_treating_them_as_post_fix(
         self, linear
