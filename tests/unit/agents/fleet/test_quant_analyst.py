@@ -289,6 +289,48 @@ class TestTechHealthPoolFlags:
         assert anomalies[1].occurrences == 4
         assert "IN_USE past lease" in anomalies[0].headline
 
+    def test_pool_incident_citations_use_event_time_not_scan_time(self):
+        from agentfx.agents.fleet.account_pool import PoolHealthFlag
+        from agentfx.integrations.linear_client import FilingResult
+
+        expired_at = datetime(2026, 11, 25, tzinfo=UTC)
+        flag = PoolHealthFlag(
+            kind="in_use_past_lease",
+            headline="Account past lease",
+            events={"stored_incident": expired_at},
+        )
+        with (
+            patch(
+                "agentfx.agents.fleet.account_pool.pool_health_flags",
+                return_value=[flag],
+            ),
+            patch(
+                "agentfx.integrations.linear_client.file_finding",
+                return_value=FilingResult(filed=True),
+            ) as file,
+        ):
+            for day in (27, 28):
+                anomalies = qa._pool_health_anomalies(
+                    MagicMock(), now=datetime(2026, 11, day, tzinfo=UTC)
+                )
+                result = qa._file_tech_anomalies_to_linear(
+                    report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+                )
+                assert result[0].evidence_items == file.call_args.args[0].evidence_items
+            old, repeat = [call.args[0].evidence_items for call in file.call_args_list]
+            assert old == repeat
+            assert old[0].observed_at == expired_at.isoformat()
+            flag.events = {"second_stored_incident": datetime(2026, 11, 29, tzinfo=UTC)}
+            anomalies = qa._pool_health_anomalies(
+                MagicMock(), now=datetime(2026, 11, 30, tzinfo=UTC)
+            )
+            qa._file_tech_anomalies_to_linear(
+                report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+            )
+            fresh = file.call_args.args[0].evidence_items
+            assert fresh[0].id != old[0].id
+            assert fresh[0].observed_at == "2026-11-29T00:00:00+00:00"
+
     def test_pool_anomaly_check_never_raises(self):
         with patch(
             "agentfx.agents.fleet.account_pool.pool_health_flags",

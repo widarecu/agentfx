@@ -440,6 +440,7 @@ class PoolHealthFlag:
     headline: str
     account_ids: list[str] = field(default_factory=list)
     detail: str = ""
+    events: dict[str, datetime | None] = field(default_factory=dict)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -490,6 +491,12 @@ def pool_health_flags(
                     f"lease_expires_at={_as_utc(r.lease_expires_at).isoformat()}"
                     for r in expired
                 ),
+                events={
+                    f"{r.id}:{r.current_run_id}:{_as_utc(r.lease_expires_at).isoformat()}": _as_utc(
+                        r.lease_expires_at
+                    )
+                    for r in expired
+                },
             )
         )
 
@@ -509,6 +516,14 @@ def pool_health_flags(
                 account_ids=[r.oanda_account_id for r in cooling_rows],
                 detail="account_ids="
                 + ", ".join(r.oanda_account_id for r in cooling_rows),
+                events={
+                    f"{r.id}:{r.last_run_id}:{_as_utc(r.last_run_ended_at).isoformat() if r.last_run_ended_at else ''}": _as_utc(
+                        r.last_run_ended_at
+                    )
+                    if r.last_run_ended_at
+                    else None
+                    for r in cooling_rows
+                },
             )
         )
     return flags

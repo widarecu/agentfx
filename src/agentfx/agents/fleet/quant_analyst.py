@@ -39,7 +39,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet.llm import (
@@ -1140,6 +1140,7 @@ class TechnicalAnomaly(_AllRequiredModel):
             "otherwise null."
         ),
     )
+    _observed_evidence: tuple[FindingEvidence, ...] = PrivateAttr(default=())
 
 
 class TechnicalHealthReport(_AllRequiredModel):
@@ -1361,8 +1362,9 @@ def _pool_health_anomalies(db: Session, *, now: datetime) -> list[TechnicalAnoma
     except Exception:
         logger.exception("qa_agent: OANDA pool-health check failed")
         return []
-    return [
-        TechnicalAnomaly(
+    anomalies = []
+    for f in flags:
+        anomaly = TechnicalAnomaly(
             category="oanda_pool",
             severity="degraded",
             headline=f.headline,
@@ -1382,8 +1384,15 @@ def _pool_health_anomalies(db: Session, *, now: datetime) -> list[TechnicalAnoma
                 else "investigate why accounts are not returning to FREE"
             ),
         )
-        for f in flags
-    ]
+        anomaly._observed_evidence = tuple(
+            FindingEvidence(
+                id="pool_" + hashlib.sha256(f"{f.kind}:{key}".encode()).hexdigest(),
+                observed_at=occurred.isoformat() if occurred else None,
+            )
+            for key, occurred in f.events.items()
+        )
+        anomalies.append(anomaly)
+    return anomalies
 
 
 def _is_benign_anomaly(anomaly: TechnicalAnomaly) -> bool:
@@ -1573,7 +1582,11 @@ def _file_tech_anomalies_to_linear(
         if record.get("id")
     }
     citations = [
-        _cited_evidence(anomaly.evidence_ids, evidence_index) for anomaly in anomalies
+        (
+            *anomaly._observed_evidence,
+            *_cited_evidence(anomaly.evidence_ids, evidence_index),
+        )
+        for anomaly in anomalies
     ]
 
     # Partition benign anomalies and group non-benign symptoms under their root.
