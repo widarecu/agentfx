@@ -15,6 +15,7 @@ from agentfx.core.dsl.grammar import (
     SizeRules,
     StrategySpec,
 )
+from agentfx.core.policy import apply_policies
 from agentfx.services import backtest as bt_module
 from agentfx.services.backtest import run_backtest
 
@@ -426,6 +427,158 @@ def test_catastrophic_halt_does_not_carry_rejected_entries_into_next_day(monkeyp
     assert entries == [index[1].isoformat(), index[8].isoformat()]
     assert result["trades"][1]["exit_timestamp"] == index[11].isoformat()
     assert result["trades"][1]["exit_reason"] == "stop"
+
+
+@pytest.fixture
+def backtest_usd_jpy_entries(monkeypatch):
+    def run(prices, balance, min_hold, *, spread=0.0, rate_limit=60):
+        index = pd.date_range("2026-01-01", periods=len(prices), freq="min", tz="UTC")
+        candles = pd.DataFrame(
+            {col: prices for col in ("open", "high", "low", "close")}, index=index
+        )
+        monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+        monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
+        spec = StrategySpec(
+            entry=EntryConditions(
+                long=Comparison(lhs=IndicatorCall(ind="close"), cmp="<", rhs=151)
+            ),
+            exit=ExitRules(
+                stop_pips=9,
+                target_pips=40,
+                min_hold_bars=min_hold,
+                max_hold_bars=10,
+                eval_mode="wick",
+            ),
+            size=SizeRules(risk_pct=0.0066),
+        )
+        result = bt_module.run_backtest_from_db(
+            instrument="USD_JPY",
+            strategy_name="dsl",
+            strategy_params={"spec": spec},
+            capture_signals=True,
+            spread_pips=spread,
+            account_balance=balance,
+            max_trades_per_hour=rate_limit,
+        )
+        return index, result
+
+    return run
+
+
+@pytest.mark.parametrize("min_hold", [3, 0], ids=["min-hold", "no-min-hold"])
+def test_unfunded_entry_gate_is_only_used_with_minimum_hold(
+    backtest_usd_jpy_entries, min_hold
+):
+    # The 9-pip DSL stop budgets 0.99 units at 150 and 1.0098 at 153.
+    index, result = backtest_usd_jpy_entries(
+        [150, 150, 153, 153, 153, 152.8], 0.09, min_hold, rate_limit=2
+    )
+
+    (trade,) = result["trades"]
+    assert trade["entry_timestamp"] == index[2 if min_hold else 1].isoformat()
+    assert trade["exit_timestamp"] == index[5 if min_hold else 2].isoformat()
+    assert trade["position_size"] == 1
+    if min_hold:
+        assert result["policy"]["trades_blocked"] == 0
+
+
+def test_dsl_rejects_unfunded_entry_using_balance_after_realized_loss(
+    backtest_usd_jpy_entries,
+):
+    # At the starting balance, 150 would fund one unit. The first trade's
+    # 20-pip loss and 1-pip spread leave enough only at 153.
+    index, result = backtest_usd_jpy_entries(
+        [150, 153, 153, 153, 152.8, 150, 150, 153, 153, 153, 152.8],
+        0.091,
+        3,
+        spread=1.0,
+    )
+
+    first, second = result["trades"]
+    assert first["entry_timestamp"] == index[1].isoformat()
+    assert first["exit_timestamp"] == index[4].isoformat()
+    assert first["balance_after"] == pytest.approx(0.091 - 0.21 / 153)
+    assert second["entry_timestamp"] == index[7].isoformat()
+    assert second["position_size"] == 1
+
+
+@pytest.mark.parametrize(
+    "scenario", ["normal", "daily-halt", "daily-halt-with-legacy-reentry"]
+)
+def test_compare_minimum_hold_with_batch_path_without_broker_stop(
+    monkeypatch, scenario
+):
+    halt = scenario != "normal"
+    stale_reentry = scenario == "daily-halt-with-legacy-reentry"
+    start = "2026-06-10 23:56" if stale_reentry else "2026-06-10 23:55"
+    index = pd.date_range(start, periods=11, freq="min", tz="UTC")
+    close = [
+        1.106,
+        1.105,
+        1.105,
+        1.103,
+        1.105 if stale_reentry else 1.102,
+        1.105,
+        1.106,
+        1.105,
+        1.105,
+        1.105,
+        1.111,
+    ]
+    candles = pd.DataFrame(
+        {col: close for col in ("open", "high", "low", "close")}, index=index
+    )
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
+    spec = StrategySpec(
+        entry=EntryConditions(
+            long=Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
+        ),
+        exit=ExitRules(stop_pips=20, target_pips=40, min_hold_bars=3, max_hold_bars=8),
+        size=SizeRules(risk_pct=0.005),
+    )
+    returns = []
+    summarize = bt_module.summarize
+
+    def capture_returns(rets, *args, **kwargs):
+        returns.append(rets.copy())
+        return summarize(rets, *args, **kwargs)
+
+    def legacy_signals(strategy, df, instrument, policy, *args):
+        result = apply_policies(strategy.generate_signals(df), df["close"], policy)
+        signals = result.adjusted_signals
+        rets = bt_module.compute_returns(df["close"]) * signals
+        swap = bt_module.compute_swap_returns(df, signals, 0.0, 0.0)
+        return result, rets, swap, None
+
+    kwargs = dict(
+        instrument="EUR_USD",
+        strategy_name="dsl",
+        strategy_params={"spec": spec},
+        capture_signals=True,
+        spread_pips=0.7,
+        daily_loss_threshold=0.001 if halt else 1.0,
+    )
+    monkeypatch.setattr(bt_module, "summarize", capture_returns)
+    actual = bt_module.run_backtest_from_db(**kwargs)
+    monkeypatch.setattr(bt_module, "_simulate_signals", legacy_signals)
+    legacy = bt_module.run_backtest_from_db(**kwargs)
+
+    assert actual["policy"]["halted_days"] == int(halt)
+    assert [trade["exit_reason"] for trade in actual["trades"]] == [
+        None if halt else "stop",
+        "target",
+    ]
+    if stale_reentry:
+        # The batch policy masks a halted trade without resetting its hold.
+        assert legacy["trades"][1]["entry_timestamp"] == index[4].isoformat()
+        assert actual["trades"][1]["entry_timestamp"] == index[7].isoformat()
+        assert not returns[0].equals(returns[1])
+        return
+    for key in ("signals", "trades", "metrics", "policy"):
+        assert actual[key] == legacy[key]
+    actual_returns, legacy_returns = returns
+    pd.testing.assert_series_equal(actual_returns, legacy_returns, check_exact=True)
 
 
 def test_reuse_candles_loads_each_window_once(monkeypatch):

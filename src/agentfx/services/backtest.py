@@ -300,6 +300,8 @@ def _dsl_position_size(
     entry_close: float,
     account_balance: float,
     leverage: int,
+    *,
+    require_whole_unit: bool = False,
 ) -> tuple[int, bool]:
     """Compute the per-trade position size for a DSL strategy.
 
@@ -317,7 +319,9 @@ def _dsl_position_size(
     with the rets-based equity curve, which already compounds via
     ``cumprod``.
 
-    Returns (position_units, was_capped). For non-DSL strategies the
+    Returns (position_units, was_capped), or zero units when the minimum-hold
+    execution gate requires a whole unit and the balance cannot fund it.
+    For non-DSL strategies the
     caller should not invoke this — they keep their static
     `position_size` argument.
     """
@@ -352,7 +356,9 @@ def _dsl_position_size(
             leverage,
             account_balance,
         )
-    units = max(1, int(round(desired_units)))
+    units = (
+        0 if require_whole_unit and desired_units < 1 else max(1, round(desired_units))
+    )
     return units, was_capped
 
 
@@ -425,35 +431,49 @@ class _MinimumHoldExecution:
         self.protective_returns: dict[int, float] = {}
         self.closed: dict[int, _OpenTrade] = {}
 
-    def _enter(self, bar: int, price: float, direction: float) -> _OpenTrade:
-        strategy = self.strategy
-        pip_size = strategy.pip_size
-        stop_pips = strategy.spec.exit.stop_pips
+    def _size_entry(
+        self, bar: int, price: float, direction: float, balance: float
+    ) -> _OpenTrade | None:
         if self.usd_pair is None:
             # Without a USD conversion rate, keep the legacy distance.
             pip_value, units, was_capped = None, None, False
         else:
             pip_value = _pip_value_usd(self.usd_pair, price)
             units, was_capped = _dsl_position_size(
-                strategy, self.usd_pair, price, max(self.balance, 0.0), self.leverage
+                self.strategy,
+                self.usd_pair,
+                price,
+                max(balance, 0.0),
+                self.leverage,
+                require_whole_unit=True,
             )
+            if units == 0:
+                return None
+        return _OpenTrade(bar, direction, price, units, pip_value, was_capped, None)
+
+    def _stop_price(self, trade: _OpenTrade) -> float | None:
+        pip_size = self.strategy.pip_size
+        stop_pips = self.strategy.spec.exit.stop_pips
         stop = compute_catastrophic_sl_pips(
             stop_pips=stop_pips,
             balance=self.balance,
-            units=units,
-            pip_value_account=pip_value,
+            units=trade.units,
+            pip_value_account=trade.pip_value,
             account_pct=self.account_pct,
-            entry_price=price,
+            entry_price=trade.price,
             pip_size=pip_size,
         )
         if stop is not None:
             distance = stop.distance_pips
         else:
             distance = compute_failsafe_sl_pips(stop_pips=stop_pips)
-            if distance * pip_size >= price:
-                distance = math.floor(price * 0.5 / pip_size)
-        level = price - direction * distance * pip_size if distance > 0 else None
-        return _OpenTrade(bar, direction, price, units, pip_value, was_capped, level)
+            if distance * pip_size >= trade.price:
+                distance = math.floor(trade.price * 0.5 / pip_size)
+        return (
+            trade.price - trade.direction * distance * pip_size
+            if distance > 0
+            else None
+        )
 
     def _protective_fill(self, bar: int, trade: _OpenTrade) -> float | None:
         # Paper replaces the broker protection only for wick trades,
@@ -473,6 +493,31 @@ class _MinimumHoldExecution:
         extreme = self.low[bar] if side > 0 else self.high[bar]
         return trade.stop_price if side * (extreme - trigger) <= 0 else None
 
+    def _swap_at(self, bar: int, direction: float) -> float:
+        if bar == 0:
+            return 0.0
+        return _bar_swap_return(
+            self.index[bar - 1],
+            self.index[bar],
+            direction,
+            self.long_rate,
+            self.short_rate,
+        )
+
+    def _exit_balance(self, trade: _OpenTrade, fill: float, swap: float) -> float:
+        if trade.pip_value is None or trade.units is None:
+            return self.balance
+        _, _, net_pips = _realized_pips(
+            trade.price,
+            fill,
+            trade.direction,
+            self.strategy.pip_size,
+            self.spread_pips,
+            self.slippage_pips,
+            trade.swap_return + swap,
+        )
+        return self.balance + net_pips * trade.pip_value * trade.units
+
     def step(
         self, bar: int, desired: int, signal_fill: float | None
     ) -> tuple[int, float | None]:
@@ -483,9 +528,27 @@ class _MinimumHoldExecution:
             broker_return = (broker_fill / self.close[bar - 1] - 1) * trade.direction
             self.protective_fills[bar] = broker_fill
             self.protective_returns[bar] = broker_return
-        ts = self.index[bar]
+        close = float(self.close[bar])
+        exit_fill = broker_fill if broker_fill is not None else signal_fill
+        exit_fill = close if exit_fill is None else exit_fill
+        candidate = None
+        if (
+            broker_fill is None
+            and desired
+            and (trade is None or desired != trade.direction)
+        ):
+            # A flip pays for its new leg from the balance after closing the old one.
+            balance = (
+                self._exit_balance(trade, exit_fill, self._swap_at(bar, desired))
+                if trade is not None
+                else self.balance
+            )
+            candidate = self._size_entry(bar, close, desired, balance)
+            if candidate is None:
+                desired = 0
+
         position = self.policy.step(
-            ts,
+            self.index[bar],
             desired,
             self.price_returns[bar],
             end_of_day=self.day_ends[bar],
@@ -498,41 +561,17 @@ class _MinimumHoldExecution:
             if trade is not None and broker_fill is not None
             else position
         )
-        swap = (
-            _bar_swap_return(
-                self.index[bar - 1],
-                ts,
-                financed_position,
-                self.long_rate,
-                self.short_rate,
-            )
-            if bar
-            else 0.0
-        )
+        swap = self._swap_at(bar, financed_position)
         self.swaps.append(swap)
-        fill = float(self.close[bar])
         if trade is not None:
-            trade.swap_return += swap
             if position != trade.direction:
-                if broker_fill is not None:
-                    fill = broker_fill
-                elif signal_fill is not None:
-                    fill = signal_fill
-                _, _, net_pips = _realized_pips(
-                    trade.price,
-                    fill,
-                    trade.direction,
-                    self.strategy.pip_size,
-                    self.spread_pips,
-                    self.slippage_pips,
-                    trade.swap_return,
-                )
-                if trade.pip_value is not None and trade.units is not None:
-                    self.balance += net_pips * trade.pip_value * trade.units
+                self.balance = self._exit_balance(trade, exit_fill, swap)
                 self.closed[bar] = trade
                 self.trade = None
-        if self.trade is None and position:
-            self.trade = self._enter(bar, fill, position)
+            trade.swap_return += swap
+        if self.trade is None and position and candidate is not None:
+            candidate.stop_price = self._stop_price(candidate)
+            self.trade = candidate
         return int(position), broker_fill
 
 
