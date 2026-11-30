@@ -727,6 +727,40 @@ class TestEvidenceGates:
         assert "trade_25" in linear.writes[0][1]["body"]
         assert "trade_20" not in linear.writes[0][1]["body"]
 
+    def test_pe_followup_adds_new_details_without_treating_them_as_post_fix(
+        self, linear
+    ):
+        ticket = _issue(
+            "AFX-51", "started", "In Progress", description="An old diagnostic."
+        )
+        linear.open_matches = [ticket]
+        linear.issues["AFX-51"] = ticket
+
+        def submit(details, day):
+            [result] = linear_client.file_followup_findings(
+                f"## Follow-up findings\n- **Title:** Check status\n- **Details:** {details}",
+                now=datetime(2026, 11, day, tzinfo=UTC),
+            )
+            return result
+
+        assert submit("An old diagnostic.", 28).action == "skipped:no_new_evidence"
+        new = submit("The worker skips the final status read.", 28)
+        assert new.action == "commented"
+        assert new.evidence_items[0].observed_at is None
+        assert (
+            submit("The worker skips the final status read.", 29).action
+            == "skipped:no_new_evidence"
+        )
+        ticket["state"] = {"type": "completed", "name": "Done"}
+        ticket["completedAt"] = "2026-11-28T00:00:00Z"
+        linear.open_matches = []
+        linear.closed_matches = [ticket]
+        assert (
+            submit("The worker never sees a pending status.", 29).action
+            == "skipped:explained"
+        )
+        assert [kind for kind, _ in linear.writes] == ["commentCreate"]
+
     def test_open_issue_that_closes_during_history_read_is_not_commented(self, linear):
         issue = _issue("AFX-51", "started", "In Progress")
         linear.open_matches = [issue]
