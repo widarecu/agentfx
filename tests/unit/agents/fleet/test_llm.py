@@ -147,9 +147,12 @@ class TestSkippedResult:
         assert result.output is None
         assert result.skipped_reason == "api_failure"
 
-    def test_pydantic_validation_error_logs_field_details(self, monkeypatch, caplog):
+    @pytest.mark.parametrize("log_details", [True, False])
+    def test_pydantic_validation_error_logs_field_details(
+        self, monkeypatch, caplog, log_details
+    ):
         """When the SDK bubbles a Pydantic ValidationError (seen
-        2026-10-29 on PMBrief), the log must include `exc.errors()`
+        2026-10-29 on PMBrief), the log must include redacted field errors
         so Railway log review can tell which field broke without
         a second round trip. The call still returns skipped_result
         — the orchestrator never crashes on an LLM error."""
@@ -173,6 +176,7 @@ class TestSkippedResult:
                 user="user",
                 schema=_DummySchema,
                 client=broken_client,
+                log_details=log_details,
             )
 
         assert result.output is None
@@ -181,6 +185,8 @@ class TestSkippedResult:
         joined = "\n".join(r.getMessage() for r in caplog.records)
         assert "pydantic_errors=" in joined
         assert "score" in joined  # the specific field that failed
+        assert "float_parsing" in joined
+        assert "not-a-number" not in joined
 
     def test_uses_streaming_not_parse(self, monkeypatch):
         """AFX-41 regression: `structured_call` must use
@@ -218,6 +224,63 @@ class TestSkippedResult:
 
 
 class TestExtraction:
+    @pytest.mark.parametrize(
+        "block",
+        [
+            SimpleNamespace(
+                type="text", parsed_output={"text": "answer", "score": 0.5}
+            ),
+            SimpleNamespace(type="text", text='{"text": "answer", "score": 0.5}'),
+        ],
+    )
+    def test_validates_sdk_block_output_or_json(self, block):
+        client = MagicMock()
+        _wire_stream(
+            client,
+            resp=SimpleNamespace(
+                parsed_output=None, stop_reason="end_turn", content=[block]
+            ),
+        )
+
+        result = fleet_llm.structured_call(
+            model="claude-opus-5",
+            system="s",
+            user="u",
+            schema=_DummySchema,
+            client=client,
+            log_details=False,
+        )
+
+        assert result.output == _DummySchema(text="answer", score=0.5)
+
+    def test_token_limit_rejects_even_a_parseable_result(self, caplog):
+        client = MagicMock()
+        _wire_stream(
+            client,
+            resp=SimpleNamespace(
+                parsed_output=_DummySchema(text="answer", score=0.5),
+                stop_reason="max_tokens",
+                usage=SimpleNamespace(output_tokens=4096),
+                content=[SimpleNamespace(type="text")],
+            ),
+        )
+
+        result = fleet_llm.structured_call(
+            model="claude-opus-5",
+            system="s",
+            user="u",
+            schema=_DummySchema,
+            client=client,
+            log_details=False,
+        )
+
+        assert result.output is None
+        assert result.output_tokens == 4096
+        assert (
+            "stop_reason=max_tokens output_tokens=4096 block_types=['text']"
+            in caplog.text
+        )
+
     def test_pulls_output_parsed_attribute(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
         parsed = _DummySchema(text="hello", score=0.42)
