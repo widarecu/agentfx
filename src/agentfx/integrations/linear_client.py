@@ -4,9 +4,8 @@ Agents call `file_finding(...)` from this module when they want Wilson
 to see an actionable item on his phone instead of in email. The
 module:
 
-- Dedupes against open issues carrying the same `Fingerprint:` string
-  in their description (so repeated QA reports comment on one issue
-  instead of flooding Triage).
+- Matches existing issues by fingerprint. Open issues receive only new
+  evidence; closed issues are never updated.
 - Enforces a per-agent daily cap (default 5 new issues/day) so a
   misbehaving agent can't bury Triage.
 - Files every new issue into **Triage** with the right Type / Area /
@@ -27,8 +26,9 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -46,8 +46,15 @@ _HTTP_TIMEOUT_SECONDS = 10.0
 # match against it with a simple substring search. Kept intentionally
 # verbose so a human reading the issue in Linear sees why it's there.
 _FINGERPRINT_MARKER = "**Fingerprint:**"
-_CLOSED_STATE_TYPES = ("completed", "canceled", "duplicate")
-_MAX_DUPLICATE_CHAIN_HOPS = 5
+_OPEN_STATES = {"triage", "backlog", "unstarted", "started"}
+_EVIDENCE_MARKER = "**Evidence IDs:**"
+_EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class FindingEvidence:
+    id: str
+    observed_at: str | None
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -71,6 +78,8 @@ class FindingSpec:
     risk_label: str = "Normal"  # "Normal" or "Money-path"
     extra_labels: list[str] = field(default_factory=list)  # e.g. "Found in: Staging"
     evidence: str | None = None
+    evidence_items: tuple[FindingEvidence, ...] = ()
+    legacy_trade_citations: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -82,13 +91,13 @@ class FilingResult:
     issue_id: str | None = None  # Linear's internal uuid
     identifier: str | None = None  # Human-readable, e.g. "AFX-42"
     url: str | None = None
-    action: str = (
-        ""  # "created" / "commented" / "reopened" / "benign" / "skipped:<why>"
-    )
+    action: str = ""
     reason: str = ""  # Human-readable detail (success → "" / "ok")
     state_name: str | None = (
         None  # Existing or prior Linear state (e.g. "In Progress", "Done")
     )
+    matched_identifier: str | None = None
+    evidence_items: tuple[FindingEvidence, ...] = ()
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -112,14 +121,35 @@ def file_finding(
     - If `AGENT_LINEAR_ENABLED=False` → returns `filed=False, action="skipped:flag_off"`.
     - If credentials are missing → `filed=False, action="skipped:no_credentials"`;
       if no token can be minted → `action="skipped:token_error"`.
-    - If an open issue carries the same `Fingerprint:` → comments on
-      it with the new evidence; returns `filed=True, action="commented"`.
+    - On an open match, comment at most once a UTC night and only with new evidence.
+    - On a closed match, only post-fix evidence for a Done case can create
+      a new linked ticket. Never change the old ticket.
     - If the per-agent daily cap is already hit → returns
       `filed=False, action="skipped:cap_hit"`. Caller should log /
       email the finding itself.
     - Else creates a Triage issue, returns `filed=True, action="created"`.
     """
-    now = now or datetime.now(UTC)
+    spec = replace(
+        spec,
+        evidence_items=tuple(
+            {
+                item.id: item
+                for item in spec.evidence_items
+                if _EVIDENCE_ID.fullmatch(item.id)
+            }.values()
+        ),
+    )
+    try:
+        result = _file_finding(
+            spec, now=(now or datetime.now(UTC)).astimezone(UTC), actor=actor
+        )
+    except Exception:
+        logger.exception("linear_client: filing failed for %s", spec.fingerprint)
+        result = FilingResult(filed=False, action="skipped:linear_read_failed")
+    return replace(result, evidence_items=spec.evidence_items)
+
+
+def _file_finding(spec: FindingSpec, *, now: datetime, actor: str) -> FilingResult:
     if not bool(getattr(settings, "AGENT_LINEAR_ENABLED", False)):
         return FilingResult(filed=False, action="skipped:flag_off")
 
@@ -158,50 +188,66 @@ def file_finding(
     client = _build_client(token, refresh=refresh_fn)
     team_key = getattr(settings, "AGENT_LINEAR_TEAM_KEY", "AFX") or "AFX"
 
-    # 1. Dedupe search — if an open issue already carries this
-    #    fingerprint, comment on it instead of filing again.
-    try:
-        existing = _search_open_by_fingerprint(client, team_key, spec.fingerprint)
-    except Exception:
-        logger.exception(
-            "linear_client: dedupe search failed for fingerprint=%s",
-            spec.fingerprint,
-        )
-        existing = None
-
+    existing = _search_open_by_fingerprint(client, team_key, spec.fingerprint)
     if existing is not None:
         return _comment_on_open_issue(client, existing, spec, now=now)
 
-    # 1b. Closed-issue lookup (AFX-149) — if this finding matches a
-    #     closed ticket (Done / Canceled / Duplicate), reopen it to
-    #     Triage (or follow Duplicate to its canonical ticket and
-    #     comment or reopen) instead of filing a brand new ticket.
-    #     Reopens do not count against the daily cap.
-    try:
-        closed_nodes = _search_closed_by_fingerprint(client, team_key, spec.fingerprint)
-    except Exception:
-        logger.exception(
-            "linear_client: closed-issue search failed for fingerprint=%s",
-            spec.fingerprint,
-        )
-        closed_nodes = []
-
+    closed_nodes = _search_closed_by_fingerprint(client, team_key, spec.fingerprint)
     closed_match = _pick_closed_candidate(closed_nodes)
+    target = None
+    recurrence_id = None
+    related = []
     if closed_match is not None:
-        target = (
-            _resolve_duplicate_target(client, closed_match)
-            if _is_duplicate_issue(closed_match)
-            else closed_match
-        )
-        if not _is_closed_issue(target):
-            return _comment_on_open_issue(client, target, spec, now=now)
-        return _reopen_closed_issue(
-            client,
-            team_key=team_key,
-            issue=target,
-            spec=spec,
-            now=now,
-        )
+
+        def resolve(match: dict) -> FilingResult | None:
+            nonlocal target, recurrence_id, related
+            history = {}
+            while True:
+                chain = _canonical_chain(client, match)
+                target = chain[-1] if chain else match
+                if not chain or target["id"] in history:
+                    return _matched_result(target, "skipped:unresolved_match")
+                history.update((node["id"], node) for node in chain)
+                state = _issue_state(target)
+                if state == "open":
+                    return _comment_on_open_issue(client, target, spec, now=now)
+                if state == "canceled":
+                    return _matched_result(target, "skipped:declined")
+                if state != "done":
+                    return _matched_result(target, "skipped:unresolved_match")
+                completed_at = _parse_timestamp(target.get("completedAt"))
+                if completed_at is None or not any(
+                    observed_at > completed_at
+                    for item in spec.evidence_items
+                    if (observed_at := _parse_timestamp(item.observed_at)) is not None
+                ):
+                    return _matched_result(target, "skipped:explained")
+
+                # One successor per canonical case, even if an operator re-closes it.
+                recurrence_id = _stable_linear_id(f"recurrence:{target['id']}")
+                recurrence = _fetch_issue(client, recurrence_id)
+                if recurrence is None:
+                    history.update((node["id"], node) for node in closed_nodes)
+                    related = [
+                        node for key, node in history.items() if key != target["id"]
+                    ]
+                    return None
+                if _issue_state(recurrence) == "open":
+                    return _matched_result(
+                        target, "skipped:recurrence_exists", issue=recurrence
+                    )
+                match = recurrence
+
+        try:
+            outcome = resolve(closed_match)
+        except Exception:
+            logger.exception(
+                "linear_client: could not verify closed match %s",
+                closed_match.get("identifier"),
+            )
+            return _matched_result(target or closed_match, "skipped:linear_read_failed")
+        if outcome is not None:
+            return outcome
 
     # 2. Per-agent daily cap — bail out before creating if the cap
     #    is already hit so repeated low-signal findings don't bury
@@ -224,25 +270,28 @@ def file_finding(
             cap,
             spec.fingerprint,
         )
-        return FilingResult(filed=False, action="skipped:cap_hit")
+        return _matched_result(target, "skipped:cap_hit")
 
     # 3. Create new Triage issue.
     try:
-        created = _create_triage_issue(
-            client,
-            team_key=team_key,
-            spec=spec,
-            now=now,
-        )
+        if target is not None and recurrence_id is not None:
+            spec = replace(spec, body=_render_recurrence_body(spec, target, related))
+            created = _create_triage_issue(
+                client, team_key=team_key, spec=spec, now=now, issue_id=recurrence_id
+            )
+        else:
+            created = _create_triage_issue(
+                client, team_key=team_key, spec=spec, now=now
+            )
     except Exception:
         logger.exception(
             "linear_client: issue create failed for fingerprint=%s",
             spec.fingerprint,
         )
-        return FilingResult(filed=False, action="skipped:create_failed")
+        return _matched_result(target, "skipped:create_failed")
 
     if created is None:
-        return FilingResult(filed=False, action="skipped:create_failed")
+        return _matched_result(target, "skipped:create_failed")
 
     logger.info(
         "linear_client: filed Triage issue %s for fingerprint=%s (source=%s)",
@@ -256,6 +305,7 @@ def file_finding(
         identifier=created["identifier"],
         url=created.get("url"),
         action="created",
+        matched_identifier=target["identifier"] if target else None,
     )
 
 
@@ -339,399 +389,273 @@ def _gql(client: requests.Session, query: str, variables: dict[str, Any]) -> dic
     return payload.get("data") or {}
 
 
-def _search_open_by_fingerprint(
-    client: requests.Session, team_key: str, fingerprint: str
-) -> dict | None:
-    """Return the first open issue whose description contains
-    `Fingerprint: <fingerprint>`, or None.
+def _paginated_nodes(fetch: Callable[[str | None], dict]) -> list[dict]:
+    nodes: list[dict] = []
+    seen = set()
+    cursor = None
+    while True:
+        connection = fetch(cursor)
+        nodes.extend(connection["nodes"])
+        page = connection["pageInfo"]
+        if not page["hasNextPage"]:
+            return nodes
+        cursor = page["endCursor"]
+        if not cursor or cursor in seen:
+            raise ValueError("Invalid Linear pagination cursor")
+        seen.add(cursor)
 
-    "Open" = any non-terminal state (Triage / Backlog / Ready /
-    In Progress / In Review / Blocked). Done / Canceled / Duplicate
-    are handled separately by `_search_closed_by_fingerprint`.
 
-    AFX-76: the marker must mirror exactly what `_render_body_with_fingerprint`
-    writes, including the backticks around the fingerprint value.
-    `description: { contains }` is a substring filter and a backtick
-    mismatch here is why dedupe never fired between 2026-10-27 and
-    2026-11-03 (12 duplicate QA tickets filed on the same 3 findings).
-    """
+def _search_by_fingerprint(
+    client: requests.Session, team_key: str, fingerprint: str, *, closed: bool
+) -> list[dict]:
     marker = f"{_FINGERPRINT_MARKER} `{fingerprint}`"
     query = """
-    query SearchByFingerprint($query: String!, $teamKey: String!) {
+    query SearchByFingerprint($query: String!, $teamKey: String!, $after: String) {
       issues(
-        first: 10,
+        first: 25, after: $after, includeArchived: true,
         filter: {
           team: { key: { eq: $teamKey } },
-          state: { type: { nin: ["completed", "canceled", "duplicate"] } },
+          state: { type: { STATE_FILTER: ["completed", "canceled", "duplicate"] } },
           description: { contains: $query }
         }
       ) {
-        nodes { id identifier url state { name type } }
+        nodes { id identifier url archivedAt completedAt canceledAt state { name type } }
+        pageInfo { hasNextPage endCursor }
       }
     }
-    """
-    data = _gql(client, query, {"query": marker, "teamKey": team_key})
-    nodes = (data.get("issues") or {}).get("nodes") or []
-    for node in nodes:
-        if not _is_closed_issue(node):
-            return node
-    return None
+    """.replace("STATE_FILTER", "in" if closed else "nin")
+    return _paginated_nodes(
+        lambda after: _gql(
+            client, query, {"query": marker, "teamKey": team_key, "after": after}
+        )["issues"]
+    )
+
+
+def _search_open_by_fingerprint(
+    client: requests.Session, team_key: str, fingerprint: str
+) -> dict | None:
+    nodes = _search_by_fingerprint(client, team_key, fingerprint, closed=False)
+    return next((node for node in nodes if not node.get("archivedAt")), None) or (
+        nodes[0] if nodes else None
+    )
 
 
 def _search_closed_by_fingerprint(
     client: requests.Session, team_key: str, fingerprint: str
 ) -> list[dict]:
-    """Return closed issues (Done / Canceled / Duplicate) whose
-    description contains the fingerprint marker, including duplicate
-    relations so a Duplicate can be resolved to its canonical ticket."""
-    marker = f"{_FINGERPRINT_MARKER} `{fingerprint}`"
+    return _search_by_fingerprint(client, team_key, fingerprint, closed=True)
+
+
+def _fetch_issue(client: requests.Session, issue_id: str) -> dict | None:
     query = """
-    query SearchClosedByFingerprint($query: String!, $teamKey: String!) {
-      issues(
-        first: 10,
-        filter: {
-          team: { key: { eq: $teamKey } },
-          state: { type: { in: ["completed", "canceled", "duplicate"] } },
-          description: { contains: $query }
-        }
-      ) {
-        nodes {
-          id
-          identifier
-          url
-          completedAt
-          canceledAt
-          updatedAt
-          state { name type }
-          relations(first: 5) {
-            nodes {
-              type
-              relatedIssue {
-                id
-                identifier
-                url
-                completedAt
-                canceledAt
-                updatedAt
-                state { name type }
-              }
-            }
-          }
-        }
+    query ReadIssue($id: ID!) {
+      issues(first: 1, includeArchived: true, filter: { id: { eq: $id } }) {
+        nodes { id identifier url archivedAt completedAt canceledAt description state { name type } }
       }
     }
     """
-    data = _gql(client, query, {"query": marker, "teamKey": team_key})
-    return (data.get("issues") or {}).get("nodes") or []
+    nodes = _gql(client, query, {"id": issue_id})["issues"]["nodes"]
+    return nodes[0] if nodes else None
 
 
-def _fetch_issue_with_relations(client: requests.Session, issue_id: str) -> dict | None:
-    """Fetch one issue with its duplicate relations (used only when
-    following a multi-hop Duplicate chain)."""
-    query = """
-    query IssueWithRelations($id: String!) {
-      issue(id: $id) {
-        id
-        identifier
-        url
-        completedAt
-        canceledAt
-        updatedAt
-        state { name type }
-        relations(first: 5) {
-          nodes {
-            type
-            relatedIssue {
-              id
-              identifier
-              url
-              completedAt
-              canceledAt
-              updatedAt
-              state { name type }
-            }
-          }
-        }
-      }
-    }
-    """
-    data = _gql(client, query, {"id": issue_id})
-    return data.get("issue") or None
-
-
-def _is_closed_issue(issue: dict) -> bool:
+def _issue_state(issue: dict) -> str:
     state = issue.get("state") or {}
-    state_type = (state.get("type") or "").strip().lower()
-    state_name = (state.get("name") or "").strip().lower()
-    return state_type in _CLOSED_STATE_TYPES or state_name in (
-        "done",
-        "canceled",
-        "cancelled",
-        "duplicate",
-    )
+    if not isinstance(state, dict):
+        return "unknown"
+    state_type, state_name = state.get("type"), state.get("name")
+    if (
+        not isinstance(state_type, str)
+        or not isinstance(state_name, str)
+        or not state_name.strip()
+    ):
+        return "unknown"
+    state_type, state_name = state_type.strip().lower(), state_name.strip().lower()
+    if state_type == "duplicate" or state_name == "duplicate":
+        return "duplicate"
+    if state_type == "canceled" or state_name in {"canceled", "cancelled"}:
+        return "canceled"
+    if state_type == "completed":
+        return "done"
+    if (
+        state_name != "done"
+        and state_type in _OPEN_STATES
+        and not issue.get("archivedAt")
+    ):
+        return "open"
+    return "unknown"
 
 
-def _is_duplicate_issue(issue: dict) -> bool:
-    state = issue.get("state") or {}
-    if (state.get("type") or "").strip().lower() == "duplicate":
-        return True
-    if (state.get("name") or "").strip().lower() == "duplicate":
-        return True
-    return _duplicate_target(issue) is not None
-
-
-def _duplicate_target(issue: dict) -> dict | None:
-    relations = (issue.get("relations") or {}).get("nodes") or []
-    for rel in relations:
-        if (rel.get("type") or "").strip().lower() == "duplicate":
-            target = rel.get("relatedIssue")
-            if isinstance(target, dict) and target.get("id"):
-                return target
-    return None
-
-
-def _closed_timestamp(issue: dict) -> str:
-    return (
-        issue.get("completedAt")
-        or issue.get("canceledAt")
-        or issue.get("updatedAt")
-        or ""
-    )
+def _parse_timestamp(value: str | None) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        timestamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return timestamp.astimezone(UTC) if timestamp.tzinfo is not None else None
 
 
 def _pick_closed_candidate(nodes: list[dict]) -> dict | None:
-    """Choose the best closed ticket to reopen from matching nodes.
-
-    Preference order (AFX-149):
-    1. Non-duplicate Done (`completed`), most recently closed first.
-    2. Non-duplicate Canceled, most recently closed first.
-    3. Duplicate (or Canceled-as-duplicate), most recently closed first
-       — caller resolves this to its canonical target.
-    """
-    if not nodes:
-        return None
-    non_dup_done: list[dict] = []
-    non_dup_canceled: list[dict] = []
-    dups: list[dict] = []
-    for node in nodes:
-        if _is_duplicate_issue(node):
-            dups.append(node)
-        else:
-            state = node.get("state") or {}
-            st_type = (state.get("type") or "").strip().lower()
-            st_name = (state.get("name") or "").strip().lower()
-            if st_type == "completed" or st_name == "done":
-                non_dup_done.append(node)
-            else:
-                non_dup_canceled.append(node)
-    for bucket in (non_dup_done, non_dup_canceled, dups):
-        if bucket:
-            bucket.sort(key=_closed_timestamp, reverse=True)
-            return bucket[0]
-    return None
-
-
-def _resolve_duplicate_target(client: requests.Session, issue: dict) -> dict:
-    """Follow `duplicate` relations to the canonical ticket, guarded
-    against cycles and bounded to `_MAX_DUPLICATE_CHAIN_HOPS`."""
-    current = issue
-    visited: set[str] = {str(current.get("id") or "")}
-    for _ in range(_MAX_DUPLICATE_CHAIN_HOPS):
-        target = _duplicate_target(current)
-        if target is None:
-            break
-        target_id = str(target.get("id") or "")
-        if not target_id or target_id in visited:
-            break
-        visited.add(target_id)
-        current = target
-        if _is_duplicate_issue(current) and "relations" not in current:
-            try:
-                fetched = _fetch_issue_with_relations(client, target_id)
-                if fetched:
-                    current = fetched
-            except Exception:
-                logger.exception(
-                    "linear_client: failed to follow duplicate chain from %s",
-                    current.get("identifier"),
-                )
-                break
-    return current
-
-
-def _comment_on_open_issue(
-    client: requests.Session,
-    issue: dict,
-    spec: FindingSpec,
-    *,
-    now: datetime,
-) -> FilingResult:
-    state_name = (issue.get("state") or {}).get("name") or None
-    comment_body = _render_dedupe_comment(spec, now=now)
-    try:
-        ok = _add_comment(client, issue_id=issue["id"], body=comment_body)
-        if ok:
-            logger.info(
-                "linear_client: appended evidence to open issue=%s (fingerprint=%s)",
-                issue["identifier"],
-                spec.fingerprint,
-            )
-            return FilingResult(
-                filed=True,
-                issue_id=issue["id"],
-                identifier=issue["identifier"],
-                url=issue.get("url"),
-                action="commented",
-                state_name=state_name,
-            )
-    except Exception:
-        logger.exception(
-            "linear_client: comment append failed for issue=%s",
-            issue.get("identifier"),
-        )
-    return FilingResult(
-        filed=False,
-        issue_id=issue["id"],
-        identifier=issue["identifier"],
-        url=issue.get("url"),
-        action="skipped:dedupe_comment_failed",
-        state_name=state_name,
+    precedence = {"done": 3, "canceled": 2, "duplicate": 1}
+    return max(
+        nodes,
+        key=lambda issue: (
+            precedence.get(_issue_state(issue), 0),
+            _parse_timestamp(issue.get("completedAt") or issue.get("canceledAt"))
+            or datetime.min.replace(tzinfo=UTC),
+            issue["id"],
+        ),
+        default=None,
     )
 
 
-def _resolve_triage_state_id(client: requests.Session, team_key: str) -> str | None:
-    """Look up the team's Triage workflow state ID."""
+def _duplicate_target_id(client: requests.Session, issue_id: str) -> str | None:
     query = """
-    query ResolveTriageState($teamKey: String!) {
-      teams(filter: { key: { eq: $teamKey } }) {
-        nodes {
-          id
-          states(first: 25) {
-            nodes { id name type }
-          }
+    query IssueRelations($id: String!, $after: String) {
+      issue(id: $id) {
+        relations(first: 25, after: $after, includeArchived: true) {
+          nodes { type relatedIssue { id } }
+          pageInfo { hasNextPage endCursor }
         }
       }
     }
     """
-    data = _gql(client, query, {"teamKey": team_key})
-    teams = (data.get("teams") or {}).get("nodes") or []
-    if not teams:
-        return None
-    states = (teams[0].get("states") or {}).get("nodes") or []
-    for st in states:
-        if (st.get("type") or "").strip().lower() == "triage":
-            return st.get("id")
-    for st in states:
-        if (st.get("name") or "").strip().lower() == "triage":
-            return st.get("id")
-    return None
+    targets = {
+        rel["relatedIssue"]["id"]
+        for rel in _paginated_nodes(
+            lambda after: _gql(client, query, {"id": issue_id, "after": after})[
+                "issue"
+            ]["relations"]
+        )
+        if rel["type"] == "duplicate"
+    }
+    if len(targets) > 1:
+        raise ValueError("Multiple Linear duplicate targets")
+    return next(iter(targets), None)
 
 
-def _update_issue_state(
-    client: requests.Session, *, issue_id: str, state_id: str
-) -> bool:
-    mutation = """
-    mutation UpdateIssueState($id: String!, $stateId: String!) {
-      issueUpdate(id: $id, input: { stateId: $stateId }) {
-        success
+def _canonical_chain(client: requests.Session, match: dict) -> list[dict]:
+    issue_id = match["id"]
+    chain = []
+    seen = set()
+    while issue_id not in seen:
+        seen.add(issue_id)
+        issue = _fetch_issue(client, issue_id)
+        if issue is None or issue["id"] != issue_id:
+            return []
+        chain.append(issue)
+        state = _issue_state(issue)
+        if state not in {"duplicate", "canceled"}:
+            return chain
+        # Linear can represent a duplicate as a Canceled state plus a relation.
+        target = _duplicate_target_id(client, issue_id)
+        if target is None:
+            return [] if state == "duplicate" else chain
+        issue_id = target
+    return []
+
+
+def _matched_result(
+    match: dict | None, action: str, *, issue: dict | None = None, filed: bool = False
+) -> FilingResult:
+    issue = issue or match or {}
+    state = issue.get("state")
+    state_name = state.get("name") if isinstance(state, dict) else None
+    return FilingResult(
+        filed=filed,
+        issue_id=issue.get("id"),
+        identifier=issue.get("identifier"),
+        url=issue.get("url"),
+        action=action,
+        state_name=state_name if isinstance(state_name, str) else None,
+        matched_identifier=match.get("identifier") if match else None,
+    )
+
+
+def _stable_linear_id(key: str) -> str:
+    name = uuid.uuid5(uuid.NAMESPACE_URL, f"agentfx:linear:{key}")
+    # Linear accepts caller-supplied UUIDs with v4 bits; the name keeps retries idempotent.
+    return str(uuid.UUID(bytes=name.bytes, version=4))
+
+
+def _read_comments(client: requests.Session, issue_id: str) -> list[dict]:
+    query = """
+    query IssueEvidence($id: String!, $after: String) {
+      issue(id: $id) {
+        comments(first: 50, after: $after, includeArchived: true) {
+          nodes { id body }
+          pageInfo { hasNextPage endCursor }
+        }
       }
     }
     """
-    data = _gql(client, mutation, {"id": issue_id, "stateId": state_id})
-    return bool((data.get("issueUpdate") or {}).get("success"))
+    return _paginated_nodes(
+        lambda after: _gql(client, query, {"id": issue_id, "after": after})["issue"][
+            "comments"
+        ]
+    )
 
 
-def _reopen_closed_issue(
-    client: requests.Session,
-    *,
-    team_key: str,
-    issue: dict,
-    spec: FindingSpec,
-    now: datetime,
+def _cited_evidence_ids(spec: FindingSpec, history: list[str]) -> set[str]:
+    cited = set()
+    for body in history:
+        tokens = set(_EVIDENCE_ID.findall(body))
+        cited.update(tokens)
+        # Older QA tickets cited a run and an entry→exit time range, not a trade ID.
+        for trade_id, (run_id, entry_minute) in spec.legacy_trade_citations.items():
+            if run_id in tokens and re.search(
+                rf"(?<![\w]){re.escape(entry_minute)}(?::00)?Z?\s*(?:→|–|-)\s*\d{{2}}:\d{{2}}",
+                body,
+            ):
+                cited.add(trade_id)
+    return cited
+
+
+def _comment_on_open_issue(
+    client: requests.Session, issue: dict, spec: FindingSpec, *, now: datetime
 ) -> FilingResult:
-    """Move a closed issue back to Triage and append a recurrence comment."""
-    prev_state = (issue.get("state") or {}).get("name") or "Closed"
-    closed_at = _closed_timestamp(issue)
+    if _issue_state(issue) != "open":
+        return _matched_result(issue, "skipped:unresolved_match")
+    if not spec.evidence_items:
+        return _matched_result(issue, "skipped:no_new_evidence")
     try:
-        triage_state_id = _resolve_triage_state_id(client, team_key)
-        if not triage_state_id:
-            logger.error(
-                "linear_client: Triage state not found on team %s; cannot reopen %s",
-                team_key,
-                issue.get("identifier"),
-            )
-            return FilingResult(
-                filed=False,
-                issue_id=issue["id"],
-                identifier=issue["identifier"],
-                url=issue.get("url"),
-                action="skipped:reopen_failed",
-                state_name=prev_state,
-            )
-        moved = _update_issue_state(
-            client, issue_id=issue["id"], state_id=triage_state_id
+        comment_id = _stable_linear_id(
+            f"evidence:{issue['id']}:{now.date().isoformat()}"
         )
-        if not moved:
-            logger.error(
-                "linear_client: issueUpdate failed reopening %s",
-                issue.get("identifier"),
-            )
-            return FilingResult(
-                filed=False,
-                issue_id=issue["id"],
-                identifier=issue["identifier"],
-                url=issue.get("url"),
-                action="skipped:reopen_failed",
-                state_name=prev_state,
-            )
-        comment_body = _render_reopen_comment(
-            spec,
-            closed_state=prev_state,
-            closed_at=closed_at,
-            now=now,
-        )
-        commented = _add_comment(client, issue_id=issue["id"], body=comment_body)
-        if not commented:
-            logger.error(
-                "linear_client: reopen comment failed for %s",
-                issue.get("identifier"),
-            )
-            return FilingResult(
-                filed=False,
-                issue_id=issue["id"],
-                identifier=issue["identifier"],
-                url=issue.get("url"),
-                action="skipped:reopen_failed",
-                state_name=prev_state,
-            )
-        logger.info(
-            "linear_client: reopened closed issue=%s (was %s) to Triage "
-            "(fingerprint=%s)",
-            issue["identifier"],
-            prev_state,
-            spec.fingerprint,
-        )
-        return FilingResult(
-            filed=True,
-            issue_id=issue["id"],
-            identifier=issue["identifier"],
-            url=issue.get("url"),
-            action="reopened",
-            state_name=prev_state,
-        )
+        comments = _read_comments(client, issue["id"])
+        if any(comment["id"] == comment_id for comment in comments):
+            return _matched_result(issue, "skipped:nightly_comment_limit")
+        # Recheck state after comment pagination; an operator may have closed it.
+        fresh = _fetch_issue(client, issue["id"])
+        if fresh is None or fresh["id"] != issue["id"] or _issue_state(fresh) != "open":
+            return _matched_result(fresh or issue, "skipped:unresolved_match")
+        history = [fresh["description"] or "", *(c["body"] for c in comments)]
+        cited = _cited_evidence_ids(spec, history)
+        new_items = tuple(item for item in spec.evidence_items if item.id not in cited)
+        if not new_items:
+            return _matched_result(fresh, "skipped:no_new_evidence")
     except Exception:
         logger.exception(
-            "linear_client: failed to reopen closed issue=%s",
-            issue.get("identifier"),
+            "linear_client: could not verify evidence on %s", issue.get("identifier")
         )
-        return FilingResult(
-            filed=False,
-            issue_id=issue["id"],
-            identifier=issue["identifier"],
-            url=issue.get("url"),
-            action="skipped:reopen_failed",
-            state_name=prev_state,
+        return _matched_result(issue, "skipped:linear_read_failed")
+
+    comment_spec = replace(spec, evidence_items=new_items)
+    if len(new_items) != len(spec.evidence_items):
+        comment_spec = replace(comment_spec, evidence="")
+    try:
+        if _add_comment(
+            client,
+            issue_id=fresh["id"],
+            body=_render_dedupe_comment(comment_spec, now=now),
+            comment_id=comment_id,
+        ):
+            return _matched_result(fresh, "commented", filed=True)
+    except Exception:
+        logger.exception(
+            "linear_client: comment append failed for %s", fresh["identifier"]
         )
+    return _matched_result(fresh, "skipped:dedupe_comment_failed")
 
 
 def _count_files_today(
@@ -782,6 +706,7 @@ def _create_triage_issue(
     team_key: str,
     spec: FindingSpec,
     now: datetime,
+    issue_id: str | None = None,
 ) -> dict | None:
     """Resolve team + label ids, then create a Triage issue. Returns
     the created {id, identifier, url} or None on API failure."""
@@ -801,6 +726,20 @@ def _create_triage_issue(
         logger.error("linear_client: team %r not found", team_key)
         return None
 
+    recurrence_fields = {}
+    if issue_id is not None:
+        query = """
+        query TriageState($teamId: String!) {
+          team(id: $teamId) {
+            states(filter: { type: { eq: "triage" } }) { nodes { id } }
+          }
+        }
+        """
+        states = _gql(client, query, {"teamId": team_id})["team"]["states"]["nodes"]
+        if len(states) != 1:
+            return None
+        recurrence_fields = {"id": issue_id, "stateId": states[0]["id"]}
+
     description = _render_body_with_fingerprint(spec, now=now)
     mutation = """
     mutation CreateTriage($input: IssueCreateInput!) {
@@ -819,6 +758,7 @@ def _create_triage_issue(
                 "title": spec.title[:255],
                 "description": description,
                 "labelIds": label_ids,
+                **recurrence_fields,
                 # Explicit stateId lookup would be nicer but Linear
                 # routes newly-created issues through the team's
                 # triage flow when no stateId is provided AND the
@@ -833,13 +773,19 @@ def _create_triage_issue(
     return created
 
 
-def _add_comment(client: requests.Session, *, issue_id: str, body: str) -> bool:
+def _add_comment(
+    client: requests.Session, *, issue_id: str, body: str, comment_id: str
+) -> bool:
     mutation = """
     mutation AddComment($input: CommentCreateInput!) {
       commentCreate(input: $input) { success }
     }
     """
-    data = _gql(client, mutation, {"input": {"issueId": issue_id, "body": body}})
+    data = _gql(
+        client,
+        mutation,
+        {"input": {"id": comment_id, "issueId": issue_id, "body": body}},
+    )
     return bool((data.get("commentCreate") or {}).get("success"))
 
 
@@ -912,6 +858,7 @@ def _render_body_with_fingerprint(spec: FindingSpec, *, now: datetime) -> str:
         f"*Filed by {spec.source_label} at {ts}.*",
         "",
         f"{_FINGERPRINT_MARKER} `{spec.fingerprint}`",
+        _render_evidence_ids(spec.evidence_items),
     ]
     return "\n".join(sections)
 
@@ -920,33 +867,55 @@ def _render_dedupe_comment(spec: FindingSpec, *, now: datetime) -> str:
     """What we post as a new comment when dedupe matches an existing
     open issue — the fresh evidence, not the whole template again."""
     if spec.evidence is not None:
-        return spec.evidence.strip()
+        return "\n\n".join(
+            text
+            for text in (
+                spec.evidence.strip(),
+                _render_evidence_ids(spec.evidence_items),
+            )
+            if text
+        )
     ts = now.strftime("%Y-%m-%d %H:%M UTC")
-    return (
+    body = (
         f"**{spec.source_label} saw this again at {ts}.**\n\n"
         f"{spec.body.strip()}\n\n"
         f"_(Dedupe fingerprint: `{spec.fingerprint}`)_"
     )
-
-
-def _render_reopen_comment(
-    spec: FindingSpec,
-    *,
-    closed_state: str,
-    closed_at: str,
-    now: datetime,
-) -> str:
-    """Comment posted when a previously closed issue recurs and is
-    reopened to Triage (AFX-149)."""
-    ts = now.strftime("%Y-%m-%d %H:%M UTC")
-    closed_date = closed_at[:10] if len(closed_at) >= 10 else "an earlier date"
-    details = spec.evidence if spec.evidence is not None else spec.body
-    return (
-        f"**This issue has come back** (previously closed as {closed_state} on "
-        f"{closed_date}). Reopened to Triage by {spec.source_label} at {ts}.\n\n"
-        f"{details.strip()}\n\n"
-        f"_(Dedupe fingerprint: `{spec.fingerprint}`)_"
+    return "\n\n".join(
+        text for text in (body, _render_evidence_ids(spec.evidence_items)) if text
     )
+
+
+def _render_evidence_ids(items: tuple[FindingEvidence, ...]) -> str:
+    if not items:
+        return ""
+    return (
+        _EVIDENCE_MARKER
+        + " "
+        + ", ".join(
+            f"`{item.id}`"
+            + (
+                f" ({timestamp.isoformat()})"
+                if (timestamp := _parse_timestamp(item.observed_at))
+                else ""
+            )
+            for item in items
+        )
+    )
+
+
+def _render_recurrence_body(
+    spec: FindingSpec, target: dict, related: list[dict]
+) -> str:
+    def link(issue: dict) -> str:
+        if not issue.get("identifier") or not issue.get("url"):
+            raise ValueError("Missing Linear issue link")
+        return f"[{issue['identifier']}]({issue['url']})"
+
+    header = f"**Recurrence of:** {link(target)}"
+    if related:
+        header += "\n\n**Related earlier tickets:** " + ", ".join(map(link, related))
+    return f"{header}\n\n{spec.body}"
 
 
 def _daily_cap_per_agent() -> int:
@@ -1060,6 +1029,7 @@ def file_followup_findings(
 
 
 __all__ = [
+    "FindingEvidence",
     "FindingSpec",
     "FilingResult",
     "file_finding",

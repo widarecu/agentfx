@@ -32,7 +32,7 @@ def _spec(**overrides) -> linear_client.FindingSpec:
     return linear_client.FindingSpec(**defaults)
 
 
-def _enable(monkeypatch):
+def _enable(monkeypatch, *, stub_closed=True):
     monkeypatch.setattr(linear_client.settings, "AGENT_LINEAR_ENABLED", True)
     monkeypatch.setattr(linear_client.settings, "LINEAR_QA_CLIENT_ID", "qa-id")
     monkeypatch.setattr(linear_client.settings, "LINEAR_QA_CLIENT_SECRET", "qa-secret")
@@ -41,6 +41,10 @@ def _enable(monkeypatch):
     )
     monkeypatch.setattr(linear_client.settings, "AGENT_LINEAR_TEAM_KEY", "AFX")
     monkeypatch.setattr(linear_client.settings, "AGENT_LINEAR_DAILY_CAP_PER_AGENT", 5)
+    if stub_closed:
+        monkeypatch.setattr(
+            linear_client, "_search_closed_by_fingerprint", lambda *_: []
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -74,6 +78,13 @@ class TestShortCircuits:
 
 
 class TestDedupe:
+    def _mock_open_history(self, monkeypatch, existing):
+        existing.update(
+            description="", state={"type": "started", "name": "In Progress"}
+        )
+        monkeypatch.setattr(linear_client, "_read_comments", lambda *_: [])
+        monkeypatch.setattr(linear_client, "_fetch_issue", lambda *_: existing)
+
     def test_existing_open_issue_gets_a_comment(self, monkeypatch):
         _enable(monkeypatch)
         existing = {
@@ -81,6 +92,7 @@ class TestDedupe:
             "identifier": "AFX-99",
             "url": "https://linear.app/agentfx/issue/AFX-99",
         }
+        self._mock_open_history(monkeypatch, existing)
         with (
             patch.object(linear_client, "_build_client", return_value=MagicMock()),
             patch.object(
@@ -89,7 +101,11 @@ class TestDedupe:
             patch.object(linear_client, "_add_comment", return_value=True) as add,
             patch.object(linear_client, "_create_triage_issue") as create,
         ):
-            result = linear_client.file_finding(_spec())
+            result = linear_client.file_finding(
+                _spec(
+                    evidence_items=(linear_client.FindingEvidence("trade_20", None),),
+                )
+            )
         assert result.filed is True
         assert result.action == "commented"
         assert result.identifier == "AFX-99"
@@ -99,6 +115,7 @@ class TestDedupe:
     def test_dedupe_comment_failure_returns_unfiled(self, monkeypatch):
         _enable(monkeypatch)
         existing = {"id": "u", "identifier": "AFX-5", "url": "u"}
+        self._mock_open_history(monkeypatch, existing)
         with (
             patch.object(linear_client, "_build_client", return_value=MagicMock()),
             patch.object(
@@ -107,7 +124,11 @@ class TestDedupe:
             patch.object(linear_client, "_add_comment", return_value=False),
             patch.object(linear_client, "_create_triage_issue") as create,
         ):
-            result = linear_client.file_finding(_spec())
+            result = linear_client.file_finding(
+                _spec(
+                    evidence_items=(linear_client.FindingEvidence("trade_20", None),),
+                )
+            )
         # When the comment path fails, we don't fall through to create — that
         # would file a duplicate issue. Caller sees unfiled + an identifier
         # so it can route the finding back to email if needed.
@@ -118,8 +139,13 @@ class TestDedupe:
     def test_open_match_comments_with_only_the_new_evidence(self, monkeypatch):
         _enable(monkeypatch)
         existing = {"id": "u", "identifier": "AFX-5", "url": "u"}
+        self._mock_open_history(monkeypatch, existing)
         evidence = "Paper run: `run_new`\n\nTwo orders opened for a single signal."
-        spec = _spec(evidence=evidence, body="## Proposed fix\n\nGuard order dispatch.")
+        spec = _spec(
+            evidence=evidence,
+            body="## Proposed fix\n\nGuard order dispatch.",
+            evidence_items=(linear_client.FindingEvidence("trade_new", None),),
+        )
         with (
             patch.object(linear_client, "_build_client"),
             patch.object(
@@ -129,7 +155,11 @@ class TestDedupe:
         ):
             result = linear_client.file_finding(spec)
         assert result.action == "commented"
-        assert add.call_args.kwargs == {"issue_id": "u", "body": evidence}
+        assert add.call_args.kwargs["issue_id"] == "u"
+        assert (
+            add.call_args.kwargs["body"]
+            == f"{evidence}\n\n**Evidence IDs:** `trade_new`"
+        )
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -275,20 +305,6 @@ class TestRendering:
         assert "Saw it again." in rendered
         assert "qa:test:xyz" in rendered
 
-    def test_reopen_comment_uses_new_evidence_and_retains_closure_context(self):
-        evidence = "Paper run: `run_new`\n\nTwo orders opened for a single signal."
-        spec = _spec(evidence=evidence, body="## Proposed fix\n\nGuard order dispatch.")
-        rendered = linear_client._render_reopen_comment(
-            spec,
-            closed_state="Done",
-            closed_at="2026-10-25T10:00:00Z",
-            now=datetime(2026, 10, 26, 10, 0, tzinfo=UTC),
-        )
-        assert "This issue has come back" in rendered
-        assert "previously closed as Done on 2026-10-25" in rendered
-        assert evidence in rendered
-        assert spec.body not in rendered
-
     def test_search_marker_is_substring_of_rendered_body(self):
         """AFX-76 pin: the string `_search_open_by_fingerprint` sends to
         Linear's `description: { contains }` filter MUST be a substring
@@ -411,291 +427,330 @@ class TestGqlErrorSurfacing:
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Closed-issue reopening & Duplicate resolution (AFX-149)
+# Evidence-gated filing (AFX-200)
 # ─────────────────────────────────────────────────────────────────────
 
 
-class TestReopenClosedIssues:
-    """AFX-149: closed issues that recur are reopened to Triage instead
-    of re-filed, and Duplicate tickets resolve to their canonical target."""
+def _issue(identifier, state_type, state_name, **fields):
+    return {
+        "id": identifier,
+        "identifier": identifier,
+        "url": f"https://linear.app/agentfx/issue/{identifier}",
+        "description": "",
+        "state": {"type": state_type, "name": state_name},
+        **fields,
+    }
 
-    def test_open_issue_returns_state_name(self, monkeypatch):
-        _enable(monkeypatch)
-        existing = {
-            "id": "uuid-open",
-            "identifier": "AFX-51",
-            "url": "https://linear.app/agentfx/issue/AFX-51",
-            "state": {"name": "In Progress", "type": "started"},
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=existing
-            ),
-            patch.object(
-                linear_client, "_search_closed_by_fingerprint"
-            ) as search_closed,
-            patch.object(linear_client, "_add_comment", return_value=True),
-            patch.object(linear_client, "_update_issue_state") as update_state,
-        ):
-            result = linear_client.file_finding(_spec())
-        assert result.filed is True
-        assert result.action == "commented"
-        assert result.identifier == "AFX-51"
-        assert result.state_name == "In Progress"
-        # Open match takes precedence — closed search and state updates never run.
-        search_closed.assert_not_called()
-        update_state.assert_not_called()
 
+def _page(nodes, *, cursor=None):
+    return {
+        "nodes": nodes,
+        "pageInfo": {"hasNextPage": cursor is not None, "endCursor": cursor},
+    }
+
+
+class _FindingLinear:
+    def __init__(self):
+        self.open_matches = []
+        self.closed_matches = []
+        self.issues = {}
+        self.comments = {}
+        self.duplicates = {}
+        self.writes = []
+        self.fail_query = None
+
+    def __call__(self, _client, query, variables):
+        if self.fail_query and self.fail_query in query:
+            raise RuntimeError("Linear unavailable")
+        if "query SearchByFingerprint" in query:
+            matches = self.open_matches if "nin:" in query else self.closed_matches
+            return {"issues": _page(matches)}
+        if "query ReadIssue" in query:
+            issue = self.issues.get(variables["id"])
+            return {"issues": {"nodes": [issue] if issue else []}}
+        if "query IssueRelations" in query:
+            target = self.duplicates.get(variables["id"])
+            return {
+                "issue": {
+                    "relations": _page(
+                        [{"type": "duplicate", "relatedIssue": {"id": target}}]
+                        if target
+                        else []
+                    )
+                }
+            }
+        if "query IssueEvidence" in query:
+            comments = self.comments.get(variables["id"], [])
+            if comments and not variables["after"]:
+                return {"issue": {"comments": _page([], cursor="page-two")}}
+            return {"issue": {"comments": _page(comments)}}
+        if "query CountToday" in query:
+            return {"issues": {"nodes": []}}
+        if "query TriageState" in query:
+            return {"team": {"states": {"nodes": [{"id": "triage"}]}}}
+        if "mutation CreateTriage" in query:
+            args = variables["input"]
+            self.writes.append(("issueCreate", args))
+            issue = _issue(
+                "AFX-201", "triage", "Triage", description=args["description"]
+            )
+            issue["id"] = args["id"]
+            self.issues[issue["id"]] = issue
+            return {"issueCreate": {"success": True, "issue": issue}}
+        if "mutation AddComment" in query:
+            args = variables["input"]
+            self.writes.append(("commentCreate", args))
+            self.comments.setdefault(args["issueId"], []).append(args)
+            return {"commentCreate": {"success": True}}
+        self.writes.append(("unexpected", query))
+        raise AssertionError(query)
+
+
+class TestEvidenceGates:
+    @pytest.fixture
+    def linear(self, monkeypatch):
+        _enable(monkeypatch, stub_closed=False)
+        monkeypatch.setattr(
+            linear_client.linear_agent_api, "get_app_token", lambda: ("pe-token", "")
+        )
+        linear = _FindingLinear()
+        monkeypatch.setattr(linear_client, "_gql", linear)
+        monkeypatch.setattr(
+            linear_client, "_resolve_team_and_labels", lambda *_, **__: ("team", [])
+        )
+        return linear
+
+    @pytest.mark.parametrize("actor", ["qa", "pe"])
     @pytest.mark.parametrize(
-        "state_name,state_type,closed_field",
+        "state_type,state_name,expected",
         [
-            ("Done", "completed", "completedAt"),
-            ("Canceled", "canceled", "canceledAt"),
+            ("completed", "Done", "skipped:explained"),
+            ("canceled", "Canceled", "skipped:declined"),
+            ("canceled", "Duplicate", "skipped:unresolved_match"),
+            (None, "Unknown", "skipped:unresolved_match"),
         ],
     )
-    def test_closed_done_or_canceled_reopens_to_triage_with_comment(
-        self, monkeypatch, state_name, state_type, closed_field
+    def test_closed_match_is_never_changed(
+        self, linear, actor, state_type, state_name, expected
     ):
-        _enable(monkeypatch)
-        # Even when daily cap is 0, reopens must still proceed.
-        monkeypatch.setattr(
-            linear_client.settings, "AGENT_LINEAR_DAILY_CAP_PER_AGENT", 0
+        old = _issue(
+            "AFX-115", state_type, state_name, completedAt="2026-11-28T00:00:00Z"
         )
-        closed_issue = {
-            "id": "uuid-closed",
-            "identifier": "AFX-88",
-            "url": "https://linear.app/agentfx/issue/AFX-88",
-            closed_field: "2026-11-20T14:30:00.000Z",
-            "state": {"name": state_name, "type": state_type},
-            "relations": {"nodes": []},
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=None
-            ),
-            patch.object(
-                linear_client,
-                "_search_closed_by_fingerprint",
-                return_value=[closed_issue],
-            ),
-            patch.object(
-                linear_client, "_resolve_triage_state_id", return_value="state-triage"
-            ),
-            patch.object(
-                linear_client, "_update_issue_state", return_value=True
-            ) as update_state,
-            patch.object(
-                linear_client, "_add_comment", return_value=True
-            ) as add_comment,
-            patch.object(linear_client, "_create_triage_issue") as create,
-        ):
-            result = linear_client.file_finding(
-                _spec(), now=datetime(2026, 11, 25, 12, 0, tzinfo=UTC)
+        linear.closed_matches.append(old)
+        linear.issues[old["id"]] = old
+        evidence = (
+            linear_client.FindingEvidence("trade_20", "2026-11-20T00:00:00Z"),
+            linear_client.FindingEvidence("trade_25", "2026-11-25T00:00:00Z"),
+            linear_client.FindingEvidence("trade_equal", "2026-11-28T01:00:00+01:00"),
+            linear_client.FindingEvidence("old_genome", None),
+        )
+
+        result = linear_client.file_finding(_spec(evidence_items=evidence), actor=actor)
+
+        assert result.action == expected
+        assert result.matched_identifier == "AFX-115"
+        assert result.evidence_items == evidence
+        assert linear.writes == []
+
+    @pytest.mark.parametrize("via_duplicate", [False, True])
+    def test_recurrence_is_new_linked_triage_once(self, linear, via_duplicate):
+        canonical = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-28T00:00:00Z"
+        )
+        oldest = _issue(
+            "AFX-42", "completed", "Done", completedAt="2026-11-19T00:00:00Z"
+        )
+        duplicate = _issue("AFX-49", "canceled", "Duplicate")
+        earlier_duplicate = _issue("AFX-52", "canceled", "Canceled")
+        linear.issues.update(
+            {
+                issue["id"]: issue
+                for issue in (canonical, oldest, duplicate, earlier_duplicate)
+            }
+        )
+        if via_duplicate:
+            linear.duplicates = {"AFX-49": "AFX-52", "AFX-52": "AFX-115"}
+            linear.closed_matches = [duplicate]
+            other = earlier_duplicate
+        else:
+            linear.closed_matches = [oldest, canonical]
+            other = oldest
+        spec = _spec(
+            evidence_items=(
+                linear_client.FindingEvidence("trade_new", "2026-11-28T00:00:01Z"),
             )
-        assert result.filed is True
-        assert result.action == "reopened"
-        assert result.identifier == "AFX-88"
-        assert result.url == "https://linear.app/agentfx/issue/AFX-88"
-        assert result.state_name == state_name
-        update_state.assert_called_once()
-        assert update_state.call_args.kwargs["issue_id"] == "uuid-closed"
-        assert update_state.call_args.kwargs["state_id"] == "state-triage"
-        add_comment.assert_called_once()
-        comment_body = add_comment.call_args.kwargs["body"]
-        assert "come back" in comment_body.lower()
-        assert "2026-11-20" in comment_body
-        assert "Some details." in comment_body
-        create.assert_not_called()
+        )
 
-    def test_prefers_done_over_canceled_and_most_recent_within_tier(self, monkeypatch):
-        _enable(monkeypatch)
-        canceled_newer = {
-            "id": "uuid-can",
-            "identifier": "AFX-75",
-            "url": "https://linear.app/agentfx/issue/AFX-75",
-            "canceledAt": "2026-11-24T00:00:00Z",
-            "state": {"name": "Canceled", "type": "canceled"},
-            "relations": {"nodes": []},
-        }
-        done_older = {
-            "id": "uuid-done-1",
-            "identifier": "AFX-58",
-            "url": "https://linear.app/agentfx/issue/AFX-58",
-            "completedAt": "2026-11-10T00:00:00Z",
-            "state": {"name": "Done", "type": "completed"},
-            "relations": {"nodes": []},
-        }
-        done_newer = {
-            "id": "uuid-done-2",
-            "identifier": "AFX-60",
-            "url": "https://linear.app/agentfx/issue/AFX-60",
-            "completedAt": "2026-11-22T00:00:00Z",
-            "state": {"name": "Done", "type": "completed"},
-            "relations": {"nodes": []},
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=None
-            ),
-            patch.object(
-                linear_client,
-                "_search_closed_by_fingerprint",
-                return_value=[canceled_newer, done_older, done_newer],
-            ),
-            patch.object(
-                linear_client, "_resolve_triage_state_id", return_value="state-triage"
-            ),
-            patch.object(
-                linear_client, "_update_issue_state", return_value=True
-            ) as update_state,
-            patch.object(linear_client, "_add_comment", return_value=True),
-        ):
-            result = linear_client.file_finding(_spec())
-        assert result.filed is True
-        assert result.action == "reopened"
-        assert result.identifier == "AFX-60"
-        assert update_state.call_args.kwargs["issue_id"] == "uuid-done-2"
+        result = linear_client.file_finding(spec)
+        again = linear_client.file_finding(spec)
+        assert result.action == "created"
+        assert result.identifier == "AFX-201"
+        assert result.matched_identifier == "AFX-115"
+        assert again.action == "skipped:recurrence_exists"
+        assert [name for name, _ in linear.writes] == ["issueCreate"]
+        args = linear.writes[0][1]
+        assert args["stateId"] == "triage"
+        assert (
+            f"**Recurrence of:** [{canonical['identifier']}]({canonical['url']})"
+            in args["description"]
+        )
+        assert f"[{other['identifier']}]({other['url']})" in args["description"]
+        assert "trade_new" in args["description"]
 
-    def test_duplicate_with_open_target_comments_on_target(self, monkeypatch):
-        _enable(monkeypatch)
-        dup_issue = {
-            "id": "uuid-dup",
-            "identifier": "AFX-90",
-            "url": "https://linear.app/agentfx/issue/AFX-90",
-            "canceledAt": "2026-11-21T00:00:00Z",
-            "state": {"name": "Duplicate", "type": "duplicate"},
-            "relations": {
-                "nodes": [
-                    {
-                        "type": "duplicate",
-                        "relatedIssue": {
-                            "id": "uuid-canon",
-                            "identifier": "AFX-49",
-                            "url": "https://linear.app/agentfx/issue/AFX-49",
-                            "state": {"name": "In Progress", "type": "started"},
-                        },
-                    }
-                ]
-            },
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=None
+        # Re-closing the original case must not fork a second recurrence.
+        canonical["completedAt"] = "2026-11-29T00:00:00Z"
+        later = _spec(
+            evidence_items=(
+                linear_client.FindingEvidence("trade_later", "2026-11-30T00:00:00Z"),
             ),
-            patch.object(
-                linear_client,
-                "_search_closed_by_fingerprint",
-                return_value=[dup_issue],
-            ),
-            patch.object(
-                linear_client, "_add_comment", return_value=True
-            ) as add_comment,
-            patch.object(linear_client, "_update_issue_state") as update_state,
-            patch.object(linear_client, "_create_triage_issue") as create,
-        ):
-            result = linear_client.file_finding(_spec())
-        assert result.filed is True
-        assert result.action == "commented"
-        assert result.identifier == "AFX-49"
-        assert result.state_name == "In Progress"
-        add_comment.assert_called_once()
-        assert add_comment.call_args.kwargs["issue_id"] == "uuid-canon"
-        update_state.assert_not_called()
-        create.assert_not_called()
+        )
+        assert linear_client.file_finding(later).action == "skipped:recurrence_exists"
+        assert len(linear.writes) == 1
 
-    def test_duplicate_with_closed_target_reopens_target_not_duplicate(
-        self, monkeypatch
+        first_recurrence = linear.issues[args["id"]]
+        first_recurrence.update(
+            state={"type": "completed", "name": "Done"},
+            completedAt="2026-11-29T12:00:00Z",
+        )
+        next_result = linear_client.file_finding(later)
+        assert next_result.action == "created"
+        assert next_result.matched_identifier == "AFX-201"
+        assert [name for name, _ in linear.writes] == ["issueCreate", "issueCreate"]
+        assert "**Recurrence of:** [AFX-201]" in linear.writes[1][1]["description"]
+
+    @pytest.mark.parametrize("target", ["missing", "AFX-49"])
+    def test_broken_duplicate_link_cannot_file(self, linear, target):
+        duplicate = _issue("AFX-49", "canceled", "Duplicate")
+        linear.closed_matches = [duplicate]
+        linear.issues["AFX-49"] = duplicate
+        linear.duplicates["AFX-49"] = target
+        result = linear_client.file_finding(_spec())
+        assert result.action == "skipped:unresolved_match"
+        assert not linear.writes
+
+    def test_declined_match_is_never_filed_even_with_new_evidence(self, linear):
+        declined = _issue(
+            "AFX-52", "canceled", "Canceled", canceledAt="2026-11-28T00:00:00Z"
+        )
+        linear.closed_matches = [declined]
+        linear.issues["AFX-52"] = declined
+        new = linear_client.FindingEvidence("trade_new", "2026-11-30T00:00:00Z")
+        result = linear_client.file_finding(_spec(evidence_items=(new,)))
+        assert result.action == "skipped:declined"
+        assert not linear.writes
+
+    def test_open_issue_never_repeats_evidence_and_comments_once_per_utc_day(
+        self, linear
     ):
-        _enable(monkeypatch)
-        dup_issue = {
-            "id": "uuid-dup",
-            "identifier": "AFX-91",
-            "url": "https://linear.app/agentfx/issue/AFX-91",
-            "canceledAt": "2026-11-21T00:00:00Z",
-            "state": {"name": "Duplicate", "type": "duplicate"},
-            "relations": {
-                "nodes": [
-                    {
-                        "type": "duplicate",
-                        "relatedIssue": {
-                            "id": "uuid-canon",
-                            "identifier": "AFX-50",
-                            "url": "https://linear.app/agentfx/issue/AFX-50",
-                            "completedAt": "2026-11-18T00:00:00Z",
-                            "state": {"name": "Done", "type": "completed"},
-                        },
-                    }
-                ]
-            },
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=None
+        issue = _issue(
+            "AFX-51", "started", "In Progress", description="Cited: trade_20"
+        )
+        linear.open_matches = [issue]
+        linear.issues["AFX-51"] = issue
+        linear.comments["AFX-51"] = [{"id": "comment", "body": "Cited: trade_25"}]
+        now = datetime(2026, 11, 30, tzinfo=UTC)
+        old_ids = (
+            linear_client.FindingEvidence("trade_20", None),
+            linear_client.FindingEvidence("trade_25", None),
+        )
+        spec = _spec(evidence_items=old_ids)
+        assert (
+            linear_client.file_finding(spec, now=now).action
+            == "skipped:no_new_evidence"
+        )
+        assert linear.writes == []
+        result = linear_client.file_finding(
+            _spec(
+                evidence_items=(
+                    *old_ids,
+                    linear_client.FindingEvidence("trade_251", None),
+                ),
+                evidence="old trade_25 narrative",
             ),
-            patch.object(
-                linear_client,
-                "_search_closed_by_fingerprint",
-                return_value=[dup_issue],
-            ),
-            patch.object(
-                linear_client, "_resolve_triage_state_id", return_value="state-triage"
-            ),
-            patch.object(
-                linear_client, "_update_issue_state", return_value=True
-            ) as update_state,
-            patch.object(
-                linear_client, "_add_comment", return_value=True
-            ) as add_comment,
-            patch.object(linear_client, "_create_triage_issue") as create,
-        ):
-            result = linear_client.file_finding(_spec())
-        assert result.filed is True
-        assert result.action == "reopened"
-        assert result.identifier == "AFX-50"
-        assert result.state_name == "Done"
-        assert update_state.call_args.kwargs["issue_id"] == "uuid-canon"
-        assert add_comment.call_args.kwargs["issue_id"] == "uuid-canon"
-        create.assert_not_called()
+            now=now,
+        )
+        assert result.action == "commented"
+        assert result.state_name == "In Progress"
+        name, args = linear.writes[0]
+        assert name == "commentCreate"
+        assert args["body"] == "**Evidence IDs:** `trade_251`"
+        assert (
+            linear_client.file_finding(
+                _spec(
+                    evidence_items=(
+                        linear_client.FindingEvidence("trade_other", None),
+                    ),
+                ),
+                now=now,
+            ).action
+            == "skipped:nightly_comment_limit"
+        )
+        assert len(linear.writes) == 1
 
-    def test_reopen_failure_does_not_create_duplicate(self, monkeypatch):
-        _enable(monkeypatch)
-        closed_issue = {
-            "id": "uuid-closed",
-            "identifier": "AFX-88",
-            "url": "https://linear.app/agentfx/issue/AFX-88",
-            "completedAt": "2026-11-20T00:00:00Z",
-            "state": {"name": "Done", "type": "completed"},
-            "relations": {"nodes": []},
-        }
-        with (
-            patch.object(linear_client, "_build_client", return_value=MagicMock()),
-            patch.object(
-                linear_client, "_search_open_by_fingerprint", return_value=None
+    def test_duplicate_target_open_gets_evidence_only_if_new(self, linear):
+        issue = _issue("AFX-51", "started", "In Progress")
+        duplicate = _issue("AFX-52", "canceled", "Duplicate")
+        linear.closed_matches = [duplicate]
+        linear.issues = {"AFX-51": issue, "AFX-52": duplicate}
+        linear.duplicates = {"AFX-52": "AFX-51"}
+        evidence = linear_client.FindingEvidence("trade_new", None)
+        result = linear_client.file_finding(_spec(evidence_items=(evidence,)))
+        assert result.action == "commented"
+        assert result.matched_identifier == "AFX-51"
+        assert linear.writes[0][1]["issueId"] == "AFX-51"
+
+    def test_legacy_trade_ranges_count_as_citations_only_for_the_same_run(self, linear):
+        issue = _issue("AFX-51", "started", "In Progress")
+        linear.open_matches = [issue]
+        linear.issues["AFX-51"] = issue
+        linear.comments["AFX-51"] = [
+            {
+                "id": "legacy-comment",
+                "body": "Paper run: `run_older`\n\nStop exits at "
+                "2026-11-20T13:00-18:30 UTC and 2026-11-25T03:30→08:30Z.",
+            },
+        ]
+        spec = _spec(
+            evidence_items=(
+                linear_client.FindingEvidence("trade_20", "2026-11-20T13:00:00Z"),
+                linear_client.FindingEvidence("trade_25", "2026-11-25T03:30:00Z"),
             ),
-            patch.object(
-                linear_client,
-                "_search_closed_by_fingerprint",
-                return_value=[closed_issue],
-            ),
-            patch.object(
-                linear_client, "_resolve_triage_state_id", return_value="state-triage"
-            ),
-            patch.object(linear_client, "_update_issue_state", return_value=False),
-            patch.object(linear_client, "_create_triage_issue") as create,
-        ):
-            result = linear_client.file_finding(_spec())
-        assert result.filed is False
-        assert result.action == "skipped:reopen_failed"
-        create.assert_not_called()
+            legacy_trade_citations={
+                "trade_20": ("run_older", "2026-11-20T13:00"),
+                "trade_25": ("run_older", "2026-11-25T03:30"),
+            },
+        )
+        assert linear_client.file_finding(spec).action == "skipped:no_new_evidence"
+        assert not linear.writes
+        spec.legacy_trade_citations["trade_25"] = ("run_new", "2026-11-25T03:30")
+        assert linear_client.file_finding(spec).action == "commented"
+        assert "trade_25" in linear.writes[0][1]["body"]
+        assert "trade_20" not in linear.writes[0][1]["body"]
+
+    def test_open_issue_that_closes_during_history_read_is_not_commented(self, linear):
+        issue = _issue("AFX-51", "started", "In Progress")
+        linear.open_matches = [issue]
+        linear.issues["AFX-51"] = _issue("AFX-51", "completed", "Done")
+        result = linear_client.file_finding(
+            _spec(evidence_items=(linear_client.FindingEvidence("trade_25", None),))
+        )
+        assert result.action == "skipped:unresolved_match"
+        assert not linear.writes
+
+    @pytest.mark.parametrize("query", ["SearchByFingerprint", "IssueEvidence"])
+    def test_linear_read_failure_does_not_file(self, linear, query):
+        issue = _issue("AFX-51", "started", "In Progress")
+        linear.open_matches = [issue]
+        linear.fail_query = query
+        result = linear_client.file_finding(
+            _spec(evidence_items=(linear_client.FindingEvidence("trade_25", None),))
+        )
+        assert result.action == "skipped:linear_read_failed"
+        assert not linear.writes
 
 
 # ─────────────────────────────────────────────────────────────────────
-# Identity: file as the AgentFX QA app (AFX-174)
+# QA identity / OAuth token behavior
 # ─────────────────────────────────────────────────────────────────────
 
 

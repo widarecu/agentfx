@@ -10,7 +10,7 @@ Tests focus on:
 from __future__ import annotations
 
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -69,6 +69,40 @@ class TestFallbackReport:
         # Fallback never fabricates classifications or work orders.
         assert report.classifications == []
         assert report.work_orders == []
+
+
+def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
+    from agentfx.api.models.evolution import StrategyGenome, ValidationFold
+    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+
+    entered = datetime(2026, 11, 20, tzinfo=UTC)
+    validated = datetime(2026, 11, 19, tzinfo=UTC)
+    db = MagicMock()
+    run = Run(id="r1", strategy_genome_id="genome_1")
+    genome = StrategyGenome(id="genome_1")
+    db.get.side_effect = lambda model, _id: {Run: run, StrategyGenome: genome}[model]
+    trade = Trade(id="trade_1", entry_timestamp=entered)
+    fold = ValidationFold(genome_id="genome_1", created_at=validated)
+    queries = {
+        model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
+    }
+    queries[
+        Trade
+    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
+        trade
+    ]
+    queries[
+        PaperEquitySnapshot
+    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
+    queries[ValidationFold].filter.return_value.all.return_value = [fold]
+    db.query.side_effect = queries.__getitem__
+
+    snapshot = qa._snapshot_run(db, run_id="r1")
+
+    assert snapshot["trades_recent"][0]["id"] == "trade_1"
+    assert snapshot["trades_recent"][0]["entry_time"] == entered.isoformat()
+    assert snapshot["genome"]["id"] == "genome_1"
+    assert snapshot["genome"]["validation_time"] == validated.isoformat()
 
 
 class TestTechHealthKeys:
@@ -841,6 +875,7 @@ class TestDivergenceReportTicketWiring:
         work_orders,
         filing_return=None,
         filing_side_effect=None,
+        snapshot=None,
     ):
         from agentfx.agents.fleet.llm import LLMCallResult
 
@@ -866,7 +901,9 @@ class TestDivergenceReportTicketWiring:
             else {"return_value": filing_return}
         )
         with (
-            patch.object(qa, "_snapshot_run", return_value={"run_id": "run_1"}),
+            patch.object(
+                qa, "_snapshot_run", return_value=snapshot or {"run_id": "run_1"}
+            ),
             patch.object(qa, "_call_sonnet", return_value=llm_result),
             patch.object(qa, "record_decision") as rec_dec,
             patch("agentfx.integrations.linear_client.file_finding", **file_kwargs),
@@ -876,6 +913,65 @@ class TestDivergenceReportTicketWiring:
 
         saved_md = (tmp_path / "paper_divergence" / "run_1_2026-11-25.md").read_text()
         return rec_dec, db, send_msg, saved_md
+
+    def test_declined_observation_and_verified_evidence_are_kept_in_decision_log(
+        self, tmp_path, monkeypatch
+    ):
+        from agentfx.integrations.linear_client import FilingResult
+
+        old = "2026-11-20T00:00:00+00:00"
+        work_order = qa.QAWorkOrder(
+            title="Check execution timing",
+            observation="The same trades still appear in the run report.",
+            evidence_ids=["trade_20", "not_in_snapshot", "genome_1", "trade_20"],
+        )
+
+        def declined(spec):
+            assert spec.evidence_items == (
+                qa.FindingEvidence("trade_20", old),
+                qa.FindingEvidence("genome_1", None),
+            )
+            return FilingResult(
+                filed=False,
+                identifier="AFX-52",
+                matched_identifier="AFX-52",
+                url="https://linear.app/agentfx/issue/AFX-52",
+                action="skipped:declined",
+                evidence_items=spec.evidence_items,
+            )
+
+        record, db, email, _ = self._run_divergence(
+            tmp_path,
+            monkeypatch,
+            work_orders=[work_order],
+            filing_side_effect=declined,
+            snapshot={
+                "run_id": "run_1",
+                "trades_recent": [
+                    {"id": "trade_20", "entry_time": old},
+                    {"id": "uncited_trade", "entry_time": "2026-11-25T01:00:00Z"},
+                ],
+                "genome": {"id": "genome_1", "validation_time": None},
+            },
+        )
+        decision = record.call_args.args[1]
+        assert (
+            decision.outputs["report"]["work_orders"][0]["observation"]
+            == work_order.observation
+        )
+        [finding] = decision.outputs["findings"]
+        assert finding["matched_identifier"] == "AFX-52"
+        assert finding["action"] == "skipped:declined"
+        assert finding["filed"] is False
+        assert finding["evidence_items"] == (
+            {"id": "trade_20", "observed_at": old},
+            {"id": "genome_1", "observed_at": None},
+        )
+        db.commit.assert_called_once()
+        email.assert_called_once()
+        body = email.call_args.kwargs["body"]
+        assert "Not filed: finding matches a declined ticket" in body
+        assert "[AFX-52](https://linear.app/agentfx/issue/AFX-52)" in body
 
     def test_new_ticket_appears_in_email_html_plaintext_and_saved_file(
         self, tmp_path, monkeypatch
@@ -1233,6 +1329,7 @@ class TestTechHealthLinearFiling:
             first_seen="2026-11-24T01:00:00Z",
             component="agentfx.agents.fleet.pe_workspace",
             sample_log="pe_workspace: HTTP 403",
+            evidence_ids=["log_day_1"],
         )
         day2 = qa.TechnicalAnomaly(
             category="external_api",
@@ -1242,6 +1339,7 @@ class TestTechHealthLinearFiling:
             first_seen="2026-11-25T01:00:00Z",
             component="pe_workspace",
             sample_log="pe_workspace: 403 Forbidden",
+            evidence_ids=["log_day_2"],
         )
         assert qa._tech_anomaly_fingerprint(day1) == qa._tech_anomaly_fingerprint(day2)
 
@@ -1268,11 +1366,14 @@ class TestTechHealthLinearFiling:
                 "identifier": f"AFX-{200 + created_count}",
                 "url": f"https://linear.app/agentfx/issue/AFX-{200 + created_count}",
                 "state": {"name": "Triage", "type": "triage"},
+                "description": linear_client._render_body_with_fingerprint(
+                    spec, now=now
+                ),
             }
             stored_open[spec.fingerprint] = issue
             return issue
 
-        def fake_comment(_client, *, issue_id, body):
+        def fake_comment(_client, *, issue_id, body, comment_id):
             comments.append((issue_id, body))
             return True
 
@@ -1291,14 +1392,28 @@ class TestTechHealthLinearFiling:
                 linear_client, "_create_triage_issue", side_effect=fake_create
             ),
             patch.object(linear_client, "_add_comment", side_effect=fake_comment),
+            patch.object(linear_client, "_read_comments", return_value=[]),
+            patch.object(
+                linear_client,
+                "_fetch_issue",
+                side_effect=lambda _, id_: next(
+                    issue for issue in stored_open.values() if issue["id"] == id_
+                ),
+            ),
         ):
             r1 = qa._file_tech_anomalies_to_linear(
                 report=qa.TechnicalHealthReport(anomalies=[day1]),
-                snapshot=self._snapshot(),
+                snapshot={
+                    **self._snapshot(),
+                    "records": [{"id": "log_day_1", "ts": day1.first_seen}],
+                },
             )
             r2 = qa._file_tech_anomalies_to_linear(
                 report=qa.TechnicalHealthReport(anomalies=[day2]),
-                snapshot=self._snapshot(),
+                snapshot={
+                    **self._snapshot(),
+                    "records": [{"id": "log_day_2", "ts": day2.first_seen}],
+                },
             )
 
         assert created_count == 1
