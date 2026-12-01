@@ -325,12 +325,45 @@ class TestKeylessRequest:
 def test_request_workflow_runs_main_code_with_least_privilege():
     wf = yaml.safe_load((_REPO / ".github/workflows/afx-request.yml").read_text())
     on = wf.get("on") or wf[True]
-    assert on == {"push": {"branches": ["afx-request/**"]}}
+    assert on == {
+        "workflow_run": {
+            "workflows": ["AFX request relay"],
+            "types": ["completed"],
+            "branches": ["afx-request/**"],
+        }
+    }
     assert wf["permissions"] == {}
     job = wf["jobs"]["run"]
+    assert job["environment"] == "pipeline"
+    assert job["if"].split(" && ") == [
+        "github.event.workflow_run.conclusion == 'success'",
+        "github.event.workflow_run.event == 'push'",
+        "github.event.workflow_run.path == '.github/workflows/afx-request-relay.yml'",
+        "github.event.workflow_run.head_repository.full_name == github.repository",
+        "startsWith(github.event.workflow_run.head_branch, 'afx-request/')",
+    ]
     assert job["permissions"] == {"contents": "write", "statuses": "write"}
     checkout, run = job["steps"]
     assert checkout["with"]["ref"] == "main"
     assert checkout["with"]["persist-credentials"] is False
     assert run["run"] == "python3 scripts/afx.py request run"
     assert "${{" not in run["run"]  # untrusted values reach the shell via env only
+    assert run["env"]["REQUEST_SHA"] == "${{ github.event.workflow_run.head_sha }}"
+    assert run["env"]["REQUEST_REF"] == (
+        "refs/heads/${{ github.event.workflow_run.head_branch }}"
+    )
+    assert run["env"]["REQUEST_MESSAGE"] == (
+        "${{ github.event.workflow_run.head_commit.message }}"
+    )
+
+
+def test_request_relay_only_signals_completion():
+    wf = yaml.safe_load((_REPO / ".github/workflows/afx-request-relay.yml").read_text())
+    assert wf["name"] == "AFX request relay"
+    assert (wf.get("on") or wf[True]) == {"push": {"branches": ["afx-request/**"]}}
+    assert wf["permissions"] == {}
+    job = wf["jobs"]["relay"]
+    assert "permissions" not in job
+    assert "environment" not in job
+    assert job["if"] == "github.event.deleted == false"
+    assert job["steps"] == [{"run": "echo 'Handing off to AFX request on main.'"}]

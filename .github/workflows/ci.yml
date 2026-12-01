@@ -168,10 +168,6 @@ jobs:
         run: ENVIRONMENT=test PYTHONPATH=src pytest tests/integration/ -v -m "integration and not slow" --no-cov
         env:
           DATABASE_URL: postgresql://test_user:test_password@localhost:5432/agentfx_test
-          # Reviewed code only (pushes to `main`); on PRs the real-OANDA
-          # tests skip themselves without a key (AFX-125).
-          OANDA_API_KEY: ${{ github.event_name == 'push' && secrets.OANDA_API_KEY || '' }}
-          OANDA_ACCOUNT_ID: ${{ github.event_name == 'push' && secrets.OANDA_ACCOUNT_ID || '' }}
 
   # ---------------------------------------------------------------------------
   # AFX-55 UI testing bar: a PR touching the Settings page surface must add
@@ -295,15 +291,10 @@ jobs:
             echo "ENVIRONMENT=test"
             echo "SECRET_KEY=ci-e2e-secret-key"
             echo "OANDA_ENV=practice"
-            echo "OANDA_API_KEY=${OANDA_API_KEY}"
-            echo "OANDA_ACCOUNT_ID=${OANDA_ACCOUNT_ID}"
+            echo "OANDA_API_KEY="
+            echo "OANDA_ACCOUNT_ID="
             echo "INGESTION_ENABLED=false"
           } >> .env.test
-        # The practice key only reaches reviewed code: pushes to `main`.
-        # PR runs (unreviewed agent code) get an empty key (AFX-125).
-        env:
-          OANDA_API_KEY: ${{ github.event_name == 'push' && secrets.OANDA_API_KEY || '' }}
-          OANDA_ACCOUNT_ID: ${{ github.event_name == 'push' && secrets.OANDA_ACCOUNT_ID || '' }}
 
       - name: Run E2E (Docker test profile)
         run: make e2e

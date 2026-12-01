@@ -64,6 +64,7 @@ concurrency:
 jobs:
   policy:
     name: Evaluate PR policy
+    environment: pipeline
     if: >-
       github.event_name == 'pull_request_target'
       || github.event_name == 'push'

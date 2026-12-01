@@ -405,7 +405,7 @@ def jobs():
 
 def test_sync_job_runs_after_every_deploy_outcome(jobs):
     sync = jobs["deploy-sync"]
-    assert sync["if"] == "always()"
+    assert sync["if"] == "always() && github.ref == 'refs/heads/main'"
     assert {"plan", "summary", "deploy-sync-record"} <= set(sync["needs"])
     run = " ".join(s.get("run", "") for s in sync["steps"])
     assert "scripts/afx.py deploy-sync run" in run

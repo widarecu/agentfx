@@ -11,6 +11,7 @@ after the cutover (AFX-125).
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -315,8 +316,7 @@ class TestCutover:
         for name, job in ci["jobs"].items():
             for step in job.get("steps", []):
                 for key, value in (step.get("env") or {}).items():
-                    if "secrets.OANDA" in str(value):
-                        assert "github.event_name == 'push' &&" in value, (name, key)
+                    assert "secrets.OANDA" not in str(value), (name, key)
         assert _triggers(ci)["push"]["branches"] == ["main"]
 
     def test_money_path_code_needs_wilson(self):
@@ -415,7 +415,7 @@ class TestPrPolicyWorkflow:
             "statuses": "write",
             "checks": "read",
         }
-        assert "environment" not in policy["jobs"]["policy"]
+        assert policy["jobs"]["policy"]["environment"] == "pipeline"
 
     def test_auto_merge_uses_fleet_bot_token(self, policy):
         job = policy["jobs"]["auto-merge"]
@@ -523,7 +523,9 @@ def test_components_deploy_only_when_needed_and_independently():
         ("deploy-frontend", "frontend"),
     ):
         assert _deploy_needs(job) == ["plan"]
-        assert _deploy_jobs()[job]["if"] == f"needs.plan.outputs.{component} == 'true'"
+        assert _deploy_jobs()[job]["if"] == (
+            f"github.ref == 'refs/heads/main' && needs.plan.outputs.{component} == 'true'"
+        )
         assert f'guard --sha "$TARGET_SHA" --component {component}' in _deploy_runs(job)
     assert "railway_deploy.py" in _deploy_runs("deploy-backend")
     assert "vercel deploy --prod" in _deploy_runs("deploy-frontend")
@@ -705,3 +707,128 @@ class TestPipelineLinearIdentity:
                 env.get("LINEAR_PIPELINE_CLIENT_SECRET")
                 == "${{ secrets.LINEAR_PIPELINE_CLIENT_SECRET }}"
             ), label
+
+
+_SECRET_ENVIRONMENTS = {
+    "FLEET_BOT_PRIVATE_KEY": "fleet-bot",
+    "LINEAR_API_KEY": "pipeline",
+    "LINEAR_PIPELINE_CLIENT_ID": "pipeline",
+    "LINEAR_PIPELINE_CLIENT_SECRET": "pipeline",
+    "RAILWAY_BACKEND_URL": "production",
+    "RAILWAY_TOKEN": "production",
+    "VERCEL_ORG_ID": "production",
+    "VERCEL_PROJECT_ID": "production",
+    "VERCEL_TOKEN": "production",
+}
+_EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}", re.DOTALL)
+_SECRET_ACCESS = re.compile(
+    r"\bsecrets\b(?:\s*\.\s*(\w+)|\s*\[\s*'(\w+)'\s*\])?", re.IGNORECASE
+)
+_MAIN_ONLY_IF = "github.ref == 'refs/heads/main'"
+
+
+def _secret_references(value):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _secret_references(key)
+            if key == "if" and isinstance(child, str) and "${{" not in child:
+                child = "${{ " + child + " }}"
+            yield from _secret_references(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _secret_references(child)
+    elif isinstance(value, str):
+        for expression in _EXPRESSION.findall(value):
+            for dot, bracket in _SECRET_ACCESS.findall(expression):
+                yield (dot or bracket).upper()
+
+
+def _job_runs_from_main(events, job):
+    if not isinstance(events, dict):
+        return False
+    for event, config in events.items():
+        if event in ("push", "pull_request_target"):
+            if not isinstance(config, dict) or config.get("branches") != ["main"]:
+                return False
+        elif event == "workflow_dispatch":
+            condition = job.get("if", "")
+            if "||" in condition or _MAIN_ONLY_IF not in condition.split(" && "):
+                return False
+        elif event not in ("workflow_run", "schedule"):
+            return False
+    return bool(events)
+
+
+def _unprotected_secret_reads(workflow):
+    outside_jobs = {key: val for key, val in workflow.items() if key != "jobs"}
+    for secret in _secret_references(outside_jobs):
+        yield f"workflow: {secret or 'bulk or dynamic secrets'} outside a job"
+
+    for name, job in workflow.get("jobs", {}).items():
+        if job.get("secrets") == "inherit":
+            yield f"{name}: inherited secrets"
+        environment = job.get("environment")
+        if isinstance(environment, dict):
+            environment = environment.get("name")
+        for secret in sorted(set(_secret_references(job))):
+            expected = _SECRET_ENVIRONMENTS.get(secret)
+            if not expected:
+                yield f"{name}: unmapped {secret or 'bulk or dynamic secrets'}"
+            elif environment != expected:
+                yield f"{name}: {secret} requires {expected}"
+            elif not _job_runs_from_main(_triggers(workflow), job):
+                yield f"{name}: {environment} requires a main ref"
+
+
+class TestSecretsOnlyFromMain:
+    @pytest.mark.parametrize(
+        "path",
+        sorted([*_WORKFLOWS.glob("*.yml"), *_WORKFLOWS.glob("*.yaml")]),
+        ids=lambda path: path.name,
+    )
+    def test_all_secret_reads_are_protected(self, path):
+        assert not list(_unprotected_secret_reads(_load(path.name)))
+
+    @pytest.mark.parametrize(
+        ("events", "job", "error"),
+        [
+            (
+                {"push": {"branches": ["main"]}},
+                {"env": {"KEY": "${{ secrets['RAILWAY_TOKEN'] }}"}},
+                "job: RAILWAY_TOKEN requires production",
+            ),
+            (
+                {"pull_request": {"branches": ["main"]}},
+                {"environment": "production", "if": "secrets.RAILWAY_TOKEN != ''"},
+                "job: production requires a main ref",
+            ),
+            (
+                {"workflow_dispatch": {}},
+                {
+                    "environment": "production",
+                    "env": {"KEY": "${{ secrets.RAILWAY_TOKEN }}"},
+                },
+                "job: production requires a main ref",
+            ),
+            (
+                {"schedule": []},
+                {"env": {"KEY": "${{ secrets.NEW_CREDENTIAL }}"}},
+                "job: unmapped NEW_CREDENTIAL",
+            ),
+            (
+                {"schedule": []},
+                {"env": {"KEY": "${{ toJSON(secrets) }}"}},
+                "job: unmapped bulk or dynamic secrets",
+            ),
+            (
+                {"schedule": []},
+                {"env": {"KEY": "${{ secrets[vars.SECRET_NAME] }}"}},
+                "job: unmapped bulk or dynamic secrets",
+            ),
+            ({"schedule": []}, {"secrets": "inherit"}, "job: inherited secrets"),
+        ],
+    )
+    def test_detects_unprotected_access(self, events, job, error):
+        assert list(
+            _unprotected_secret_reads({"on": events, "jobs": {"job": job}})
+        ) == [error]

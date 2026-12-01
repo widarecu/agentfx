@@ -21,6 +21,8 @@ concurrency:
 jobs:
   reconcile:
     name: Reconcile and publish drift digest
+    if: github.ref == 'refs/heads/main'
+    environment: pipeline
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

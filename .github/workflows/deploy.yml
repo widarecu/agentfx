@@ -52,6 +52,7 @@ env:
 jobs:
   plan:
     name: Plan (changes since deployed/staging)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -79,7 +80,7 @@ jobs:
   deploy-backend:
     name: Deploy Backend → Railway
     needs: plan
-    if: needs.plan.outputs.backend == 'true'
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.backend == 'true'
     runs-on: ubuntu-latest
     environment: production
     # Above the wait in scripts/railway_deploy.py (25 min) so the script,
@@ -167,7 +168,7 @@ jobs:
   deploy-frontend:
     name: Deploy Frontend → Vercel
     needs: plan
-    if: needs.plan.outputs.frontend == 'true'
+    if: github.ref == 'refs/heads/main' && needs.plan.outputs.frontend == 'true'
     runs-on: ubuntu-latest
     environment: production
     timeout-minutes: 30
@@ -380,10 +381,11 @@ jobs:
 
   deploy-sync:
     name: Sync tickets
+    environment: pipeline
     needs: [plan, deploy-sync-record, record, summary]
     # Runs after every outcome (success, failure, skip) so failed tickets
     # are Blocked and a later success moves them to Done.
-    if: always()
+    if: always() && github.ref == 'refs/heads/main'
     # Dry-run only reports; a failure there must not fail a verified deploy.
     continue-on-error: ${{ (vars.AFX_DEPLOY_SYNC_MODE || 'dry-run') != 'apply' }}
     runs-on: ubuntu-latest

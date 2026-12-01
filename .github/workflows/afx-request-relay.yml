@@ -1,0 +1,16 @@
+name: AFX request relay
+
+on:
+  push:
+    branches:
+      - "afx-request/**"
+
+permissions: {}
+
+jobs:
+  relay:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo 'Handing off to AFX request on main.'

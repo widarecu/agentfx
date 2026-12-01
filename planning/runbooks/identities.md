@@ -18,7 +18,7 @@ A GitHub App acts as `name[bot]` with an installation token that normally lasts 
 | Fleet Platform Engineer (PE), including hosted Managed Agents | `agentfx-pe[bot]` for fleet claim tags, Git pushes and PRs. App installed on `widarecu/agentfx` only: Contents and Pull requests read/write, Metadata read, no Workflows. Railway holds `AGENT_PE_GITHUB_APP_CLIENT_ID` and `AGENT_PE_GITHUB_APP_PRIVATE_KEY`; each hosted dispatch puts the minted token in the vault's `GITHUB_TOKEN` entry (identified by `AGENT_PE_GITHUB_VAULT_CREDENTIAL_ID`) and passes the same token to Git. The old personal PAT and Railway `GITHUB_TOKEN` are gone. | **AgentFX Platform Engineer** for the Ready queue, claims, agent-session replies and follow-up findings. Railway holds `LINEAR_AGENT_CLIENT_ID` / `LINEAR_AGENT_CLIENT_SECRET` (read, write, assignable, mentionable); `LINEAR_AGENT_WEBHOOK_SECRET` authenticates incoming calls and cannot write. The hosted connector's vault entry was switched to the same app's bearer token through `AGENT_PE_LINEAR_VAULT_CREDENTIAL_ID`. The session should only read Linear; the backend does the writes. |
 | Fleet QA (Quant Analyst) | None; it does not write to GitHub. | **AgentFX QA** for findings in Triage; Railway `LINEAR_QA_CLIENT_ID` / `LINEAR_QA_CLIENT_SECRET` mint a read/write app token. QA does not take Ready work. |
 | Fleet PM and Research | None; neither writes to GitHub. | None; neither writes to Linear. |
-| Delivery automation (policy, merge, claim, deploy sync, reconcile) | `agentfx-fleet-bot[bot]` enables squash auto-merge: Contents and Pull requests write on this repo, Metadata read, no bypass. `FLEET_BOT_CLIENT_ID` and `FLEET_BOT_PRIVATE_KEY` are in the Actions `fleet-bot` environment restricted to `main`. `github-actions[bot]` writes policy and claim statuses and tags: its built-in token lasts only for the job and has the permissions declared by that job. | **AgentFX Pipeline** for workflow-driven claims and blocks, deploy sync and reconciliation. GitHub Actions repository secrets `LINEAR_PIPELINE_CLIENT_ID` / `LINEAR_PIPELINE_CLIENT_SECRET` mint a read/write app token. The old `LINEAR_API_KEY` repository secret is gone. |
+| Delivery automation (policy, merge, claim, deploy sync, reconcile) | `agentfx-fleet-bot[bot]` enables squash auto-merge: Contents and Pull requests write on this repo, Metadata read, no bypass. `FLEET_BOT_CLIENT_ID` and `FLEET_BOT_PRIVATE_KEY` are in the Actions `fleet-bot` environment restricted to `main`. `github-actions[bot]` writes policy and claim statuses and tags: its built-in token lasts only for the job and has the permissions declared by that job. | **AgentFX Pipeline** for workflow-driven claims, blocks, PR policy, deploy sync and reconciliation. `LINEAR_PIPELINE_CLIENT_ID` and `LINEAR_PIPELINE_CLIENT_SECRET` mint a read/write app token. The old `LINEAR_API_KEY` repository secret was reported removed in AFX-176; do not recreate it. |
 | Independent pipeline reviewer | `agentfx-reviewer[bot]` (AFX-189): Pull requests and Commit statuses read/write, Contents and Metadata read, this repo only. Railway holds `AGENT_REVIEWER_GITHUB_APP_CLIENT_ID` and `AGENT_REVIEWER_GITHUB_APP_PRIVATE_KEY`. The model never receives a GitHub token, but the deployed backend can read the App key (AFX-194). | No separate Linear account. The backend sends review feedback or pause notices as **AgentFX Platform Engineer** using that app's credential; the reviewer does not change ticket state. |
 | Linear's GitHub integration | **Linear Code** (Linear-managed GitHub App) links PRs to issues. The last settings inventory reported an all-repositories installation and read/write access to Contents, Pull requests, Workflows, Actions, Checks, Commit statuses and Issues. | The integration links the PR and moves the ticket to In Review. It does not set Done on merge; deploy sync owns Done. |
 
@@ -28,17 +28,23 @@ A GitHub App acts as `name[bot]` with an installation token that normally lasts 
 - The hosted PE's GitHub MCP connector is separate from Git and `gh`. The last Console inventory (AFX-166) showed an OAuth sign-in as Wilson; its current sign-in or removal was not independently verified. Do not use it for writes. The hosted PE's Linear connector should have write tools disabled or be removed (AFX-183); whether that tool restriction was applied in the Console was not independently verified.
 - AFX-175 was canceled: the narrower filing-only Linear permissions were not rolled out. Do not assume Linear prevents a writer from changing ticket state. Follow the [status owners](delivery-pipeline.md#2-who-owns-each-status); reconciliation flags moves into Backlog or Ready by anyone other than Wilson.
 
-### Deploy and other integration credentials
+### Actions secret environments
+
+| Environment | Allowed ref | Credential names | Jobs |
+|---|---|---|---|
+| `fleet-bot` | `main` | `FLEET_BOT_PRIVATE_KEY` (with `FLEET_BOT_CLIENT_ID` as an environment variable) | PR auto-merge |
+| `pipeline` | `main` | `LINEAR_PIPELINE_CLIENT_ID`, `LINEAR_PIPELINE_CLIENT_SECRET` | Keyless claim/block, PR policy, deploy ticket sync, daily reconcile |
+| `production` | `main` | `RAILWAY_TOKEN`, `RAILWAY_BACKEND_URL` (legacy inventory entry, not read by a workflow), `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | Backend and frontend deploy |
+
+The `pipeline` and `production` rows are the target for AFX-179, not evidence that the migration has happened. Before merging the workflow change, Wilson configures these environments for the exact branch `main` under the repository's **Settings → Environments → Deployment branches and tags → Selected branches and tags**. GitHub otherwise creates a referenced environment without protections. Keep repository copies through merge so the pipeline keeps working; after merge, Wilson enters and verifies fresh environment values before deleting repository copies, and regenerates the Linear client secret last. Until the repository copies are gone, the branch restriction does not protect those copies.
+
+### Other integration credentials
 
 | Credential | Location and use |
 |---|---|
-| `RAILWAY_TOKEN`, `RAILWAY_BACKEND_URL` | GitHub Actions repository secrets for staging delivery (the URL is a legacy entry in the reported inventory). |
-| `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | GitHub Actions repository secrets for frontend deploy. |
 | Railway connector | Hosted PE vault; a Console OAuth sign-in by Wilson, with read-only tools for logs and deployment status. |
 | `ANTHROPIC_API_KEY`; `DEVIN_API_KEY` and `DEVIN_ORG_ID` | Railway backend; fleet model calls and Devin session dispatch, respectively. |
-| `OANDA_API_KEY`, `OANDA_ACCOUNT_ID` | Railway, for paper trading (practice only). CI references the names, but their presence under another Actions scope was not verified. |
-
-The deploy and Linear pipeline secrets are still **repository-level**, not scoped to `main`. Workflows on other pushed branches can use repository secrets; limiting the deploy and Linear secrets is tracked separately (AFX-179, Backlog). The merge bot's key is separate in the `fleet-bot` environment.
+| `OANDA_API_KEY`, `OANDA_ACCOUNT_ID` | Railway, for paper trading (practice only). GitHub CI does not use these credentials on PRs or on `main`; real OANDA tests require separately provisioned practice credentials. |
 
 ## 2. PR approval
 
@@ -55,7 +61,7 @@ The deploy and Linear pipeline secrets are still **repository-level**, not scope
 1. Give it a name and add an inventory row through a PR. Do not reuse Wilson's account.
 2. If it writes to GitHub, Wilson creates a GitHub App named `agentfx-<actor>` and installs it only on this repo. For a coding actor, grant Contents write, Pull requests write and Metadata read. Never add the App as a collaborator or to a ruleset bypass list.
 3. If it writes to Linear, Wilson creates an OAuth application named "AgentFX <Actor>" and uses it as a Linear app user. Grant the least scope that supports the required actions and record it in the PR. Verify that any narrower filing scopes support the required labels and comments before relying on them.
-4. Keep the long-lived credential in the actor's runtime secret store. Record the name, location, permissions and lifetime in the inventory, never the value.
+4. Keep the long-lived credential in the actor's runtime secret store. Every new GitHub Actions secret must go in a protected environment restricted to `main`, never at repository level. Record the name, location, permissions and lifetime in the inventory, never the value.
 5. Verify only the platforms the actor uses: open a test PR or file a test Triage issue and check the recorded identity. For a GitHub actor, verify that its review cannot satisfy the Money-path gate. Link the evidence in the inventory PR.
 
 ### One permission set per Linear application

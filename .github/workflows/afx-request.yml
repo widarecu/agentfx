@@ -3,14 +3,17 @@ name: AFX request
 # Keyless entry to the shared claim and block (AFX-142). A session without
 # LINEAR_API_KEY runs `python3 scripts/afx.py start|block ...` as usual; the
 # script pushes an `afx-request/<id>` branch whose only commit has main's
-# tree and carries the arguments in its message. This job runs the same
-# `start`/`block` code from `main` with the repo's Linear key, reports the
+# tree and carries the arguments in its message. The secret-free relay runs
+# on the request branch; this workflow_run runs from `main` and uses the
+# `pipeline` environment to run the same `start`/`block` code. It reports the
 # verdict as the `afx/request` status on that commit (the script waits for
 # it), then deletes the branch. Claims are serialized by the GitHub claim
 # tags, so parallel requests, the fleet and `afx start` with a key can race
 # safely.
 on:
-  push:
+  workflow_run:
+    workflows: ["AFX request relay"]
+    types: [completed]
     branches:
       - "afx-request/**"
 
@@ -19,8 +22,14 @@ permissions: {}
 jobs:
   run:
     name: Run start/block request
-    if: github.event.deleted == false
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.path == '.github/workflows/afx-request-relay.yml'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && startsWith(github.event.workflow_run.head_branch, 'afx-request/')
     runs-on: ubuntu-latest
+    environment: pipeline
     timeout-minutes: 5
     permissions:
       # Create claim tags and delete the request branch.
@@ -41,7 +50,7 @@ jobs:
           LINEAR_PIPELINE_CLIENT_ID: ${{ secrets.LINEAR_PIPELINE_CLIENT_ID }}
           LINEAR_PIPELINE_CLIENT_SECRET: ${{ secrets.LINEAR_PIPELINE_CLIENT_SECRET }}
           GH_TOKEN: ${{ github.token }}
-          REQUEST_SHA: ${{ github.sha }}
-          REQUEST_REF: ${{ github.ref }}
-          REQUEST_MESSAGE: ${{ github.event.head_commit.message }}
+          REQUEST_SHA: ${{ github.event.workflow_run.head_sha }}
+          REQUEST_REF: refs/heads/${{ github.event.workflow_run.head_branch }}
+          REQUEST_MESSAGE: ${{ github.event.workflow_run.head_commit.message }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
