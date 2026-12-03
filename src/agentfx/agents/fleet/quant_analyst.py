@@ -39,7 +39,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet.llm import (
@@ -113,7 +113,26 @@ _MIN_LOGS_FOR_TECH_HEALTH = 10
 # ─────────────────────────────────────────────────────────────────────
 
 
-class DivergenceClassification(BaseModel):
+class _AllRequiredModel(BaseModel):
+    """Base for models sent to the API as structured-output schemas.
+
+    Python defaults stay (so code and tests can build partial objects and
+    a missing field still validates), but the JSON schema sent to the API
+    lists every field as `required`. The API counts each field not in
+    `required` as an optional parameter and compiles it into a larger
+    grammar; the QA schemas were all-optional, and adding one more list
+    field in AFX-200 pushed the compiled grammar over the limit
+    ("Schema is too complex", AFX-203). Required fields cost nothing.
+    """
+
+    model_config = ConfigDict(
+        json_schema_extra=lambda schema: schema.__setitem__(
+            "required", list(schema.get("properties", {}))
+        )
+    )
+
+
+class DivergenceClassification(_AllRequiredModel):
     """One category of live-vs-backtest divergence.
 
     Fields default to sensible values so Sonnet 5's structured
@@ -149,7 +168,7 @@ class DivergenceClassification(BaseModel):
     )
 
 
-class QAWorkOrder(BaseModel):
+class QAWorkOrder(_AllRequiredModel):
     """A specific fix QA wants the Platform Engineer to pick up.
 
     In v0.8.0 Phase B these are informational only — the PE Agent
@@ -211,7 +230,7 @@ class QAWorkOrder(BaseModel):
     )
 
 
-class QADivergenceReport(BaseModel):
+class QADivergenceReport(_AllRequiredModel):
     """Structured divergence report."""
 
     headline: str = Field(
@@ -1046,7 +1065,7 @@ def _area_label_for(target_file: str) -> str:
 # ─────────────────────────────────────────────────────────────────────
 
 
-class TechnicalAnomaly(BaseModel):
+class TechnicalAnomaly(_AllRequiredModel):
     """One technical issue QA found in the logs.
 
     Fields default to sensible values so Sonnet 5's structured
@@ -1123,7 +1142,7 @@ class TechnicalAnomaly(BaseModel):
     )
 
 
-class TechnicalHealthReport(BaseModel):
+class TechnicalHealthReport(_AllRequiredModel):
     """QA's daily technical-health report, independent of paper runs."""
 
     headline: str = Field(
