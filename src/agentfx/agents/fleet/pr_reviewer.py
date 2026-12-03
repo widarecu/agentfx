@@ -58,7 +58,9 @@ MAX_RULE_BYTES = 64_000
 MAX_OUTPUT_TOKENS = 32_768
 MAX_REJECTIONS_PER_PR = 3
 MAX_PRIOR_REVIEWS_IN_PROMPT = 10
-MAX_PRIOR_BODY_CHARS = 4000
+MAX_PRIOR_BODY_CHARS = 2000
+MAX_PRIOR_REVIEWS_TOTAL_CHARS = 12_000
+MAX_TICKET_PROMPT_CHARS = 2000
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
 UNREADABLE_DIFF_NOTICE = (
     "PR includes a changed file without a readable diff (binary, mode change, or symlink). "
@@ -601,6 +603,30 @@ def _complete(
             db.commit()
 
 
+def _bounded_ticket_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
+    if info is None:
+        return None
+    bounded = dict(info)
+    desc = bounded.get("description")
+    if isinstance(desc, str) and len(desc) > MAX_TICKET_PROMPT_CHARS:
+        bounded["description"] = desc[:MAX_TICKET_PROMPT_CHARS]
+    return bounded
+
+
+def _bounded_prior_reviews(prior_reviews: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Keep the most recent prior reviews within both count and total char caps."""
+    kept: list[dict[str, str]] = []
+    remaining = MAX_PRIOR_REVIEWS_TOTAL_CHARS
+    for item in reversed(prior_reviews[-MAX_PRIOR_REVIEWS_IN_PROMPT:]):
+        if remaining <= 0:
+            break
+        body = (item.get("body") or "")[: min(MAX_PRIOR_BODY_CHARS, remaining)]
+        remaining -= len(body)
+        kept.append({**item, "body": body})
+    kept.reverse()
+    return kept
+
+
 def _publish(
     db: Session,
     gh: GitHub,
@@ -777,9 +803,11 @@ def _review_one(
         return
 
     issue_id, _ = ticket_for_pr(pr)
-    ticket_info = (get_ticket_summary(issue_id) if issue_id else None) or (
-        {"id": issue_id} if issue_id else None
+    ticket_info = _bounded_ticket_info(
+        (get_ticket_summary(issue_id) if issue_id else None)
+        or ({"id": issue_id} if issue_id else None)
     )
+    bounded_prior = _bounded_prior_reviews(prior_reviews)
     user = json.dumps(
         {
             "pr": {
@@ -787,7 +815,7 @@ def _review_one(
                 "title": pr.get("title") or "",
                 "ticket": ticket_info,
             },
-            "prior_reviews": prior_reviews[-MAX_PRIOR_REVIEWS_IN_PROMPT:],
+            "prior_reviews": bounded_prior,
             "base_rules": base_rules,
             "head_rules": proposed_rules,
             "diff": diff,

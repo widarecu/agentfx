@@ -72,7 +72,7 @@ MONEY_PATH_LABEL = "Money-path"
 AUTO_MERGE_LABEL = "agent-authored"
 DEFAULT_REVIEWER = "agentfx-reviewer[bot]"
 DEFAULT_APPROVER = "widarecu"
-REVIEW_PENDING_PHRASE = "review pending"
+REVIEW_PENDING_PHRASE = "independent review pending"
 REVIEW_CHANGES_PHRASE = "independent review requested changes"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
@@ -230,13 +230,13 @@ def evaluate_pipeline_review(
             ok=False,
             reason="reviewer is the PR author: review does not count",
         )
-    reason = f"pipeline paths changed: independent review pending on {head[:7]}"
+    reason = f"pipeline paths changed: {REVIEW_PENDING_PHRASE} on {head[:7]}"
     latest = _latest_verdict(reviews, reviewer, "Bot")
     if author and latest and latest.get("commit_id") == head:
         if latest["state"] == "APPROVED":
             return decision
         if latest["state"] == "CHANGES_REQUESTED":
-            reason = f"independent review requested changes on {head[:7]}"
+            reason = f"{REVIEW_CHANGES_PHRASE} on {head[:7]}"
     return replace(decision, ok=False, reason=reason)
 
 

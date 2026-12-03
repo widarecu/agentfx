@@ -985,5 +985,29 @@ def test_fork_pr_escalation_does_not_block_linear_ticket(sweep, monkeypatch):
     assert row is not None and row.status == "escalated"
 
 
+def test_prompt_bounds_ticket_and_prior_review_size(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(
+        reviewer,
+        "get_ticket_summary",
+        lambda ident: {
+            "id": ident,
+            "title": "Long ticket",
+            "state": "In Review",
+            "labels": [],
+            "description": "D" * 10_000,
+        },
+    )
+    for idx in range(1, 9):
+        gh.post_review(7, f"{idx:040x}", "APPROVE", f"Note {idx}: " + ("X" * 3000))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert (
+        len(payload["pr"]["ticket"]["description"]) <= reviewer.MAX_TICKET_PROMPT_CHARS
+    )
+    total_prior_chars = sum(len(item["body"]) for item in payload["prior_reviews"])
+    assert total_prior_chars <= reviewer.MAX_PRIOR_REVIEWS_TOTAL_CHARS
+
+
 def test_all_reviewer_rules_are_protected_pipeline_paths():
     assert set(pipeline_paths.pipeline_files(reviewer.RULES)) == set(reviewer.RULES)
