@@ -970,6 +970,25 @@ def test_preexisting_three_rejections_block_immediately_without_calling_model(
     assert row is not None and row.status == "escalated"
 
 
+def test_escalation_is_one_shot_and_subsequent_commits_do_not_reblock(
+    sweep, monkeypatch
+):
+    db, gh, _, call, _ = sweep
+    block = MagicMock(return_value=True)
+    monkeypatch.setattr(reviewer, "block_ticket", block)
+    for idx in (1, 2, 3):
+        gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
+    gh.pulls[7]["head"]["sha"] = "4" * 40
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert block.call_count == 1
+    gh.pulls[7]["head"]["sha"] = "5" * 40
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    assert block.call_count == 1
+    row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="5" * 40))
+    assert row is not None and row.status == "escalated" and row.feedback_notified
+
+
 def test_fork_pr_escalation_does_not_block_linear_ticket(sweep, monkeypatch):
     db, gh, _, call, _ = sweep
     block = Mock(return_value=True)

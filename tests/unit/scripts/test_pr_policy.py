@@ -643,13 +643,24 @@ class TestIndependentPipelineReview:
             "planning/runbooks/delivery-pipeline.md",
             "src/agentfx/agents/fleet/llm.py",
             "src/agentfx/agents/fleet/github_app.py",
+            "src/agentfx/agents/fleet/linear_pe_queue.py",
+            "src/agentfx/agents/fleet/pe_workspace.py",
             "src/agentfx/api/models/pr_review_run.py",
         ],
     )
     def test_reviewer_dependencies_require_independent_review(self, gh, lin, filename):
         gh.set_files(7, [{"filename": filename}])
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert "independent review pending" in gh.last["description"]
+        assert pp.REVIEW_PENDING_PHRASE in gh.last["description"]
+        assert len(gh.last["description"]) <= 140
+
+    def test_all_pipeline_path_rules_exist_in_repo(self):
+        root = Path(__file__).resolve().parents[3]
+        for rule in pp.pipeline_paths.PIPELINE_PATHS:
+            if "*" in rule:
+                assert list(root.glob(rule)), f"glob rule matched nothing: {rule}"
+            else:
+                assert (root / rule).exists(), f"missing pipeline path rule: {rule}"
 
     def test_non_pipeline_paths_do_not_require_review(self, gh, lin):
         gh.set_files(

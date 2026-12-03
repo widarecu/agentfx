@@ -717,8 +717,24 @@ def _review_one(
         item for item in prior_reviews if item["verdict"] == "CHANGES_REQUESTED"
     ]
     if len(prior_rejections) >= MAX_REJECTIONS_PER_PR:
+        already_escalated = (
+            db.scalar(
+                select(PRReviewRun.id)
+                .where(
+                    PRReviewRun.pr_number == number,
+                    PRReviewRun.status == "escalated",
+                    PRReviewRun.feedback_notified.is_(True),
+                )
+                .limit(1)
+            )
+            is not None
+        )
         row.status = "escalated"
         row.last_error = f"stopped after {len(prior_rejections)} rejections"
+        if already_escalated:
+            row.feedback_notified = True
+            db.commit()
+            return
         db.commit()
         _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
