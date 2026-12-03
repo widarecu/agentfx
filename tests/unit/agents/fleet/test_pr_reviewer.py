@@ -943,13 +943,14 @@ def test_three_rejections_stop_reviewer_and_block_ticket_with_findings(
     assert resume.call_count == 2
     assert call.call_count == 3
 
-    # 4th commit stops without calling the model or posting an approval.
+    # 4th commit stops without calling the model, posting an approval, or re-blocking.
     gh.pulls[7]["head"]["sha"] = shas[3]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert call.call_count == 3
+    assert block.call_count == 1
     assert all(post[1] != shas[3] for post in gh.posts)
     row4 = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha=shas[3]))
-    assert row4 is not None and row4.status == "escalated"
+    assert row4 is not None and row4.status == "escalated" and row4.feedback_notified
 
 
 def test_preexisting_three_rejections_block_immediately_without_calling_model(

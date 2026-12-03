@@ -437,6 +437,7 @@ def _escalate_to_wilson(
     row.feedback_attempts += 1
     db.commit()
     if _block_pr_ticket(pr, _format_escalation(row.pr_number, rejections)):
+        row.status = "escalated"
         row.feedback_linear_sent = True
         row.feedback_session_done = True
         row.feedback_notified = True
