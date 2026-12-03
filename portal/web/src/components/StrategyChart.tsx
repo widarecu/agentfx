@@ -366,13 +366,14 @@ export default function StrategyChart({
         const pips = exitPnl.get(sig.timestamp) ?? 0;
         const win = pips > 0;
         // Annotate exit markers with the structural reason the
-        // compiler emitted (stop / target / max_hold / opposite_flip)
+        // compiler emitted
         // — without this, an OBV-seed-style strategy looks like it
         // fires "spurious" entries shortly after each exit because
         // the user can't see WHY the position closed. Short labels
         // (stp/tgt/mh/flip) so the marker text stays scannable.
         const reasonAbbrev: Record<string, string> = {
           stop: 'stp',
+          catastrophic_stop: 'cat. stop',
           target: 'tgt',
           max_hold: 'mh',
           opposite_flip: 'flip',

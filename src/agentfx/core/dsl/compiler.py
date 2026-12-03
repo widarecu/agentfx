@@ -24,6 +24,7 @@ without a backtest-engine rewrite.
 from __future__ import annotations
 
 import operator
+from collections.abc import Callable
 from functools import reduce
 from typing import Any
 
@@ -49,6 +50,10 @@ from agentfx.core.strategy import Strategy
 
 class CompilerError(ValueError):
     """Raised when a spec is structurally valid but semantically invalid."""
+
+
+# The execution model returns the actual position and any broker stop fill.
+BarExecution = Callable[[int, int, float | None], tuple[int, float | None]]
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -186,6 +191,7 @@ def _apply_exits(
     open_: np.ndarray | None = None,
     *,
     wick_half_spread: float = 0.0,
+    execute_bar: BarExecution | None = None,
 ) -> tuple[np.ndarray, dict[int, str], dict[int, float]]:
     """Walk bars with state and apply DSL exit rules to a raw position
     series.
@@ -208,7 +214,7 @@ def _apply_exits(
         bar's open, not the level. A resting broker order can't fill
         at a price the market never traded at.
 
-    Order of exits (both modes): stop → target → max_hold → opposite.
+    Order of strategy exits (both modes): stop → target → max_hold → opposite.
     First match wins. Same-bar exit + re-entry in the same direction
     is blocked; opposite flip is allowed when `opposite_signal=True`.
 
@@ -219,11 +225,9 @@ def _apply_exits(
 
     Returns (signals, exit_reasons, exit_prices):
       * signals: per-bar target position after the walk.
-      * exit_reasons: bar_idx → 'stop'/'target'/'max_hold'/'opposite_flip'.
-      * exit_prices: bar_idx → override exit price. For wick-mode SL/TP
-        this is the SL/TP level or the bar open on a gap. For all
-        other exits (close-mode, max_hold, opposite_flip) the dict has
-        no entry and the caller should fall back to `close[t]`.
+      * exit_reasons: bar_idx → strategy or broker reason for the exit.
+      * exit_prices: bar_idx → fill override for a resting broker stop or
+        wick-mode SL/TP. Otherwise the caller should use `close[t]`.
     """
     n = len(raw_pos)
     final = np.zeros(n, dtype=np.int8)
@@ -249,16 +253,13 @@ def _apply_exits(
     target_price_dist = target_pips * pip_size
 
     for t in range(n):
-        if in_position != 0:
-            bars_held = t - entry_bar
-            # Min-hold gate: while the position is younger than
-            # min_hold_bars, no exit path can fire (stop / target /
-            # opposite-flip / max-hold are all suppressed). Bars
-            # younger than the gate hold the existing direction.
-            if bars_held < min_hold:
-                final[t] = in_position
-                continue
-
+        next_position = in_position
+        reason: str | None = None
+        fill: float | None = None
+        bars_held = t - entry_bar
+        if in_position == 0:
+            next_position = int(raw_pos[t])
+        elif bars_held >= min_hold:
             # ── Evaluate stop + target ──────────────────────────────
             stop_hit = False
             target_hit = False
@@ -312,47 +313,30 @@ def _apply_exits(
                     target_hit = True
 
             if stop_hit:
-                final[t] = 0
-                in_position = 0
-                exit_reasons[t] = "stop"
-                if trigger_price is not None:
-                    exit_prices[t] = float(trigger_price)
-                continue
-            if target_hit:
-                final[t] = 0
-                in_position = 0
-                exit_reasons[t] = "target"
-                if trigger_price is not None:
-                    exit_prices[t] = float(trigger_price)
-                continue
+                next_position, reason, fill = 0, "stop", trigger_price
+            elif target_hit:
+                next_position, reason, fill = 0, "target", trigger_price
+            elif bars_held >= max_hold:
+                next_position, reason = 0, "max_hold"
+            elif flip_on_opposite and raw_pos[t] == -in_position:
+                next_position, reason = int(raw_pos[t]), "opposite_flip"
 
-            if bars_held >= max_hold:
-                final[t] = 0
-                in_position = 0
-                exit_reasons[t] = "max_hold"
-                continue
-            if flip_on_opposite and raw_pos[t] == -in_position:
-                # Close current, open new in same bar — same as the
-                # pre-exit-enforcement DSL flip semantics. entry_close
-                # for the new trade is close[t].
-                final[t] = raw_pos[t]
-                in_position = int(raw_pos[t])
-                entry_close = float(close[t])
-                entry_bar = t
-                exit_reasons[t] = "opposite_flip"
-                continue
+        if execute_bar is not None:
+            executed_position, broker_fill = execute_bar(t, next_position, fill)
+            if broker_fill is not None:
+                reason, fill = "catastrophic_stop", broker_fill
+            elif executed_position != next_position:
+                reason = fill = None
+            next_position = executed_position
 
-            # No exit triggered — hold.
-            final[t] = in_position
-            continue
-
-        # in_position == 0 here. Look for a new entry.
-        if raw_pos[t] != 0:
-            in_position = int(raw_pos[t])
+        if next_position and next_position != in_position:
             entry_close = float(close[t])
             entry_bar = t
-            final[t] = in_position
-        # else: stay flat, final[t] is already 0.
+        final[t] = in_position = next_position
+        if reason is not None:
+            exit_reasons[t] = reason
+        if fill is not None:
+            exit_prices[t] = float(fill)
 
     return final, exit_reasons, exit_prices
 
@@ -384,30 +368,13 @@ class CompiledDSLStrategy(Strategy):
         # each closed trade / exit signal. Per-instance state because
         # we call generate_signals once per backtest invocation.
         self.exit_reasons_by_ts: dict[pd.Timestamp, str] = {}
-        # Backtest uses wick-mode fill prices to override `close[t]`.
+        # Backtest uses resting order fill prices to override `close[t]`.
         self.exit_prices_by_ts: dict[pd.Timestamp, float] = {}
 
-    def generate_signals(self, df: pd.DataFrame) -> pd.Series:
-        cache: dict[tuple, pd.Series] = {}
-
-        if self.spec.entry.long is not None:
-            long_sig = _eval_condition(self.spec.entry.long, df, cache).fillna(False)
-        else:
-            long_sig = pd.Series(False, index=df.index)
-
-        if self.spec.entry.short is not None:
-            short_sig = _eval_condition(self.spec.entry.short, df, cache).fillna(False)
-        else:
-            short_sig = pd.Series(False, index=df.index)
-
-        # Raw entry-condition position, 1-bar shifted (no-lookahead).
-        raw_pos = (
-            (long_sig.astype(int) - short_sig.astype(int))
-            .shift(1)
-            .fillna(0)
-            .astype(int)
-            .to_numpy()
-        )
+    def generate_signals(
+        self, df: pd.DataFrame, *, execute_bar: BarExecution | None = None
+    ) -> pd.Series:
+        raw_pos = self.raw_entry_signals(df).to_numpy()
         close = df["close"].to_numpy()
         # High/low are only needed for eval_mode="wick" but always
         # available on OHLC DataFrames — pass them unconditionally.
@@ -423,6 +390,7 @@ class CompiledDSLStrategy(Strategy):
             self.pip_size,
             open_=open_,
             wick_half_spread=self.wick_half_spread,
+            execute_bar=execute_bar,
         )
         # Translate bar-index → timestamp so the backtest engine can
         # look up the reason (and wick-mode trigger price) by signal

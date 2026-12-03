@@ -58,3 +58,22 @@ def test_daily_loss_halts_until_eod():
     assert res.halted_days >= 1
     # After drop point, signals should be flattened to 0
     assert (res.adjusted_signals.loc[drop_point:] == 0.0).all()
+
+
+def test_daily_open_loss_without_further_drawdown_flattens_at_day_end():
+    index = pd.to_datetime(
+        [
+            "2026-06-10T23:59Z",
+            "2026-06-11T00:01Z",
+            "2026-06-11T00:02Z",
+            "2026-06-11T23:59Z",
+            "2026-06-12T00:01Z",
+        ]
+    )
+    signals = pd.Series(1.0, index=index)
+    prices = pd.Series([1.0, 0.97, 0.97, 0.97, 0.97], index=index)
+
+    result = apply_policies(signals, prices)
+
+    assert result.adjusted_signals.tolist() == [1, 1, 1, 0, 1]
+    assert result.halted_days == 1
