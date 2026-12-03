@@ -132,6 +132,11 @@ class LLMCallResult:
     cache_read_tokens: int
     usd_cost: float
     skipped_reason: str | None = None  # "no_api_key" | "api_failure" | None
+    # False when the API rejected the request itself (4xx other than
+    # 408/409/429): the same request can never succeed, so the backoff
+    # wrapper must not retry it. `skipped_reason` stays "api_failure" so
+    # existing callers keep their handling.
+    retryable: bool = True
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -221,11 +226,12 @@ def structured_call(
         if _is_billing_error(exc):
             logger.warning("fleet.llm: Anthropic billing error for model=%s", model)
             return _skipped_result(model, "billing_error")
+        permanent = _is_permanent_client_error(exc)
         if not log_details:
             logger.warning(
                 "fleet.llm: call failed model=%s err_type=%s", model, type(exc).__name__
             )
-            return _skipped_result(model, "api_failure")
+            return _skipped_result(model, "api_failure", retryable=not permanent)
         # For a Pydantic ValidationError, `exc.errors()` returns a
         # structured list of (loc, msg, type, input) tuples that
         # names the failing field + value. str(exc) gives a
@@ -247,7 +253,7 @@ def structured_call(
             exc,
             errors_detail,
         )
-        return _skipped_result(model, "api_failure")
+        return _skipped_result(model, "api_failure", retryable=not permanent)
 
     output = _extract_parsed(resp, schema, log_details=log_details)
     reasoning = _extract_reasoning(resp)
@@ -313,7 +319,25 @@ def _is_billing_error(exc: Exception) -> bool:
     )
 
 
-def _skipped_result(model: str, reason: str) -> LLMCallResult:
+# 4xx statuses that can succeed on a later attempt: request timeout,
+# conflict, rate limit. Every other 4xx (400 invalid_request_error such as
+# "Schema is too complex", 401, 403, 404, 413, 422) is permanent.
+_TRANSIENT_CLIENT_STATUSES = frozenset({408, 409, 429})
+
+
+def _is_permanent_client_error(exc: Exception) -> bool:
+    """True for an HTTP 4xx the API will reject again on retry."""
+    status = getattr(exc, "status_code", None)
+    return (
+        isinstance(status, int)
+        and 400 <= status < 500
+        and status not in _TRANSIENT_CLIENT_STATUSES
+    )
+
+
+def _skipped_result(
+    model: str, reason: str, *, retryable: bool = True
+) -> LLMCallResult:
     return LLMCallResult(
         output=None,
         reasoning="",
@@ -323,6 +347,7 @@ def _skipped_result(model: str, reason: str) -> LLMCallResult:
         cache_read_tokens=0,
         usd_cost=0.0,
         skipped_reason=reason,
+        retryable=retryable,
     )
 
 
@@ -357,7 +382,9 @@ def structured_call_with_backoff(
 
     - `no_api_key` is NOT retried (config is unlikely to change
       inside the call window).
-    - `api_failure` IS retried.
+    - `api_failure` IS retried, unless the API rejected the request
+      with a permanent 4xx (`retryable=False`): a 400 such as "Schema is
+      too complex" can never succeed, so waiting 6.5 minutes is waste.
     - `extract_none` (model returned 200 but malformed output) is
       only retried if `retry_on_extract_none=True` — defaults to
       False because a schema-mismatch is deterministic, retrying
@@ -378,7 +405,7 @@ def structured_call_with_backoff(
     )
     while attempt < len(backoff_seconds):
         reason = result.skipped_reason
-        retryable = reason == "api_failure" or (
+        retryable = (reason == "api_failure" and result.retryable) or (
             retry_on_extract_none and reason == "extract_none"
         )
         if result.output is not None or not retryable:

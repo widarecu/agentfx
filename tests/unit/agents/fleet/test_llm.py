@@ -25,6 +25,16 @@ class _DummySchema(BaseModel):
     score: float
 
 
+def _api_error(status: int, message: str):
+    """A real SDK status error, as the API client raises it."""
+    import anthropic
+    import httpx
+
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx.Response(status, request=request)
+    return anthropic.APIStatusError(message, response=response, body=None)
+
+
 def _wire_stream(client, *, resp=None, exc=None):
     """Wire `client.messages.stream(...)` to behave as a context
     manager whose `get_final_message()` returns `resp` or raises
@@ -375,6 +385,64 @@ class TestStructuredCallWithBackoff:
         # Initial attempt + 3 retries = 4 calls; 3 sleeps between.
         assert client.messages.stream.call_count == 4
         assert slept == [0.01, 0.02, 0.03]
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422])
+    def test_permanent_4xx_is_not_retried(self, monkeypatch, status):
+        """A 400 "Schema is too complex" can never succeed on retry
+        (AFX-203): fail at once instead of waiting 30+90+270 s."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
+        client = MagicMock()
+        _wire_stream(client, exc=_api_error(status, "Schema is too complex."))
+        slept: list[float] = []
+        with patch("time.sleep", side_effect=slept.append):
+            result = fleet_llm.structured_call_with_backoff(
+                model="claude-sonnet-5",
+                system="s",
+                user="u",
+                schema=_DummySchema,
+                client=client,
+                backoff_seconds=(0.01, 0.02, 0.03),
+            )
+        assert result.output is None
+        assert result.skipped_reason == "api_failure"
+        assert result.retryable is False
+        assert client.messages.stream.call_count == 1
+        assert slept == []
+
+    @pytest.mark.parametrize("status", [408, 409, 429, 500, 529])
+    def test_transient_statuses_are_still_retried(self, monkeypatch, status):
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
+        client = MagicMock()
+        _wire_stream(client, exc=_api_error(status, "try later"))
+        slept: list[float] = []
+        with patch("time.sleep", side_effect=slept.append):
+            result = fleet_llm.structured_call_with_backoff(
+                model="claude-sonnet-5",
+                system="s",
+                user="u",
+                schema=_DummySchema,
+                client=client,
+                backoff_seconds=(0.01, 0.02),
+            )
+        assert result.retryable is True
+        assert client.messages.stream.call_count == 3
+        assert slept == [0.01, 0.02]
+
+    @pytest.mark.parametrize("status", [400, 402])
+    def test_billing_error_keeps_its_own_reason(self, monkeypatch, status):
+        """The PR reviewer and PE key off `billing_error`; a billing 400
+        must not turn into a generic permanent api_failure."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
+        client = MagicMock()
+        _wire_stream(client, exc=_api_error(status, "Your credit balance is too low"))
+        result = fleet_llm.structured_call(
+            model="claude-sonnet-5",
+            system="s",
+            user="u",
+            schema=_DummySchema,
+            client=client,
+        )
+        assert result.skipped_reason == "billing_error"
 
     def test_extract_none_is_not_retried_by_default(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
