@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import anthropic
+import httpx2
 import pytest
 import requests
 from pydantic import ValidationError
@@ -12,6 +14,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import llm, pr_reviewer as reviewer
+from agentfx.agents.fleet.llm import structured_call
 from agentfx.api.models import AgentWorkspaceRun, PRReviewRun
 from agentfx.integrations import pipeline_paths
 
@@ -134,6 +137,110 @@ def sweep(monkeypatch):
 
 def _rows(db):
     return db.scalars(select(PRReviewRun).order_by(PRReviewRun.pr_number)).all()
+
+
+def _opus_stream(request):
+    body = json.loads(request.content)
+    assert body["model"] == "claude-opus-5"
+    assert body["output_config"]["format"]["type"] == "json_schema"
+    max_tokens = body["max_tokens"]
+    thinking_tokens = 4096
+    review_tokens = 100
+    complete = max_tokens >= thinking_tokens + review_tokens
+    events = [
+        (
+            "message_start",
+            {
+                "message": {
+                    "id": "msg_test",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": body["model"],
+                    "content": [],
+                    "usage": {"input_tokens": 100, "output_tokens": 0},
+                }
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "index": 0,
+                "content_block": {
+                    "type": "thinking",
+                    "thinking": "",
+                    "signature": "",
+                },
+            },
+        ),
+        ("content_block_stop", {"index": 0}),
+    ]
+    if complete:
+        events += [
+            (
+                "content_block_start",
+                {"index": 1, "content_block": {"type": "text", "text": ""}},
+            ),
+            (
+                "content_block_delta",
+                {
+                    "index": 1,
+                    "delta": {
+                        "type": "text_delta",
+                        "text": json.dumps(
+                            {
+                                "verdict": "approve",
+                                "summary": "Looks good.",
+                                "findings": [],
+                            }
+                        ),
+                    },
+                },
+            ),
+            ("content_block_stop", {"index": 1}),
+        ]
+    events += [
+        (
+            "message_delta",
+            {
+                "delta": {
+                    "stop_reason": "end_turn" if complete else "max_tokens",
+                    "stop_sequence": None,
+                },
+                "usage": {
+                    "output_tokens": thinking_tokens + review_tokens
+                    if complete
+                    else max_tokens
+                },
+            },
+        ),
+        ("message_stop", {}),
+    ]
+    return httpx2.Response(
+        200,
+        headers={"Content-Type": "text/event-stream"},
+        text="".join(
+            f"event: {event}\ndata: {json.dumps({'type': event, **data})}\n\n"
+            for event, data in events
+        ),
+    )
+
+
+def test_opus_reviewer_has_budget_for_thinking_and_structured_review(
+    sweep, monkeypatch, caplog
+):
+    db, gh, _, _, _ = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MODEL", "claude-opus-5")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key")
+    http_client = httpx2.Client(transport=httpx2.MockTransport(_opus_stream))
+    with anthropic.Anthropic(api_key="fake-key", http_client=http_client) as client:
+        monkeypatch.setattr(llm.anthropic, "Anthropic", Mock(return_value=client))
+        monkeypatch.setattr(llm, "structured_call", structured_call)
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    assert gh.posts == [(7, HEAD, "APPROVE", "Looks good.")]
+    (row,) = _rows(db)
+    assert (row.status, row.attempts) == ("approved", 1)
+    assert "could not extract Review" not in caplog.text
 
 
 def test_approval_is_pinned_and_idempotent(sweep):
@@ -550,7 +657,12 @@ def test_structured_helper_reports_billing_without_leaking_error_text(
 
 def test_malformed_review_is_not_logged_verbatim(caplog):
     raw = '{"verdict": "unexpected payload"}'
-    response = SimpleNamespace(content=[SimpleNamespace(text=raw)])
+    response = SimpleNamespace(
+        parsed_output=None,
+        stop_reason="end_turn",
+        usage=SimpleNamespace(output_tokens=23),
+        content=[SimpleNamespace(type="text", text=raw)],
+    )
     client = MagicMock()
     stream = client.messages.stream.return_value.__enter__.return_value
     stream.get_final_message.return_value = response
@@ -558,12 +670,15 @@ def test_malformed_review_is_not_logged_verbatim(caplog):
         client=client,
         model="test",
         system="review",
-        user="diff",
+        user="untrusted diff contents",
         schema=reviewer.Review,
         log_details=False,
     )
     assert result.output is None
     assert "unexpected payload" not in caplog.text
+    assert "untrusted diff contents" not in caplog.text
+    assert "stop_reason=end_turn output_tokens=23 block_types=['text']" in caplog.text
+    assert "'loc': ('verdict',), 'type': 'literal_error'" in caplog.text
 
 
 def test_prompt_includes_pr_title_ticket_and_security_checklist(sweep):

@@ -54,7 +54,8 @@ RULES = (
     "planning/runbooks/delivery-pipeline.md",
 )
 MAX_RULE_BYTES = 64_000
-MAX_OUTPUT_TOKENS = 4096
+# Adaptive thinking counts toward the same limit as the structured review.
+MAX_OUTPUT_TOKENS = 32_768
 MAX_REJECTIONS_PER_PR = 3
 MAX_PRIOR_REVIEWS_IN_PROMPT = 10
 MAX_PRIOR_BODY_CHARS = 4000

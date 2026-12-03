@@ -24,6 +24,91 @@ class PolicyResult:
     halted_days: int
 
 
+class PolicyWalk:
+    """Apply position policies one bar at a time, before executing fills."""
+
+    def __init__(self, cfg: PolicyConfig) -> None:
+        self.cfg = cfg
+        self.trades_blocked_rate = 0
+        self.halted_days = 0
+        self._accepted_trade_times: deque[pd.Timestamp] = deque()
+        self._hour = pd.Timedelta(hours=1)
+        self._position = 0.0
+        self._day = None
+        self._equity = 1.0
+        self._peak: float | None = None
+        self._halted = False
+
+    def step(
+        self,
+        ts: pd.Timestamp,
+        desired: float,
+        price_return: float,
+        *,
+        end_of_day: bool,
+        broker_stop_return: float | None = None,
+    ) -> float:
+        day = ts.date()
+        if day != self._day:
+            self._day = day
+            self._equity = 1.0
+            self._peak = None
+            self._halted = False
+        if self._halted:
+            return 0.0
+
+        broker_stop = broker_stop_return is not None
+        desired = (
+            0.0
+            if broker_stop
+            else min(
+                self.cfg.max_abs_position, max(-self.cfg.max_abs_position, desired)
+            )
+        )
+        if desired != self._position:
+            cutoff = ts - self._hour
+            while (
+                self._accepted_trade_times and self._accepted_trade_times[0] <= cutoff
+            ):
+                self._accepted_trade_times.popleft()
+            if (
+                not broker_stop
+                and len(self._accepted_trade_times) >= self.cfg.max_trades_per_hour
+            ):
+                self.trades_blocked_rate += 1
+            else:
+                self._accepted_trade_times.append(ts)
+                self._position = float(desired)
+
+        bar_return = (
+            broker_stop_return
+            if broker_stop_return is not None
+            else price_return * self._position
+        )
+        self._equity *= 1.0 + bar_return
+        self._peak = (
+            self._equity if self._peak is None else max(self._peak, self._equity)
+        )
+        threshold = self.cfg.daily_loss_threshold
+        if (self._peak != 0 and 1.0 - self._equity / self._peak >= threshold) or (
+            (broker_stop or end_of_day) and 1.0 - self._equity >= threshold
+        ):
+            self._halted = True
+            self.halted_days += 1
+            self._position = 0.0
+        return self._position
+
+    def result(self, signals: pd.Series) -> PolicyResult:
+        return PolicyResult(signals, self.trades_blocked_rate, self.halted_days)
+
+
+def day_end_flags(index: pd.DatetimeIndex) -> list[bool]:
+    dates = index.date
+    if not len(dates):
+        return []
+    return [*(dates[:-1] != dates[1:]), True]
+
+
 def apply_policies(
     signals: pd.Series,
     prices: pd.Series,

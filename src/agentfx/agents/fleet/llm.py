@@ -1,6 +1,6 @@
 """Shared Anthropic SDK helper for the v0.8.x Agent Fleet.
 
-A thin wrapper around `anthropic.messages.parse` (structured outputs
+A thin wrapper around `anthropic.messages.stream` (structured outputs
 via Pydantic) with:
 - Prompt caching on the static system block (saves 50-70% on
   repeat PM / QA / RA calls per Agent 3 research).
@@ -34,7 +34,7 @@ try:
 except ImportError:  # pragma: no cover — the SDK is in requirements
     anthropic = None  # type: ignore
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -221,69 +221,24 @@ def structured_call(
         if _is_billing_error(exc):
             logger.warning("fleet.llm: Anthropic billing error for model=%s", model)
             return _skipped_result(model, "billing_error")
-        if not log_details:
+        if isinstance(exc, ValidationError):
+            logger.warning(
+                "fleet.llm: structured call failed model=%s pydantic_errors=%s",
+                model,
+                _validation_metadata(schema, exc),
+            )
+        elif not log_details:
             logger.warning(
                 "fleet.llm: call failed model=%s err_type=%s", model, type(exc).__name__
             )
-            return _skipped_result(model, "api_failure")
-        # For a Pydantic ValidationError, `exc.errors()` returns a
-        # structured list of (loc, msg, type, input) tuples that
-        # names the failing field + value. str(exc) gives a
-        # human-readable summary but truncates per-field detail.
-        # We log both so Railway log review can see which field
-        # Haiku/Sonnet broke on without a second round trip.
-        # Previous version (2026-10-07) logged only str(exc) and
-        # we lost ~15 min diagnosing a schema mismatch each time.
-        errors_detail: Any = None
-        try:
-            errors_detail = exc.errors()  # type: ignore[attr-defined]
-        except AttributeError:
-            pass
-        logger.warning(
-            "fleet.llm: structured call failed model=%s err_type=%s err=%s "
-            "pydantic_errors=%s",
-            model,
-            type(exc).__name__,
-            exc,
-            errors_detail,
-        )
-        return _skipped_result(model, "api_failure")
-
-    output = _extract_parsed(resp, schema, log_details=log_details)
-    reasoning = _extract_reasoning(resp)
-
-    # When extraction returned None despite a successful API call,
-    # dump the response shape so the next investigation has evidence.
-    # This fires only on the failing path — healthy calls incur zero
-    # extra logging.
-    if output is None and log_details:
-        stop_reason = getattr(resp, "stop_reason", None)
-        content = getattr(resp, "content", None) or []
-        content_summary: list[dict[str, Any]] = []
-        for i, block in enumerate(content[:3]):
-            block_text = getattr(block, "text", None)
-            content_summary.append(
-                {
-                    "idx": i,
-                    "type": getattr(block, "type", type(block).__name__),
-                    "text_head": (
-                        (block_text[:500] + "…")
-                        if isinstance(block_text, str) and len(block_text) > 500
-                        else block_text
-                    ),
-                    "has_parsed_attr": hasattr(block, "parsed"),
-                    "has_input_attr": hasattr(block, "input"),
-                }
+        else:
+            logger.warning(
+                "fleet.llm: structured call failed model=%s err_type=%s err=%s",
+                model,
+                type(exc).__name__,
+                exc,
             )
-        logger.warning(
-            "fleet.llm: extraction returned None for %s — stop_reason=%s "
-            "parsed_output_is=%r content_blocks=%d first_blocks=%s",
-            schema.__name__,
-            stop_reason,
-            getattr(resp, "parsed_output", "<missing>"),
-            len(content),
-            content_summary,
-        )
+        return _skipped_result(model, "api_failure")
 
     usage = getattr(resp, "usage", None)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
@@ -292,8 +247,8 @@ def structured_call(
     usd = _price_call(model, usage) if usage is not None else 0.0
 
     return LLMCallResult(
-        output=output,
-        reasoning=reasoning,
+        output=_extract_parsed(resp, schema, output_tokens=output_tokens),
+        reasoning=_extract_reasoning(resp),
         model=model,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
@@ -405,91 +360,80 @@ def structured_call_with_backoff(
     return result
 
 
-def _extract_parsed(
-    resp: Any, schema: type[T], *, log_details: bool = True
-) -> T | None:
-    """Pull the parsed Pydantic object out of a `messages.parse` response.
+def _schema_field_names(node: Any) -> set[str]:
+    if isinstance(node, dict):
+        fields = set(node.get("properties", ()))
+        for child in node.values():
+            fields.update(_schema_field_names(child))
+        return fields
+    if isinstance(node, list):
+        return set().union(*(_schema_field_names(child) for child in node))
+    return set()
 
-    Known locations across SDK versions:
-    - `response.parsed_output` — Anthropic SDK ≥0.90 (current).
-    - `response.output_parsed` — alternate attribute name used in
-      some docs; checked for forward-compatibility.
-    - `response.parsed` — legacy direct name.
-    - `response.content[i].parsed` / `.input` — some codepaths put
-      the parsed object on the content block itself.
-    - Fallback: parse the JSON text content ourselves (the SDK
-      serialises the structured output into a text block's `.text`
-      field as JSON).
 
-    Logs the schema-validation error on failure (as WARNING, so the
-    QA tech-health scan sees it later) instead of silently swallowing
-    it. A silent swallow burned us on 2026-10-06 when Sonnet 5's
-    output for QADivergenceReport returned 200 OK but failed Pydantic
-    validation; the caller just got None and fell back to the stub.
-    """
-    # Preferred: top-level attributes.
-    for attr in ("parsed_output", "output_parsed", "parsed"):
-        direct = getattr(resp, attr, None)
-        if isinstance(direct, schema):
-            return direct
-        if isinstance(direct, dict):
-            try:
-                return schema.model_validate(direct)
-            except Exception as exc:  # noqa: BLE001
-                if log_details:
-                    logger.warning(
-                        "fleet.llm: schema validation failed at resp.%s for %s: %s",
-                        attr,
-                        schema.__name__,
-                        exc,
-                    )
+def _validation_metadata(
+    schema: type[BaseModel], *errors: ValidationError
+) -> list[dict[str, Any]]:
+    if not errors:
+        return []
+    fields = _schema_field_names(schema.model_json_schema())
+    return [
+        {
+            "loc": tuple(
+                part if isinstance(part, int) or part in fields else "<key>"
+                for part in detail["loc"]
+            ),
+            "type": detail["type"],
+        }
+        for error in errors
+        for detail in error.errors(
+            include_url=False, include_context=False, include_input=False
+        )
+    ]
 
-    # Fallback: inspect content blocks.
-    import json as _json
 
+def _extract_parsed(resp: Any, schema: type[T], *, output_tokens: int) -> T | None:
+    """Validate the SDK's parsed output, or fall back to its JSON text."""
+    stop_reason = getattr(resp, "stop_reason", None)
     content = getattr(resp, "content", None) or []
-    for i, block in enumerate(content):
-        for attr in ("parsed", "input"):
-            parsed = getattr(block, attr, None)
-            if isinstance(parsed, schema):
+    errors: list[ValidationError] = []
+
+    def validate(value: Any, *, as_json: bool = False) -> T | None:
+        if isinstance(value, schema):
+            return value
+        try:
+            if as_json and isinstance(value, str):
+                return schema.model_validate_json(value)
+            if isinstance(value, dict):
+                return schema.model_validate(value)
+        except ValidationError as exc:
+            errors.append(exc)
+        return None
+
+    if not isinstance(stop_reason, str):
+        stop_reason = None
+    if stop_reason in (None, "end_turn", "stop_sequence"):
+        for attr in ("parsed_output", "output_parsed", "parsed"):
+            if (parsed := validate(getattr(resp, attr, None))) is not None:
                 return parsed
-            if isinstance(parsed, dict):
-                try:
-                    return schema.model_validate(parsed)
-                except Exception as exc:  # noqa: BLE001
-                    if log_details:
-                        logger.warning(
-                            "fleet.llm: schema validation failed at content[%d].%s "
-                            "for %s: %s",
-                            i,
-                            attr,
-                            schema.__name__,
-                            exc,
-                        )
-                    continue
-        # Last resort: the SDK serialises structured output into the
-        # text block as a JSON string.
-        text = getattr(block, "text", None)
-        if isinstance(text, str) and text.strip().startswith(("{", "[")):
-            try:
-                return schema.model_validate(_json.loads(text))
-            except Exception as exc:  # noqa: BLE001
-                if log_details:
-                    logger.warning(
-                        "fleet.llm: schema validation failed at content[%d].text "
-                        "(JSON parse) for %s: %s — raw text head: %r",
-                        i,
-                        schema.__name__,
-                        exc,
-                        text[:200],
-                    )
-                continue
+
+        for block in content:
+            for attr in ("parsed_output", "parsed", "input"):
+                if (parsed := validate(getattr(block, attr, None))) is not None:
+                    return parsed
+            if (
+                parsed := validate(getattr(block, "text", None), as_json=True)
+            ) is not None:
+                return parsed
+
     logger.warning(
-        "fleet.llm: could not extract %s from response — no known location "
-        "returned a valid instance (resp attrs=%s, content blocks=%d)",
+        "fleet.llm: could not extract %s from response — stop_reason=%s "
+        "output_tokens=%d block_types=%s pydantic_errors=%s",
         schema.__name__,
-        [a for a in ("parsed_output", "output_parsed", "parsed") if hasattr(resp, a)],
-        len(content),
+        stop_reason,
+        output_tokens,
+        [getattr(block, "type", type(block).__name__) for block in content],
+        _validation_metadata(schema, *errors),
     )
     return None
 

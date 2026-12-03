@@ -1109,6 +1109,95 @@ class TestSignalTick:
 
 
 class TestMinHoldBrokerStop:
+    @pytest.mark.parametrize("gap_open", [False, True], ids=["touch", "gap"])
+    def test_worst_loss_matches_backtest_on_same_candles(self, monkeypatch, gap_open):
+        from agentfx.api.core.config import settings
+        from agentfx.core.dsl.grammar import (
+            Comparison,
+            EntryConditions,
+            ExitRules,
+            IndicatorCall,
+            SizeRules,
+            StrategySpec,
+        )
+        from agentfx.services import backtest
+
+        monkeypatch.setattr(settings, "PAPER_CATASTROPHIC_STOP_ACCOUNT_PCT", 0.04)
+        instrument, entry, balance, units = "USD_JPY", 150.0, 10_000.0, 10_000
+        now = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
+        candles = _mk_candles_df(3, now)
+        candles[["open", "high", "low", "close"]] = entry
+        # Only the penultimate close produces an entry on the final bar.
+        candles.loc[candles.index[-2], ["high", "close"]] = 151.0
+        spec = StrategySpec(
+            entry=EntryConditions(
+                long=Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=150.5)
+            ),
+            exit=ExitRules(
+                stop_pips=20, target_pips=50, min_hold_bars=3, max_hold_bars=8
+            ),
+            size=SizeRules(risk_pct=0.005),
+        )
+        strategy = backtest.make_strategy("dsl", spec=spec, pip_size=0.01)
+        client = MagicMock()
+        client.get_position.return_value = {"long_units": 0, "short_units": 0}
+        client.get_account_balance.return_value = {
+            "balance": balance,
+            "currency": "USD",
+        }
+        client.get_pricing.side_effect = [[], [{"bid": 149.99, "ask": 150.01}]]
+        client.place_market_order.return_value = {
+            "trade_id": "trade_min_hold",
+            "fill_price": entry,
+            "units": units,
+        }
+        run = _make_run()
+        run.pair = instrument
+        run.parameters = {"leverage": 1}
+        _signal_tick(
+            db=_make_db(),
+            run=run,
+            client=client,
+            strategy=strategy,
+            candle_fetch_fn=MagicMock(return_value=candles),
+            instrument=instrument,
+            granularity_seconds=60,
+            now_utc=now,
+        )
+        order = client.place_market_order.call_args
+        assert order.args == (instrument, units)
+        assert order.kwargs["stop_loss_pips"] == 600
+        assert order.kwargs["take_profit_pips"] is None
+
+        # Simulate the already-resting broker order on the next closed candle.
+        stop = entry - order.kwargs["stop_loss_pips"] * 0.01
+        shock_ts = candles.index[-1] + timedelta(minutes=1)
+        opening = stop - 1 if gap_open else entry
+        candles.loc[shock_ts] = {
+            "open": opening,
+            "low": stop - 2,
+            "high": entry,
+            "close": entry,
+            "volume": 1,
+        }
+        paper_fill = min(stop, opening)
+        paper_loss = (entry - paper_fill) * units / entry
+        monkeypatch.setattr(backtest, "load_price_df_from_db", lambda **_: candles)
+        monkeypatch.setattr(backtest, "_lookup_financing_rates", lambda _: (None, None))
+        result = backtest.run_backtest_from_db(
+            instrument=instrument,
+            strategy_name="dsl",
+            strategy_params={"spec": spec},
+            spread_pips=0.0,
+            leverage=1,
+            capture_signals=True,
+        )
+        (trade,) = result["trades"]
+        assert trade["exit_timestamp"] == shock_ts.isoformat()
+        assert trade["exit_price"] == pytest.approx(paper_fill)
+        assert trade["gross_pnl_dollars"] == pytest.approx(-paper_loss)
+        assert trade["position_size"] == units
+
     @pytest.mark.parametrize(
         (
             "instrument",
