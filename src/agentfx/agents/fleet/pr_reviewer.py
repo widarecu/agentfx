@@ -49,7 +49,8 @@ RULES = (
     "planning/runbooks/delivery-pipeline.md",
 )
 MAX_RULE_BYTES = 64_000
-MAX_OUTPUT_TOKENS = 4096
+# Adaptive thinking counts toward the same limit as the structured review.
+MAX_OUTPUT_TOKENS = 32_768
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
 COST_NOTICE = "Estimated review cost exceeds the daily budget. Split the PR or ask Wilson to approve this commit."
 ZERO_BUDGET = "review budget is 0"
