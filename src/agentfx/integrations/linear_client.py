@@ -177,11 +177,13 @@ def file_case_finding(
                     raise RuntimeError(
                         f"Missing valid Linear completion date for {canonical}"
                     )
-                if not any(
-                    time > effective
+                post_fix_items = tuple(
+                    item
                     for item in spec.evidence_items
                     if (time := _parse_timestamp(item.observed_at)) is not None
-                ):
+                    and time > effective
+                )
+                if not post_fix_items:
                     verdict = "explained"
                     return result("skipped:explained")
                 verdict = "came_back"
@@ -201,7 +203,18 @@ def file_case_finding(
                 if _issue_state(existing) == "open":
                     for link in links:
                         _ensure_related(client, recurrence_id, link["id"])
-                    outcome = _comment_on_open_issue(client, existing, spec, now=now)
+                    recurrence_spec = replace(
+                        spec,
+                        evidence_items=post_fix_items,
+                        evidence=(
+                            spec.evidence
+                            if len(post_fix_items) == len(spec.evidence_items)
+                            else ""
+                        ),
+                    )
+                    outcome = _comment_on_open_issue(
+                        client, existing, recurrence_spec, now=now
+                    )
                     verdict = (
                         "known_no_new_evidence"
                         if outcome.action == "skipped:no_new_evidence"
@@ -233,11 +246,17 @@ def file_case_finding(
                 client, team_key=team_key, spec=spec, now=now
             )
         else:
-            spec = replace(
-                spec, body=_render_recurrence_body(spec, target, list(targets.values()))
+            recurrence_spec = replace(
+                spec,
+                body=_render_recurrence_body(spec, target, list(targets.values())),
+                evidence_items=post_fix_items,
             )
             created = _create_triage_issue(
-                client, team_key=team_key, spec=spec, now=now, issue_id=recurrence_id
+                client,
+                team_key=team_key,
+                spec=recurrence_spec,
+                now=now,
+                issue_id=recurrence_id,
             )
             if created:
                 try:

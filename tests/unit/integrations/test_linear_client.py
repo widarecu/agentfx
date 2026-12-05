@@ -673,6 +673,39 @@ class TestEvidenceGates:
         assert result.verdict == "known_no_new_evidence"
         assert linear.writes == []
 
+    @pytest.mark.parametrize(
+        "pre_fix_time", [None, "2026-11-27T00:00:00Z", "2026-11-28T06:41:39Z"]
+    )
+    def test_open_recurrence_ignores_uncited_pre_fix_evidence(
+        self, linear, pre_fix_time
+    ):
+        match = linear_client.CaseLink("AFX-115", "AFX-115")
+        linear.issues[match.issue_id] = _issue(
+            match.identifier, "completed", "Done", completedAt="2026-11-28T06:41:39Z"
+        )
+        already_cited = linear_client.FindingEvidence(
+            "trade_cited", "2026-11-29T00:00:00Z"
+        )
+        older = linear_client.FindingEvidence("trade_older", pre_fix_time)
+        initial_old = linear_client.FindingEvidence("trade_initial_old", pre_fix_time)
+        first = linear_client.file_case_finding(
+            _spec(evidence_items=(already_cited, initial_old)), case=match
+        )
+        assert first.action == "created"
+        assert initial_old.id not in linear.issues[first.issue_id]["description"]
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(already_cited, older)), case=match
+        )
+
+        assert result.action == "skipped:no_new_evidence"
+        assert result.verdict == "known_no_new_evidence"
+        assert result.evidence_items == (already_cited, older)
+        assert result.issue_id == first.issue_id
+        assert [action for action, _ in linear.writes] == [
+            "issueCreate",
+            "issueRelationCreate",
+        ]
+
     @pytest.mark.parametrize("night", ["2026-11-29", "2026-11-30"])
     def test_historical_evidence_replay(self, linear, monkeypatch, night):
         from agentfx.agents.fleet import case_recall
