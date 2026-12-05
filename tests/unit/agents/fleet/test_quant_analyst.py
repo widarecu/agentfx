@@ -905,6 +905,7 @@ class TestDivergenceReportTicketWiring:
                 qa, "_snapshot_run", return_value=snapshot or {"run_id": "run_1"}
             ),
             patch.object(qa, "_call_sonnet", return_value=llm_result),
+            patch.object(qa, "prepare_case_filer", return_value=(None, "")),
             patch.object(qa, "record_decision") as rec_dec,
             patch("agentfx.integrations.linear_client.file_finding", **file_kwargs),
             patch("agentfx.notifications.email.send_agent_message") as send_msg,
@@ -1137,6 +1138,7 @@ class TestTechHealthLinearFiling:
         )
         with (
             patch.object(qa, "_call_sonnet_tech", return_value=llm_result),
+            patch.object(qa, "prepare_case_filer", return_value=(None, "")),
             patch.object(qa, "record_decision") as rec_dec,
             patch(
                 "agentfx.integrations.linear_client.file_finding", **file_kwargs
