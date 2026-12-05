@@ -95,7 +95,8 @@ SYSTEM_PROMPT = (
     "(4) exposing, logging, or forwarding a secret or credential. "
     "First return exactly one disposition for each prior_findings ID: fixed, not_fixed, or withdrawn, "
     "with a one-line reason. For not_fixed, put the current location, severity, and verification "
-    "in assessment if they changed; otherwise use null. Use null for fixed or withdrawn. "
+    "in assessment if they changed; otherwise use null. If an open finding has no line, "
+    "use the assessment to cite its relevant current line where possible. Use null for fixed or withdrawn. "
     "Critical, high, and medium findings can only be fixed when their cited line changed "
     "or their file was removed. Never withdraw high/critical findings or downgrade a prior blocker. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
@@ -454,13 +455,16 @@ def _changed_lines(patch: str, *, old: bool = False) -> set[int]:
     return lines
 
 
-def _project_line(line: int | None, patch: str) -> int | None:
-    """Map an unchanged old line into the new head; deleted lines have no anchor."""
+def _project_line(
+    line: int | None, patch: str, *, keep_replacement: bool = False
+) -> int | None:
+    """Map an old line to its new location, optionally following a single-line replacement."""
     if line is None or not patch:
         return line
     old = new = offset = 0
     inside = False
-    for part in patch.split("\n"):
+    parts = [part for part in patch.split("\n") if not part.startswith("\\")]
+    for index, part in enumerate(parts):
         if part.startswith("@@"):
             match = HUNK_HEADER.match(part)
             if not match:
@@ -481,6 +485,16 @@ def _project_line(line: int | None, patch: str) -> int | None:
             new += 1
         elif inside and part.startswith("-"):
             if old == line:
+                if (
+                    keep_replacement
+                    and not parts[index - 1].startswith(("-", "+"))
+                    and index + 1 < len(parts)
+                    and parts[index + 1].startswith("+")
+                    and not any(
+                        p.startswith(("-", "+")) for p in parts[index + 2 : index + 3]
+                    )
+                ):
+                    return new
                 return None
             old += 1
         elif inside and part.startswith("+"):
@@ -592,10 +606,16 @@ def _review_result(
             or finding.line in deleted_lines.get(finding.file, set())
         )
 
-    def project(finding: Finding | SettledFinding) -> int | None:
+    def project(
+        finding: Finding | SettledFinding, *, keep_replacement: bool = False
+    ) -> int | None:
         if changes is None or (finding.file in changes and not changes[finding.file]):
             return None
-        return _project_line(finding.line, patches.get(finding.file, ""))
+        return _project_line(
+            finding.line,
+            patches.get(finding.file, ""),
+            keep_replacement=keep_replacement,
+        )
 
     # Persistent IDs don't move. Exact path/description/location matching uses
     # anchors projected into the current head, rather than collapsing same-text findings.
@@ -679,11 +699,12 @@ def _review_result(
             f"{finding.problem} — {reason}"
         )
         if status == "not_fixed":
-            active[finding_id] = (
-                finding
-                if latest is not None
-                else finding.model_copy(update={"line": projected_lines[finding_id]})
-            )
+            if latest is None:
+                line = projected_lines[finding_id]
+                if line is None:
+                    line = project(finding, keep_replacement=True)
+                finding = finding.model_copy(update={"line": line})
+            active[finding_id] = finding
         else:
             settled[finding_id] = SettledFinding(
                 file=finding.file,

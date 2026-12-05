@@ -1137,6 +1137,57 @@ def test_prior_blocker_settlement_requires_evidence(
     assert gh.posts[-1][2] == event
 
 
+@pytest.mark.parametrize(
+    ("replacement", "line", "fix_at", "event"),
+    [
+        ("@@ -10 +11 @@\n-old\n+still broken", 11, 11, "APPROVE"),
+        ("@@ -10 +11 @@\n-old\n+still broken", 11, 12, "REQUEST_CHANGES"),
+        (
+            "@@ -10 +11,2 @@\n-old\n+still broken\n+another line",
+            None,
+            11,
+            "REQUEST_CHANGES",
+        ),
+    ],
+)
+def test_open_blocker_follows_only_unambiguous_replacement(
+    sweep, replacement, line, fix_at, event
+):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity="high")
+    disposition = _disposition(
+        finding_id=reviewer._finding_id(finding),
+        status="not_fixed",
+        reason="Still broken.",
+    )
+    call.side_effect = [
+        _result(_review(findings=[finding])),
+        _result(_review(dispositions=[disposition])),
+        _result(
+            _review(
+                dispositions=[
+                    disposition.model_copy(
+                        update={"status": "fixed", "reason": "This edit fixes it."}
+                    )
+                ]
+            )
+        ),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": replacement}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    assert history.open_findings[0].line == line
+
+    head = "4" * 40
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = {"ci.yml": f"@@ -{fix_at} +{fix_at} @@\n-old\n+new"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert next(post[2] for post in gh.posts if post[1] == head) == event
+
+
 @pytest.mark.parametrize("severity", ["high", "critical"])
 def test_severe_repeat_of_settled_finding_blocks(sweep, severity):
     db, gh, _, call, _ = sweep
