@@ -73,7 +73,16 @@ UNREADABLE_DIFF_NOTICE = (
     "Split the PR or ask Wilson to approve this commit."
 )
 COST_NOTICE = "Estimated review cost exceeds the daily budget. Split the PR or ask Wilson to approve this commit."
-SKIP_NOTICES = (DIFF_NOTICE, COST_NOTICE, UNREADABLE_DIFF_NOTICE)
+COVERAGE_NOTICE = (
+    "Automated review did not confirm coverage of every changed file. "
+    "Ask Wilson to review this commit."
+)
+COMMENT_STATUSES = {
+    DIFF_NOTICE: "skipped_too_large",
+    COST_NOTICE: "skipped_too_large",
+    UNREADABLE_DIFF_NOTICE: "skipped_unreadable",
+    COVERAGE_NOTICE: "skipped_incomplete",
+}
 ZERO_BUDGET = "review budget is 0"
 SYSTEM_PROMPT = (
     "Review this delivery-pipeline PR independently. Identify correctness, security, and rollout risks. "
@@ -86,16 +95,26 @@ SYSTEM_PROMPT = (
     "(4) exposing, logging, or forwarding a secret or credential. "
     "First return exactly one disposition for each prior_findings ID: fixed, not_fixed, or withdrawn, "
     "with a one-line reason. For not_fixed, put the current location, severity, and verification "
-    "in assessment if they changed; otherwise use null. Use null for fixed or withdrawn. "
+    "in assessment if they changed; otherwise use null. If an open finding has no line, "
+    "use the assessment to cite its relevant current line where possible. Use null for fixed or withdrawn. "
+    "Critical, high, and medium findings can only be fixed when the file was removed or "
+    "a line in the same file changed within 10 lines of the cited line. If no line was cited, "
+    "a change anywhere in that file counts. Never withdraw high/critical findings or downgrade a prior blocker. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
-    "findings, including settled_findings or paraphrases of them, unless a verified regression "
-    "reintroduces a settled defect on a line changed since the previous reviewed head. "
+    "findings unless reporting a high/critical concern or a verified regression "
+    "that reintroduces a settled defect on a line changed since the previous reviewed head. "
     "Legacy review prose is context only. "
-    "On a re-review, report new medium/low findings only on lines changed since the previous reviewed "
-    "head, using current-head line numbers; use the full diff only to verify prior findings and examine "
-    "new critical or high risks. Use the PR description to read the author's answers to earlier questions. "
+    "On a re-review, use current-head line numbers and focus medium/low findings on changed lines. "
+    "Treat medium/low findings as changed when the comparison is unavailable, the file has an "
+    "unknown patch (an empty string), the file was removed, or the changed file has a patch "
+    "but the finding has no line number. "
+    "A file omitted from a successful comparison is unchanged, but review any PR file "
+    "omitted from the prior review's coverage as if it were a first review. "
+    "Use the PR description to read the author's answers to earlier questions. "
     "If you cannot verify a concern from the supplied evidence, mark its verification cannot_verify "
-    "and phrase the concern as a question. These questions never block. "
+    "and phrase the concern as a question. High/critical concerns still block. "
+    "Return the exact paths of all files you actually reviewed in reviewed_files, "
+    "using changed_files for the expected paths. "
     "Severity: critical = immediate severe harm (e.g. a workflow exposes production credentials); "
     "high = a serious security or correctness failure (e.g. an unreviewed PR can merge); "
     "medium = a real defect or canonical-doc contradiction that causes wrong behavior "
@@ -113,6 +132,7 @@ _TERMINAL_STATUSES = (
     "changes_requested",
     "skipped_too_large",
     "skipped_unreadable",
+    "skipped_incomplete",
     "escalated",
     "error",
 )
@@ -122,6 +142,7 @@ _reported_mint_failures: set[str] = set()
 
 Severity = Literal["low", "medium", "high", "critical"]
 BLOCKING_SEVERITIES = frozenset({"medium", "high", "critical"})
+SEVERE = frozenset({"high", "critical"})
 SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 Settlement = Literal["fixed", "withdrawn"]
 
@@ -147,6 +168,7 @@ class Review(BaseModel):
     summary: str
     findings: list[Finding]
     dispositions: list[Disposition]
+    reviewed_files: list[str]
 
 
 class RecordedFinding(Finding):
@@ -165,6 +187,7 @@ class ReviewHistory(BaseModel):
     head_sha: str
     open_findings: list[RecordedFinding]
     settled: dict[str, SettledFinding]
+    reviewed_files: list[str] | None = None
 
 
 class GitHubUnavailable(RuntimeError):
@@ -270,9 +293,9 @@ class GitHub:
 
     def changes_since(
         self, previous: str, head: str, char_limit: int
-    ) -> dict[str, str]:
+    ) -> dict[str, str | None] | None:
         if not COMMIT_SHA.fullmatch(previous) or not COMMIT_SHA.fullmatch(head):
-            return {}
+            return None
         raw = self._raw(
             f"/compare/{previous}...{head}",
             "application/vnd.github+json",
@@ -281,7 +304,7 @@ class GitHub:
         )
         data = json.loads(raw)
         if not isinstance(data, dict):
-            return {}
+            return None
         # GitHub compares from the merge base; after a rewrite it isn't a head-to-head diff.
         merge_base = data.get("merge_base_commit")
         files = data.get("files")
@@ -289,16 +312,30 @@ class GitHub:
             not isinstance(merge_base, dict)
             or merge_base.get("sha") != previous
             or not isinstance(files, list)
+            or len(files) >= 300  # GitHub's compare endpoint caps the file list.
         ):
-            return {}
-        return {
-            file["filename"]: file["patch"]
-            for file in files
-            if isinstance(file, dict)
-            and isinstance(file.get("filename"), str)
-            and isinstance(file.get("patch"), str)
-            and file.get("status") != "removed"
-        }
+            return None
+        changes: dict[str, str | None] = {}
+        for file in files:
+            if not isinstance(file, dict) or not isinstance(file.get("filename"), str):
+                return None
+            path = file["filename"]
+            patch = file.get("patch")
+            if file.get("status") == "removed":
+                changes[path] = None
+            elif isinstance(patch, str) and all(
+                sum(line.startswith(prefix) for line in patch.split("\n"))
+                == file.get(key)
+                for prefix, key in (("+", "additions"), ("-", "deletions"))
+            ):
+                changes[path] = patch
+            else:
+                changes[path] = ""
+            if file.get("status") == "renamed" and isinstance(
+                file.get("previous_filename"), str
+            ):
+                changes[file["previous_filename"]] = ""
+        return changes
 
     def rule(self, path: str, sha: str) -> str:
         return self._raw(
@@ -407,15 +444,16 @@ def _diff_has_unreadable_file(files: list[dict], sections: list[list[str]]) -> b
     return False
 
 
-def _added_lines(patch: str) -> set[int]:
+def _changed_lines(patch: str, *, old: bool = False) -> set[int]:
     lines = set()
     line = None
+    prefix = "-" if old else "+"
     for part in patch.split("\n"):
         if part.startswith("@@"):
             match = HUNK_HEADER.match(part)
-            line = int(match[3]) if match else None
-        elif line is not None and part.startswith(("+", " ")):
-            if part.startswith("+"):
+            line = int(match[1 if old else 3]) if match else None
+        elif line is not None and part.startswith((prefix, " ")):
+            if part.startswith(prefix):
                 lines.add(line)
             line += 1
     return lines
@@ -464,17 +502,17 @@ def _visible_review(body: str) -> str:
 def _last_history(prior_reviews: list[dict[str, str]]) -> ReviewHistory | None:
     for item in reversed(prior_reviews):
         _, marker, payload = item["body"].rpartition(HISTORY_PREFIX)
-        if not marker or not payload.endswith(HISTORY_SUFFIX):
-            # Legacy reviews are prose context, not a source of finding IDs.
-            continue
-        try:
-            history = ReviewHistory.model_validate_json(
-                payload.removesuffix(HISTORY_SUFFIX)
-            )
-        except ValidationError:
-            continue
-        if history.head_sha == item["commit"]:
-            return history
+        if marker and payload.endswith(HISTORY_SUFFIX):
+            try:
+                history = ReviewHistory.model_validate_json(
+                    payload.removesuffix(HISTORY_SUFFIX)
+                )
+                if history.head_sha == item["commit"]:
+                    return history
+            except ValidationError:
+                pass
+        if item.get("verdict") == "CHANGES_REQUESTED":
+            return None
     return None
 
 
@@ -500,17 +538,21 @@ def _blocks(
     finding: Finding, on_changed_line: bool, prior_blocked: bool = False
 ) -> bool:
     return (
-        finding.verification == "verified"
-        and finding.severity in BLOCKING_SEVERITIES
-        and (finding.severity != "medium" or on_changed_line or prior_blocked)
+        prior_blocked
+        or finding.severity in SEVERE
+        or (
+            finding.verification == "verified"
+            and finding.severity == "medium"
+            and on_changed_line
+        )
     )
 
 
-def _report_rank(finding: Finding, blocks: bool) -> tuple[bool, bool, int, str, str]:
+def _report_rank(finding: Finding, blocks: bool) -> tuple[bool, int, bool, str, str]:
     return (
         blocks,
-        finding.verification == "verified",
         SEVERITY_RANK[finding.severity],
+        finding.verification == "verified",
         finding.problem,
         finding.fix,
     )
@@ -520,7 +562,8 @@ def _review_result(
     output: Review,
     history: ReviewHistory | None,
     head: str,
-    changes: dict[str, str] | None,
+    changes: dict[str, str | None] | None,
+    changed_files: set[str],
 ) -> tuple[str, str]:
     prior = {f.finding_id: f for f in history.open_findings} if history else {}
     dispositions = {d.finding_id: d for d in output.dispositions}
@@ -536,25 +579,65 @@ def _review_result(
     ):
         raise ValueError("invalid prior finding dispositions")
 
-    patches = changes or {}
-    changed_lines = {path: _added_lines(patch) for path, patch in patches.items()}
+    patches = {path: patch for path, patch in (changes or {}).items() if patch}
+    changed_lines = {path: _changed_lines(patch) for path, patch in patches.items()}
+    deleted_lines = {
+        path: _changed_lines(patch, old=True) for path, patch in patches.items()
+    }
+    first_pass_files = (
+        changed_files.difference(history.reviewed_files)
+        if history is not None and history.reviewed_files is not None
+        else set()
+    )
 
     def on_changed_line(finding: Finding) -> bool:
-        return finding.line in changed_lines.get(finding.file, set())
+        if (
+            changes is None
+            or finding.file in first_pass_files
+            or (finding.file in changes and not changes[finding.file])
+        ):
+            return True
+        return finding.file in changed_lines and (
+            finding.line is None or finding.line in changed_lines[finding.file]
+        )
+
+    def can_confirm_fix(finding: Finding) -> bool:
+        if changes is None:
+            return False
+        path, line = finding.file, finding.line
+        patch = changes.get(path, "")
+        if patch is None:
+            return True
+        if not patch:
+            return False
+        added, deleted = changed_lines[path], deleted_lines[path]
+        if line is None:
+            return bool(added or deleted)
+        if any(abs(old - line) <= 10 for old in deleted):
+            return True
+        projected = _project_line(line, patch)
+        return projected is not None and any(
+            abs(new - projected) <= 10 for new in added
+        )
+
+    def project(finding: Finding | SettledFinding) -> int | None:
+        if changes is None or (finding.file in changes and not changes[finding.file]):
+            return None
+        return _project_line(finding.line, patches.get(finding.file, ""))
 
     # Persistent IDs don't move. Exact path/description/location matching uses
     # anchors projected into the current head, rather than collapsing same-text findings.
     projected_lines = {
-        finding_id: _project_line(finding.line, patches.get(finding.file, ""))
-        for finding_id, finding in prior.items()
+        finding_id: project(finding) for finding_id, finding in prior.items()
+    }
+    confirmed_fixes = {
+        finding_id for finding_id, finding in prior.items() if can_confirm_fix(finding)
     }
     for finding_id, line in projected_lines.items():
         if line is not None:
             prior[finding_id] = prior[finding_id].model_copy(update={"line": line})
     settled = {
-        finding_id: finding.model_copy(
-            update={"line": _project_line(finding.line, patches.get(finding.file, ""))}
-        )
+        finding_id: finding.model_copy(update={"line": project(finding)})
         for finding_id, finding in (history.settled.items() if history else ())
     }
     prior_anchors = Counter(_finding_id(finding) for finding in prior.values())
@@ -570,20 +653,44 @@ def _review_result(
     for finding in output.findings:
         reports[_finding_id(finding)].append(finding)
     active: dict[str, RecordedFinding] = {}
+    consumed_anchors = set()
     parts = [output.summary.strip()]
     for finding_id, finding in prior.items():
         disposition = dispositions[finding_id]
         status = disposition.status
+        reason = disposition.reason
+        if (
+            status == "fixed"
+            and finding.severity in BLOCKING_SEVERITIES
+            and finding_id not in confirmed_fixes
+        ):
+            status, reason = (
+                "not_fixed",
+                "No confirmed change near the finding in the cited file or removal of that file.",
+            )
+        elif status == "withdrawn" and finding.severity in SEVERE:
+            status, reason = (
+                "not_fixed",
+                "High and critical findings cannot be withdrawn.",
+            )
         anchor = _finding_id(finding)
-        latest = disposition.assessment
-        if latest is None and prior_anchors[anchor] == 1 and anchor in reports:
+        candidates = [disposition.assessment] if disposition.assessment else []
+        if status == "not_fixed" and prior_anchors[anchor] == 1 and anchor in reports:
+            candidates.extend(reports[anchor])
+            consumed_anchors.add(anchor)
+        latest = None
+        if status == "not_fixed" and candidates:
             latest = max(
-                reports[anchor],
+                candidates,
                 key=lambda report: _report_rank(
                     report, _blocks(report, on_changed_line(report), finding.blocks)
                 ),
             )
-        if status == "not_fixed" and latest is not None:
+            if (
+                finding.blocks
+                and SEVERITY_RANK[latest.severity] < SEVERITY_RANK[finding.severity]
+            ):
+                latest = latest.model_copy(update={"severity": finding.severity})
             finding = RecordedFinding(
                 **latest.model_dump(),
                 finding_id=finding_id,
@@ -591,22 +698,20 @@ def _review_result(
             )
         assessment = ""
         if status == "not_fixed" and latest is not None:
-            label = (
-                finding.severity
-                if finding.verification == "verified"
-                else "cannot verify"
-            )
+            label = finding.severity
+            if finding.verification == "cannot_verify":
+                label += "; cannot verify"
             assessment = f" [{label}]"
         parts.append(
             f"- [{status.replace('_', ' ')}]{assessment} `{_location(finding)}`: "
-            f"{finding.problem} — {disposition.reason}"
+            f"{finding.problem} — {reason}"
         )
         if status == "not_fixed":
-            active[finding_id] = (
-                finding
-                if latest is not None
-                else finding.model_copy(update={"line": projected_lines[finding_id]})
-            )
+            if latest is None:
+                finding = finding.model_copy(
+                    update={"line": projected_lines[finding_id]}
+                )
+            active[finding_id] = finding
         else:
             settled[finding_id] = SettledFinding(
                 file=finding.file,
@@ -618,7 +723,9 @@ def _review_result(
     new_findings: dict[str, tuple[RecordedFinding, str]] = {}
     for finding in output.findings:
         finding_id = _finding_id(finding)
-        if finding_id in prior_anchors:
+        if finding_id in consumed_anchors or (
+            finding_id in prior_anchors and finding.severity not in SEVERE
+        ):
             continue
         has_verified_location = (
             finding.verification == "verified" and finding.line is not None
@@ -627,16 +734,20 @@ def _review_result(
             not has_verified_location
             and _finding_signature(finding) in unlocated_settlements
         )
-        if matches_settled:
-            if finding.verification != "verified" or not on_changed_line(finding):
+        if matches_settled and finding.severity not in SEVERE:
+            if not has_verified_location or finding.line not in changed_lines.get(
+                finding.file, set()
+            ):
                 continue
         if matches_settled or finding_id in prior or finding_id in settled:
             finding_id = _finding_id(finding, head)
         prefix = f"[{finding.severity}]"
-        if finding.verification == "cannot_verify":
+        if finding.verification == "cannot_verify" and finding.severity not in SEVERE:
             parts.append(f"- [cannot verify] `{_location(finding)}`: {finding.problem}")
             continue
-        blocks = _blocks(finding, changes is None or on_changed_line(finding))
+        if finding.verification == "cannot_verify":
+            prefix += " [cannot verify]"
+        blocks = _blocks(finding, on_changed_line(finding))
         if (
             changes is not None
             and finding.severity in ("medium", "low")
@@ -660,7 +771,10 @@ def _review_result(
         active[finding_id] = finding
         parts.append(rendered)
     snapshot = ReviewHistory(
-        head_sha=head, open_findings=list(active.values()), settled=settled
+        head_sha=head,
+        open_findings=list(active.values()),
+        settled=settled,
+        reviewed_files=sorted(changed_files.intersection(output.reviewed_files)),
     )
     payload = (
         snapshot.model_dump_json()
@@ -1014,7 +1128,6 @@ def _publish(
     pr: dict,
     reviewer: str,
     *,
-    comment_status: str = "skipped_too_large",
     prior_rejections: list[dict[str, str]] | None = None,
 ) -> None:
     assert row.verdict and row.review_body
@@ -1026,11 +1139,13 @@ def _publish(
         db.commit()
         return
     gh.post_review(row.pr_number, row.head_sha, row.verdict, row.review_body)
-    row.status = {
-        "APPROVE": "approved",
-        "REQUEST_CHANGES": "changes_requested",
-        "COMMENT": comment_status,
-    }[row.verdict]
+    row.status = (
+        COMMENT_STATUSES[row.review_body]
+        if row.verdict == "COMMENT"
+        else {"APPROVE": "approved", "REQUEST_CHANGES": "changes_requested"}[
+            row.verdict
+        ]
+    )
     row.last_error = None
     db.commit()
     _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
@@ -1050,7 +1165,7 @@ def _existing_review(gh: GitHub, row: PRReviewRun, reviewer: str) -> dict | None
             elif (
                 latest is None
                 and state == "COMMENTED"
-                and review.get("body") in SKIP_NOTICES
+                and review.get("body") in COMMENT_STATUSES
             ):
                 latest = review
     return latest
@@ -1086,12 +1201,21 @@ def _review_one(
             "APPROVED": "approved",
             "CHANGES_REQUESTED": "changes_requested",
             "DISMISSED": "error",
-            "COMMENTED": "skipped_too_large",
+            "COMMENTED": COMMENT_STATUSES.get(
+                existing.get("body"), "skipped_too_large"
+            ),
         }[state]
         db.commit()
         if state != "DISMISSED":
             _complete(db, gh, row, pr, reviewer)
         return
+    if row.verdict == "APPROVE":
+        pending_history = _last_history(
+            [{"commit": sha, "body": row.review_body or ""}]
+        )
+        if pending_history is None or not pending_history.reviewed_files:
+            row.verdict = row.review_body = None
+            db.commit()
     prior_reviews = _prior_reviews(db, gh, number, sha, reviewer)
     prior_rejections = [
         item for item in prior_reviews if item["verdict"] == "CHANGES_REQUESTED"
@@ -1124,18 +1248,12 @@ def _review_one(
         row.attempts += 1
         row.status = "running"
         db.commit()
-        comment_status = (
-            "skipped_unreadable"
-            if row.review_body == UNREADABLE_DIFF_NOTICE
-            else "skipped_too_large"
-        )
         _publish(
             db,
             gh,
             row,
             pr,
             reviewer,
-            comment_status=comment_status,
             prior_rejections=prior_rejections,
         )
         return
@@ -1174,12 +1292,12 @@ def _review_one(
     except ReviewTooLarge:
         row.verdict, row.review_body = "COMMENT", DIFF_NOTICE
         db.commit()
-        _publish(db, gh, row, pr, reviewer, comment_status="skipped_too_large")
+        _publish(db, gh, row, pr, reviewer)
         return
     except ReviewUnreadable:
         row.verdict, row.review_body = "COMMENT", UNREADABLE_DIFF_NOTICE
         db.commit()
-        _publish(db, gh, row, pr, reviewer, comment_status="skipped_unreadable")
+        _publish(db, gh, row, pr, reviewer)
         return
 
     issue_id, _ = ticket_for_pr(pr)
@@ -1188,7 +1306,14 @@ def _review_one(
         {"id": issue_id, "title": ticket.get("title") or ""} if issue_id else None
     )
     history = _last_history(prior_reviews)
-    previous = prior_reviews[-1]["commit"] if prior_reviews else None
+    latest = prior_reviews[-1] if prior_reviews else None
+    previous = (
+        history.head_sha
+        if history
+        else latest["commit"]
+        if latest and latest["verdict"] != "CHANGES_REQUESTED"
+        else None
+    )
     changes = None
     if previous:
         try:
@@ -1201,9 +1326,9 @@ def _review_one(
             ReviewTooLarge,
             ValueError,
         ):
-            # An unavailable comparison is not evidence that any line changed.
-            changes = {}
+            pass
     bounded_prior = _bounded_prior_reviews(prior_reviews)
+    changed_files = [file["filename"] for file in files]
     user = json.dumps(
         {
             "pr": {
@@ -1225,6 +1350,7 @@ def _review_one(
             "changes_since_previous_review": changes,
             "base_rules": base_rules,
             "head_rules": proposed_rules,
+            "changed_files": changed_files,
             "diff": diff,
         }
     )
@@ -1235,7 +1361,7 @@ def _review_one(
     if estimate > daily_budget:
         row.verdict, row.review_body = "COMMENT", COST_NOTICE
         db.commit()
-        _publish(db, gh, row, pr, reviewer, comment_status="skipped_too_large")
+        _publish(db, gh, row, pr, reviewer)
         return
     if (cost or 0) + estimate > daily_budget:
         row.attempts -= 1
@@ -1282,12 +1408,18 @@ def _review_one(
             _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
     try:
-        row.verdict, row.review_body = _review_result(output, history, sha, changes)
+        row.verdict, row.review_body = _review_result(
+            output, history, sha, changes, set(changed_files)
+        )
     except ValueError as exc:
         _failed(db, row, str(exc))
         if row.status == "error":
             _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
+    if row.verdict == "APPROVE" and not set(changed_files).issubset(
+        output.reviewed_files
+    ):
+        row.verdict, row.review_body = "COMMENT", COVERAGE_NOTICE
     db.commit()
     _publish(
         db,
