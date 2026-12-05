@@ -599,7 +599,14 @@ class TestEvidenceGates:
         assert linear.writes == []
         related = (linear_client.CaseLink("AFX-52", "AFX-52"),)
         first = linear_client.file_case_finding(spec, case=match, related=related)
-        again = linear_client.file_case_finding(spec, case=match, related=related)
+        again = linear_client.file_case_finding(
+            spec,
+            case=match,
+            related=(
+                *related,
+                linear_client.CaseLink(first.issue_id, first.identifier),
+            ),
+        )
         assert (first.action, first.verdict, first.canonical_case_identifier) == (
             "created",
             "came_back",

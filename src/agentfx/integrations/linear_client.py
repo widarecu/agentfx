@@ -190,17 +190,17 @@ def file_case_finding(
                 }
                 targets.update(recurrence_history)
                 targets.pop(target["id"], None)
-                links = [target, *targets.values()]
                 recurrence_id = _stable_linear_id(f"recurrence:{target['id']}")
-                if recurrence_id in targets:
+                if recurrence_id in recurrence_history:
                     raise RuntimeError(f"Recurrence cycle for {canonical}")
+                targets.pop(recurrence_id, None)
+                links = [target, *targets.values()]
                 existing = _fetch_issue(client, recurrence_id)
                 if existing is None:
                     break
                 if _issue_state(existing) == "open":
                     for link in links:
-                        if link["id"] != recurrence_id:
-                            _ensure_related(client, recurrence_id, link["id"])
+                        _ensure_related(client, recurrence_id, link["id"])
                     return result("skipped:recurrence_exists", issue=existing)
                 recurrence_history[target["id"]] = target
                 chain = _canonical_chain(client, existing)
