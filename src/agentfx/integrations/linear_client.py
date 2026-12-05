@@ -201,7 +201,18 @@ def file_case_finding(
                 if _issue_state(existing) == "open":
                     for link in links:
                         _ensure_related(client, recurrence_id, link["id"])
-                    return result("skipped:recurrence_exists", issue=existing)
+                    outcome = _comment_on_open_issue(client, existing, spec, now=now)
+                    verdict = (
+                        "known_no_new_evidence"
+                        if outcome.action == "skipped:no_new_evidence"
+                        else "known_open"
+                    )
+                    return result(
+                        outcome.action,
+                        filed=outcome.filed,
+                        reason=outcome.reason,
+                        issue=existing,
+                    )
                 recurrence_history[target["id"]] = target
                 chain = _canonical_chain(client, existing)
                 if not chain or chain[-1]["id"] in recurrence_history:

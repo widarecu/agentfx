@@ -612,7 +612,10 @@ class TestEvidenceGates:
             "came_back",
             "AFX-115",
         )
-        assert again.action == "skipped:recurrence_exists"
+        assert (again.action, again.verdict) == (
+            "skipped:no_new_evidence",
+            "known_no_new_evidence",
+        )
         assert again.issue_id == first.issue_id
         assert linear.relations[first.issue_id] == {
             "AFX-115",
@@ -624,6 +627,40 @@ class TestEvidenceGates:
         body = linear.writes[0][1]["description"]
         assert "**Recurrence of:** [AFX-115]" in body
         assert all(f"[{ident}]" in body for ident in ("AFX-49", "AFX-42", "AFX-52"))
+
+    def test_existing_recurrence_is_commented_only_for_fresh_evidence(self, linear):
+        match = linear_client.CaseLink("AFX-115", "AFX-115")
+        linear.issues[match.issue_id] = _issue(
+            match.identifier, "completed", "Done", completedAt="2026-11-28T06:41:39Z"
+        )
+        old = linear_client.FindingEvidence("trade_initial", "2026-11-29T00:00:00Z")
+        new = linear_client.FindingEvidence("trade_fresh", "2026-11-30T00:00:00Z", -7.0)
+        first = linear_client.file_case_finding(
+            _spec(evidence_items=(old,)), case=match
+        )
+        spec = _spec(evidence_items=(old, new))
+        commented = linear_client.file_case_finding(spec, case=match)
+        repeated = linear_client.file_case_finding(spec, case=match)
+
+        assert (commented.action, commented.verdict) == ("commented", "known_open")
+        assert commented.filed
+        assert commented.issue_id == first.issue_id
+        assert commented.identifier == first.identifier
+        assert (
+            commented.case_identifier
+            == commented.canonical_case_identifier
+            == "AFX-115"
+        )
+        assert commented.cost_pnl == -7.0
+        assert repeated.action == "skipped:no_new_evidence"
+        assert not repeated.filed
+        [(action, payload)] = [
+            write for write in linear.writes if write[0] == "commentCreate"
+        ]
+        assert action == "commentCreate"
+        assert payload["issueId"] == first.issue_id
+        assert new.id in payload["body"] and old.id not in payload["body"]
+        assert [action for action, _ in linear.writes].count("issueCreate") == 1
 
     def test_reviewed_open_case_ignores_already_cited_evidence(self, linear):
         genome = "genome_gen_evorun_20261029_7becbeff_013_014"

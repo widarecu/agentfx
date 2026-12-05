@@ -776,8 +776,11 @@ def _write_divergence_report(
         case_filer=case_filer,
     )
     if invalidate_case_files and any(
-        result.action == "created"
-        or (result.filed and result.action == "skipped:relation_incomplete")
+        result is not None
+        and (
+            result.action == "created"
+            or (result.filed and result.action == "skipped:relation_incomplete")
+        )
         for result in filing_results
     ):
         invalidate_case_files()

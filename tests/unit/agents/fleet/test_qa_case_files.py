@@ -273,6 +273,34 @@ def test_sightings_count_a_group_once_and_use_logged_cost_after_closure():
     assert row.seen_cost_pnl == -12.5
 
 
+def test_recurrence_comment_is_logged_against_the_original_closed_case():
+    row = case()
+    row.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
+    result = linear_client.FilingResult(
+        filed=True,
+        action="commented",
+        identifier="AFX-201",
+        case_identifier="AFX-114",
+        canonical_case_identifier=row.identifier,
+        verdict="known_open",
+        evidence_items=(
+            linear_client.FindingEvidence("trade_fresh", NOW.isoformat(), -7),
+        ),
+        cost_pnl=-7,
+    )
+    db = MagicMock()
+    db.query.return_value.filter.return_value = [
+        SimpleNamespace(
+            created_at=NOW, outputs_json={"findings": qa._filing_decisions([result])}
+        ),
+    ]
+
+    case_files._refresh_sightings(db, [row])
+
+    assert row.seen_since_closed_count == 1
+    assert row.seen_cost_pnl == -7
+
+
 @pytest.mark.parametrize("report_type", ["divergence", "tech"])
 @pytest.mark.parametrize(
     "reason",
