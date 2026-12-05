@@ -544,7 +544,7 @@ class TestIndependentPipelineReview:
         out = tmp_path / "out"
         assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_FAILED
         assert gh.last["description"] == (
-            f"pipeline paths changed: independent review pending on {HEAD[:7]}"
+            f"independent review pending on {HEAD[:7]} (pipeline paths changed)"
         )
         assert _outputs(out)["disable"] == "7"
         assert not any("/check-runs" in path for _, path in gh.calls)
@@ -643,7 +643,6 @@ class TestIndependentPipelineReview:
             "planning/runbooks/delivery-pipeline.md",
             "src/agentfx/agents/fleet/llm.py",
             "src/agentfx/agents/fleet/github_app.py",
-            "src/agentfx/agents/fleet/linear_pe_queue.py",
             "src/agentfx/agents/fleet/pe_workspace.py",
             "src/agentfx/api/models/pr_review_run.py",
         ],
@@ -1235,6 +1234,29 @@ class TestSweep:
 
         gh.now = "2026-11-26T09:44:00Z"
         gh.review(7, "widarecu", "APPROVED", kind="User")
+        gh.now = "2026-11-26T09:45:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+        assert gh.last["state"] == "success"
+
+    def test_long_truncated_multi_reason_status_keeps_review_prefix_for_sweep(
+        self, gh, lin
+    ):
+        """Prefix stays intact under GitHub's 140-char status cap so sweep still matches."""
+        lin.add("AFX-1", "In Review")
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+        gh.now = "2026-11-26T09:40:00Z"
+        long_desc = (
+            f"{pp.REVIEW_PENDING_PHRASE} on {HEAD[:7]} (pipeline paths changed); "
+            + "additional detail " * 10
+        )
+        assert len(long_desc) > 140
+        pp.GitHub("tok", REPO, opener=gh.opener).set_status(HEAD, "failure", long_desc)
+        assert len(gh.last["description"]) == 140
+        assert gh.last["description"].startswith(pp.REVIEW_PENDING_PHRASE)
+
+        gh.now = "2026-11-26T09:43:00Z"
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
         gh.now = "2026-11-26T09:45:00Z"
         assert _run(gh, lin, "--sweep") == pp.EXIT_OK
         assert len(gh.statuses) == 2

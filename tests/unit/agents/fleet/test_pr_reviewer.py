@@ -112,8 +112,6 @@ def sweep(monkeypatch):
     monkeypatch.setattr(llm, "structured_call", call)
     comment = Mock(return_value=True)
     monkeypatch.setattr(reviewer, "post_ticket_comment", comment)
-    block = Mock(return_value=True)
-    monkeypatch.setattr(reviewer, "block_ticket", block)
     monkeypatch.setattr(
         reviewer,
         "get_ticket_summary",
@@ -888,12 +886,8 @@ def test_diff_mentioning_binary_or_mode_in_added_code_is_still_reviewed(sweep):
     assert gh.posts == [(7, HEAD, "APPROVE", "Looks good.")]
 
 
-def test_three_rejections_stop_reviewer_and_block_ticket_with_findings(
-    sweep, monkeypatch
-):
+def test_three_rejections_stop_reviewer_and_post_one_pr_comment(sweep, monkeypatch):
     db, gh, _, call, comment = sweep
-    block = Mock(return_value=True)
-    monkeypatch.setattr(reviewer, "block_ticket", block)
     db.add(
         AgentWorkspaceRun(
             pr_number=7,
@@ -929,80 +923,72 @@ def test_three_rejections_stop_reviewer_and_block_ticket_with_findings(
     for sha in shas[:2]:
         gh.pulls[7]["head"]["sha"] = sha
         reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert block.call_count == 0
     assert comment.call_count == 2
     assert resume.call_count == 2
+    assert [p[2] for p in gh.posts] == ["REQUEST_CHANGES", "REQUEST_CHANGES"]
 
-    # 3rd rejection blocks the ticket with all findings and does not resume PE.
+    # 3rd rejection posts one PR comment with all findings, does not touch Linear or resume PE.
     gh.pulls[7]["head"]["sha"] = shas[2]
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    block.assert_called_once()
-    assert block.call_args.args[0] == "AFX-7"
-    body = block.call_args.args[1]
-    assert "Finding 1" in body and "Finding 2" in body and "Finding 3" in body
+    assert comment.call_count == 2
     assert resume.call_count == 2
     assert call.call_count == 3
+    escalation_posts = [p for p in gh.posts if p[2] == "COMMENT"]
+    assert len(escalation_posts) == 1
+    body = escalation_posts[0][3]
+    assert "3 rejections" in body
+    assert "Wilson" in body
+    assert "Finding 1" in body and "Finding 2" in body and "Finding 3" in body
 
-    # 4th commit stops without calling the model, posting an approval, or re-blocking.
+    # 4th commit stops without calling the model or posting another comment/approval.
     gh.pulls[7]["head"]["sha"] = shas[3]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert call.call_count == 3
-    assert block.call_count == 1
+    assert len([p for p in gh.posts if p[2] == "COMMENT"]) == 1
     assert all(post[1] != shas[3] for post in gh.posts)
     row4 = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha=shas[3]))
     assert row4 is not None and row4.status == "escalated" and row4.feedback_notified
 
 
-def test_preexisting_three_rejections_block_immediately_without_calling_model(
-    sweep, monkeypatch
-):
-    db, gh, _, call, _ = sweep
-    block = Mock(return_value=True)
-    monkeypatch.setattr(reviewer, "block_ticket", block)
+def test_preexisting_three_rejections_post_one_comment_and_stop(sweep):
+    db, gh, _, call, comment = sweep
     for idx in (1, 2, 3):
         gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
     gh.pulls[7]["head"]["sha"] = "4" * 40
     reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
-    block.assert_called_once()
-    assert "Prior issue 1" in block.call_args.args[1]
-    assert "Prior issue 3" in block.call_args.args[1]
+    comment.assert_not_called()
+    escalation_posts = [p for p in gh.posts if p[2] == "COMMENT"]
+    assert len(escalation_posts) == 1
+    assert "Prior issue 1" in escalation_posts[0][3]
+    assert "Prior issue 3" in escalation_posts[0][3]
     row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="4" * 40))
-    assert row is not None and row.status == "escalated"
+    assert row is not None and row.status == "escalated" and row.feedback_notified
 
-
-def test_escalation_is_one_shot_and_subsequent_commits_do_not_reblock(
-    sweep, monkeypatch
-):
-    db, gh, _, call, _ = sweep
-    block = MagicMock(return_value=True)
-    monkeypatch.setattr(reviewer, "block_ticket", block)
-    for idx in (1, 2, 3):
-        gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
-    gh.pulls[7]["head"]["sha"] = "4" * 40
-    reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert block.call_count == 1
+    # Later push never posts a second escalation comment.
     gh.pulls[7]["head"]["sha"] = "5" * 40
     reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
-    assert block.call_count == 1
-    row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="5" * 40))
-    assert row is not None and row.status == "escalated" and row.feedback_notified
+    assert len([p for p in gh.posts if p[2] == "COMMENT"]) == 1
+    row5 = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="5" * 40))
+    assert row5 is not None and row5.status == "escalated" and row5.feedback_notified
 
 
-def test_fork_pr_escalation_does_not_block_linear_ticket(sweep, monkeypatch):
-    db, gh, _, call, _ = sweep
-    block = Mock(return_value=True)
-    monkeypatch.setattr(reviewer, "block_ticket", block)
-    gh.pulls[7]["head"]["repo"] = {"full_name": "outsider/agentfx"}
-    for idx in (1, 2, 3):
-        gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
-    gh.pulls[7]["head"]["sha"] = "4" * 40
-    reviewer.poll_pipeline_reviews(db, now=NOW)
-    call.assert_not_called()
-    block.assert_not_called()
-    row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="4" * 40))
-    assert row is not None and row.status == "escalated"
+def test_prior_reviews_sorted_by_time_before_keeping_last_ten():
+    # Out-of-order timestamps across 12 reviews; oldest two should be dropped.
+    items = [
+        {
+            "commit": f"{idx:07x}",
+            "verdict": "CHANGES_REQUESTED",
+            "body": f"Review {idx}",
+            "submitted_at": f"2026-12-{idx:02d}T00:00:00Z",
+        }
+        for idx in (12, 1, 10, 3, 8, 5, 11, 2, 9, 4, 7, 6)
+    ]
+    kept = reviewer._bounded_prior_reviews(items)
+    assert len(kept) == reviewer.MAX_PRIOR_REVIEWS_IN_PROMPT
+    assert [item["body"] for item in kept] == [f"Review {idx}" for idx in range(3, 13)]
+    assert all("submitted_at" not in item for item in kept)
 
 
 def test_prompt_bounds_ticket_and_prior_review_size(sweep, monkeypatch):

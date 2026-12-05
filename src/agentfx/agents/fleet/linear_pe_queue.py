@@ -867,28 +867,6 @@ def post_ticket_comment(issue_identifier: str, body: str) -> bool:
     return bool(issue_id and _comment(client, issue_id=issue_id, body=body))
 
 
-def block_ticket(issue_identifier: str, question: str) -> bool:
-    """Park an active ticket on Wilson (Blocked + needs-wilson + comment once). Never raises."""
-    ok, reason = _linear_enabled()
-    if not ok:
-        logger.info("linear_pe_queue: block_ticket skipped — %s", reason)
-        return False
-    try:
-        result = linear_delivery.block(_delivery_client(), issue_identifier, question)
-    except Exception:
-        logger.exception(
-            "linear_pe_queue: block_ticket failed for %s", issue_identifier
-        )
-        return False
-    if not result.ok:
-        logger.warning(
-            "linear_pe_queue: block_ticket refused for %s — %s",
-            issue_identifier,
-            result.reason,
-        )
-    return result.ok
-
-
 def get_ticket_summary(issue_identifier: str) -> dict[str, Any] | None:
     """Best-effort read of a ticket's title, state, labels, and truncated description."""
     ok, _ = _linear_enabled()

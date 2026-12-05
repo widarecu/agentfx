@@ -18,7 +18,6 @@ from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import github_app, llm
 from agentfx.agents.fleet.linear_pe_queue import (
-    block_ticket,
     get_ticket_summary,
     post_ticket_comment,
 )
@@ -354,17 +353,19 @@ def _notify_ticket(pr: dict, body: str) -> bool:
     return issue is None or post_ticket_comment(issue, body)
 
 
-def _block_pr_ticket(pr: dict, question: str) -> bool:
-    if not _is_same_repo(pr):
-        return True
-    issue, _ = ticket_for_pr(pr)
-    return issue is None or block_ticket(issue, question)
-
-
 def _notify_pause(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
     if not row.pause_notified and _notify_ticket(pr, body):
         row.pause_notified = True
         db.commit()
+
+
+def _iso_timestamp(value: Any) -> str:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    if isinstance(value, str):
+        return value.strip()
+    return ""
 
 
 def _prior_reviews(
@@ -374,16 +375,24 @@ def _prior_reviews(
     seen: dict[tuple[str, str], dict[str, str]] = {}
     order: list[tuple[str, str]] = []
 
-    def _add(sha: str, verdict: str, body: str) -> None:
+    def _add(sha: str, verdict: str, body: str, submitted_at: str = "") -> None:
         if not sha or sha == head_sha:
             return
         key = (sha, verdict)
         cleaned = body.strip()[:MAX_PRIOR_BODY_CHARS]
         if key not in seen:
-            seen[key] = {"commit": sha[:7], "verdict": verdict, "body": cleaned}
+            seen[key] = {
+                "commit": sha[:7],
+                "verdict": verdict,
+                "body": cleaned,
+                "submitted_at": submitted_at,
+            }
             order.append(key)
-        elif not seen[key]["body"] and cleaned:
-            seen[key]["body"] = cleaned
+        else:
+            if not seen[key]["body"] and cleaned:
+                seen[key]["body"] = cleaned
+            if not seen[key]["submitted_at"] and submitted_at:
+                seen[key]["submitted_at"] = submitted_at
 
     rows = db.scalars(
         select(PRReviewRun)
@@ -396,7 +405,12 @@ def _prior_reviews(
     ).all()
     for prev in rows:
         verdict = "APPROVED" if prev.status == "approved" else "CHANGES_REQUESTED"
-        _add(prev.head_sha, verdict, prev.review_body or "")
+        _add(
+            prev.head_sha,
+            verdict,
+            prev.review_body or "",
+            _iso_timestamp(getattr(prev, "created_at", None)),
+        )
 
     for review in gh.reviews(pr_number):
         if (
@@ -408,14 +422,17 @@ def _prior_reviews(
                 review.get("commit_id") or "",
                 review["state"],
                 review.get("body") or "",
+                _iso_timestamp(review.get("submitted_at")),
             )
-    return [seen[key] for key in order]
+    ordered = [seen[key] for key in order]
+    ordered.sort(key=lambda item: item.get("submitted_at") or "")
+    return ordered
 
 
 def _format_escalation(pr_number: int, rejections: list[dict[str, str]]) -> str:
     lines = [
         f"Pipeline review stopped after {len(rejections)} rejections on PR #{pr_number}. "
-        "Wilson needs to review or decide how to proceed."
+        "No further automated reviews will run on this PR; Wilson's approval of the latest commit is the way forward."
     ]
     for idx, item in enumerate(rejections, 1):
         body = (item.get("body") or "(no details)").strip()
@@ -425,8 +442,8 @@ def _format_escalation(pr_number: int, rejections: list[dict[str, str]]) -> str:
 
 def _escalate_to_wilson(
     db: Session,
+    gh: GitHub,
     row: PRReviewRun,
-    pr: dict,
     rejections: list[dict[str, str]],
 ) -> None:
     if (
@@ -434,14 +451,46 @@ def _escalate_to_wilson(
         or row.feedback_attempts >= settings.AGENT_REVIEWER_MAX_ATTEMPTS
     ):
         return
-    row.feedback_attempts += 1
-    db.commit()
-    if _block_pr_ticket(pr, _format_escalation(row.pr_number, rejections)):
+    already_escalated = (
+        db.scalar(
+            select(PRReviewRun.id)
+            .where(
+                PRReviewRun.pr_number == row.pr_number,
+                PRReviewRun.id != row.id,
+                PRReviewRun.status == "escalated",
+                PRReviewRun.feedback_notified.is_(True),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    if already_escalated:
         row.status = "escalated"
         row.feedback_linear_sent = True
         row.feedback_session_done = True
         row.feedback_notified = True
         db.commit()
+        return
+    row.feedback_attempts += 1
+    db.commit()
+    try:
+        gh.post_review(
+            row.pr_number,
+            row.head_sha,
+            "COMMENT",
+            _format_escalation(row.pr_number, rejections),
+        )
+    except (GitHubUnavailable, requests.RequestException):
+        logger.warning(
+            "pr_reviewer: could not post escalation comment on PR #%d",
+            row.pr_number,
+        )
+        return
+    row.status = "escalated"
+    row.feedback_linear_sent = True
+    row.feedback_session_done = True
+    row.feedback_notified = True
+    db.commit()
 
 
 def _notify_feedback(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
@@ -564,7 +613,7 @@ def _complete(
                 if item["verdict"] == "CHANGES_REQUESTED"
             ]
         )
-        _escalate_to_wilson(db, row, pr, rejections)
+        _escalate_to_wilson(db, gh, row, rejections)
     elif row.status == "changes_requested":
         rejections = (
             prior_rejections
@@ -586,7 +635,7 @@ def _complete(
             },
         ]
         if len(all_rejections) >= MAX_REJECTIONS_PER_PR:
-            _escalate_to_wilson(db, row, pr, all_rejections)
+            _escalate_to_wilson(db, gh, row, all_rejections)
         elif row.review_body:
             _notify_feedback(
                 db,
@@ -615,15 +664,22 @@ def _bounded_ticket_info(info: dict[str, Any] | None) -> dict[str, Any] | None:
 
 
 def _bounded_prior_reviews(prior_reviews: list[dict[str, str]]) -> list[dict[str, str]]:
-    """Keep the most recent prior reviews within both count and total char caps."""
+    """Sort prior reviews by time and keep the latest within count and char caps."""
+    ordered = sorted(prior_reviews, key=lambda item: item.get("submitted_at") or "")
     kept: list[dict[str, str]] = []
     remaining = MAX_PRIOR_REVIEWS_TOTAL_CHARS
-    for item in reversed(prior_reviews[-MAX_PRIOR_REVIEWS_IN_PROMPT:]):
+    for item in reversed(ordered[-MAX_PRIOR_REVIEWS_IN_PROMPT:]):
         if remaining <= 0:
             break
         body = (item.get("body") or "")[: min(MAX_PRIOR_BODY_CHARS, remaining)]
         remaining -= len(body)
-        kept.append({**item, "body": body})
+        kept.append(
+            {
+                "commit": item.get("commit") or "",
+                "verdict": item.get("verdict") or "",
+                "body": body,
+            }
+        )
     kept.reverse()
     return kept
 
@@ -718,24 +774,8 @@ def _review_one(
         item for item in prior_reviews if item["verdict"] == "CHANGES_REQUESTED"
     ]
     if len(prior_rejections) >= MAX_REJECTIONS_PER_PR:
-        already_escalated = (
-            db.scalar(
-                select(PRReviewRun.id)
-                .where(
-                    PRReviewRun.pr_number == number,
-                    PRReviewRun.status == "escalated",
-                    PRReviewRun.feedback_notified.is_(True),
-                )
-                .limit(1)
-            )
-            is not None
-        )
         row.status = "escalated"
         row.last_error = f"stopped after {len(prior_rejections)} rejections"
-        if already_escalated:
-            row.feedback_notified = True
-            db.commit()
-            return
         db.commit()
         _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return

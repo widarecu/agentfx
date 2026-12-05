@@ -15,7 +15,7 @@ These files control what reaches `main` and staging. These are **Risk: Normal**:
 Read `planning/runbooks/delivery-pipeline.md` before changing any of:
 - `ci.yml`: the only PR gate; `CI required` must fail when any job fails. The OANDA practice key stays out of PR runs.
 - `pr-policy.yml` / `scripts/pr_policy.py` / `pr-review-relay.yml`: one AFX ticket per PR, ticket state, Money-path approval (trading code only), independent pipeline review, squash auto-merge only for `agent-authored`.
-- `deploy.yml` "Sync tickets" (`scripts/afx.py deploy-sync`): the only thing allowed to set Linear issues to Done. `Blocked` + `needs-wilson` is set only by `afx block`, deploy sync (after a failed staging deploy), or the independent reviewer (after 3 rejections on one PR).
+- `deploy.yml` "Sync tickets" (`scripts/afx.py deploy-sync`): the only thing allowed to set Linear issues to Done or (after a failed deploy) Blocked.
 - `delivery-reconcile.yml`: daily replay of a missed sync plus the drift digest; it never moves other tickets.
 
 Changing which token, App or Linear key a workflow uses, or who may approve: read the matching section of `planning/runbooks/identities.md` first (its opening lines say which section).

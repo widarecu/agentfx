@@ -230,7 +230,7 @@ def evaluate_pipeline_review(
             ok=False,
             reason="reviewer is the PR author: review does not count",
         )
-    reason = f"pipeline paths changed: {REVIEW_PENDING_PHRASE} on {head[:7]}"
+    reason = f"{REVIEW_PENDING_PHRASE} on {head[:7]} (pipeline paths changed)"
     latest = _latest_verdict(reviews, reviewer, "Bot")
     if author and latest and latest.get("commit_id") == head:
         if latest["state"] == "APPROVED":
@@ -455,7 +455,7 @@ def needs_recheck(github: GitHub, pr: dict, main_moved_at: str | None) -> bool:
     if mergeable is True:
         if says_conflict:
             return True
-        if REVIEW_PENDING_PHRASE in description or REVIEW_CHANGES_PHRASE in description:
+        if description.startswith((REVIEW_PENDING_PHRASE, REVIEW_CHANGES_PHRASE)):
             return _has_review_after(github, pr["number"], written)
         return False
     if not says_conflict and _after(main_moved_at, written):

@@ -24,7 +24,6 @@ PIPELINE_PATHS = (
     "src/agentfx/integrations/",
     "src/agentfx/services/agent_orchestrator.py",
     "src/agentfx/agents/fleet/github_app.py",
-    "src/agentfx/agents/fleet/linear_pe_queue.py",
     "src/agentfx/agents/fleet/llm.py",
     "src/agentfx/agents/fleet/pe_workspace.py",
     "src/agentfx/agents/fleet/pr_reviewer.py",
