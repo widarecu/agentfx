@@ -620,11 +620,12 @@ def _review_result(
         finding_id = _finding_id(finding)
         if finding_id in prior_anchors:
             continue
-        # Without a surviving anchor, matching text needs changed-line evidence
-        # to distinguish a regression from the old settled finding.
-        matches_settled = (
-            finding_id in settled_anchors
-            or _finding_signature(finding) in unlocated_settlements
+        has_verified_location = (
+            finding.verification == "verified" and finding.line is not None
+        )
+        matches_settled = finding_id in settled_anchors or (
+            not has_verified_location
+            and _finding_signature(finding) in unlocated_settlements
         )
         if matches_settled:
             if finding.verification != "verified" or not on_changed_line(finding):

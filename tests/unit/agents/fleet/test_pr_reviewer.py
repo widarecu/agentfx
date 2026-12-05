@@ -1120,11 +1120,49 @@ def test_prior_duplicate_reports_keep_highest_verified_severity(sweep, reverse):
     assert "[not fixed] [high]" in gh.posts[-1][3]
 
 
-def test_replaced_settled_line_needs_changed_line_evidence_to_reopen(sweep):
+@pytest.mark.parametrize("severity", ["high", "critical"])
+def test_unanchored_settlement_keeps_distinct_verified_finding(sweep, severity):
     db, gh, _, call, _ = sweep
     initial = _finding()
     original = reviewer._finding_id(initial)
-    repeated = _finding(line=11, severity="high")
+    distinct = _finding(line=20, severity=severity)
+    call.side_effect = [
+        _result(_review(findings=[initial])),
+        _result(
+            _review(
+                dispositions=[
+                    _disposition(
+                        finding_id=original,
+                        status="fixed",
+                        reason="The old line was replaced.",
+                    )
+                ],
+            )
+        ),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+replacement"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    assert history.settled[original].line is None
+
+    head = "4" * 40
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = {}
+    call.side_effect = [_result(_review(findings=[distinct]))]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    history = reviewer._last_history([{"commit": head, "body": gh.posts[-1][3]}])
+    assert [(finding.line, finding.severity) for finding in history.open_findings] == [
+        (20, severity)
+    ]
+
+
+def test_replaced_settled_line_suppresses_repeats_without_verified_location(sweep):
+    db, gh, _, call, _ = sweep
+    initial = _finding()
+    original = reviewer._finding_id(initial)
     call.side_effect = [
         _result(_review(findings=[initial])),
         _result(
@@ -1138,8 +1176,15 @@ def test_replaced_settled_line_needs_changed_line_evidence_to_reopen(sweep):
                 ]
             )
         ),
-        _result(_review(findings=[repeated])),
-        _result(_review(findings=[repeated])),
+        _result(
+            _review(
+                findings=[
+                    _finding(line=None, severity="high"),
+                    _finding(line=11, severity="high", verification="cannot_verify"),
+                ]
+            )
+        ),
+        _result(_review(findings=[_finding(line=11, severity="high")])),
     ]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     gh.pulls[7]["head"]["sha"] = NEW
@@ -1155,6 +1200,7 @@ def test_replaced_settled_line_needs_changed_line_evidence_to_reopen(sweep):
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == "APPROVE"
     assert "[high]" not in reviewer._visible_review(gh.posts[-1][3])
+    assert "[cannot verify]" not in reviewer._visible_review(gh.posts[-1][3])
 
     head = "5" * 40
     gh.pulls[7]["head"]["sha"] = head
