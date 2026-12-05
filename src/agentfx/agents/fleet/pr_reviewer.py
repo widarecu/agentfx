@@ -87,7 +87,9 @@ SYSTEM_PROMPT = (
     "with a one-line reason. For not_fixed, put the current location, severity, and verification "
     "in assessment if they changed; otherwise use null. Use null for fixed or withdrawn. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
-    "findings, including settled_findings or paraphrases of them. Legacy review prose is context only. "
+    "findings, including settled_findings or paraphrases of them, unless a verified regression "
+    "reintroduces a settled defect on a line changed since the previous reviewed head. "
+    "Legacy review prose is context only. "
     "On a re-review, report new medium/low findings only on lines changed since the previous reviewed "
     "head, using current-head line numbers; use the full diff only to verify prior findings and examine "
     "new critical or high risks. Use the PR description to read the author's answers to earlier questions. "
@@ -467,7 +469,8 @@ def _review_result(
     changes: dict[str, str] | None,
 ) -> tuple[str, str]:
     prior = {f.finding_id: f for f in history.open_findings} if history else {}
-    settled = dict(history.settled) if history else {}
+    previously_settled = history.settled if history else {}
+    settled = dict(previously_settled)
     dispositions = {d.finding_id: d for d in output.dispositions}
     if (
         len(dispositions) != len(output.dispositions)
@@ -523,8 +526,12 @@ def _review_result(
     new_findings: dict[str, tuple[RecordedFinding, str]] = {}
     for finding in output.findings:
         finding_id = _finding_id(finding)
-        if finding_id in prior or finding_id in settled:
+        if finding_id in prior:
             continue
+        if finding_id in previously_settled:
+            if finding.verification != "verified" or not on_changed_line(finding):
+                continue
+            finding_id = hashlib.sha256(f"{finding_id}\0{head}".encode()).hexdigest()
         prefix = f"[{finding.severity}]"
         if finding.verification == "cannot_verify":
             parts.append(f"- [cannot verify] `{_location(finding)}`: {finding.problem}")

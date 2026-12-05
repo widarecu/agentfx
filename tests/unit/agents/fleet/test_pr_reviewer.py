@@ -972,6 +972,42 @@ def test_rereview_uses_current_head_changed_lines(sweep, severity, line, event):
     assert ("not on a verified changed line" in gh.posts[-1][3]) == (event == "APPROVE")
 
 
+@pytest.mark.parametrize("status", ["fixed", "withdrawn"])
+def test_changed_line_regression_gets_fresh_finding_id(sweep, status):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity="medium")
+    original = reviewer._finding_id(finding)
+    call.side_effect = [
+        _result(_review(findings=[finding])),
+        _result(
+            _review(
+                dispositions=[
+                    _disposition(
+                        finding_id=original, status=status, reason="No defect remains."
+                    )
+                ]
+            )
+        ),
+        _result(_review(findings=[finding])),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    head = "4" * 40
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-fixed\n+regression"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert [post[2] for post in gh.posts] == [
+        "REQUEST_CHANGES",
+        "APPROVE",
+        "REQUEST_CHANGES",
+    ]
+    history = reviewer._last_history([{"commit": head, "body": gh.posts[-1][3]}])
+    assert history.settled[original].status == status
+    assert len(history.open_findings) == 1
+    assert history.open_findings[0].finding_id != original
+
+
 @pytest.mark.parametrize(
     ("old", "new", "changed", "explicit", "expected"),
     [
