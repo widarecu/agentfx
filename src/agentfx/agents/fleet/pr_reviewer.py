@@ -84,7 +84,9 @@ SYSTEM_PROMPT = (
     "(3) a workflow that checks out PR code with secrets or write permissions; "
     "(4) exposing, logging, or forwarding a secret or credential. "
     "First return exactly one disposition for each prior_findings ID: fixed, not_fixed, or withdrawn, "
-    "with a one-line reason. Verify fixes rather than workarounds. Do not repeat prior findings in "
+    "with a one-line reason. For not_fixed, put the current location, severity, and verification "
+    "in assessment if they changed; otherwise use null. Use null for fixed or withdrawn. "
+    "Verify fixes rather than workarounds. Do not repeat prior findings in "
     "findings, including settled_findings or paraphrases of them. Legacy review prose is context only. "
     "On a re-review, report new medium/low findings only on lines changed since the previous reviewed "
     "head, using current-head line numbers; use the full diff only to verify prior findings and examine "
@@ -133,6 +135,7 @@ class Disposition(BaseModel):
     finding_id: str
     status: Literal["fixed", "not_fixed", "withdrawn"]
     reason: str
+    assessment: Finding | None
 
 
 class Review(BaseModel):
@@ -447,6 +450,16 @@ def _location(finding: Finding) -> str:
     )
 
 
+def _blocks(
+    finding: Finding, on_changed_line: bool, prior_blocked: bool = False
+) -> bool:
+    return (
+        finding.verification == "verified"
+        and finding.severity in BLOCKING_SEVERITIES
+        and (finding.severity != "medium" or on_changed_line or prior_blocked)
+    )
+
+
 def _review_result(
     output: Review,
     history: ReviewHistory | None,
@@ -460,19 +473,44 @@ def _review_result(
         len(dispositions) != len(output.dispositions)
         or dispositions.keys() != prior.keys()
         or any(
-            len(d.reason.splitlines()) != 1 or not d.reason.strip()
+            len(d.reason.splitlines()) != 1
+            or not d.reason.strip()
+            or (d.assessment is not None and d.status != "not_fixed")
             for d in dispositions.values()
         )
     ):
         raise ValueError("invalid prior finding dispositions")
 
+    changed_lines = {
+        path: _added_lines(patch) for path, patch in (changes or {}).items()
+    }
+
+    def on_changed_line(finding: Finding) -> bool:
+        return finding.line in changed_lines.get(finding.file, set())
+
+    reports = {_finding_id(finding): finding for finding in output.findings}
     active: dict[str, RecordedFinding] = {}
     parts = [output.summary.strip()]
     for finding_id, finding in prior.items():
         disposition = dispositions[finding_id]
         status = disposition.status
+        latest = disposition.assessment or reports.get(finding_id)
+        if status == "not_fixed" and latest is not None:
+            finding = RecordedFinding(
+                **latest.model_dump(),
+                finding_id=finding_id,
+                blocks=_blocks(latest, on_changed_line(latest), finding.blocks),
+            )
+        assessment = ""
+        if status == "not_fixed" and latest is not None:
+            label = (
+                finding.severity
+                if finding.verification == "verified"
+                else "cannot verify"
+            )
+            assessment = f" [{label}]"
         parts.append(
-            f"- [{status.replace('_', ' ')}] `{_location(finding)}`: "
+            f"- [{status.replace('_', ' ')}]{assessment} `{_location(finding)}`: "
             f"{finding.problem} — {disposition.reason}"
         )
         if status == "not_fixed":
@@ -482,9 +520,6 @@ def _review_result(
                 file=finding.file, problem=finding.problem, status=status
             )
 
-    changed_lines = {
-        path: _added_lines(patch) for path, patch in (changes or {}).items()
-    }
     new_findings: dict[str, tuple[RecordedFinding, str]] = {}
     for finding in output.findings:
         finding_id = _finding_id(finding)
@@ -494,11 +529,11 @@ def _review_result(
         if finding.verification == "cannot_verify":
             parts.append(f"- [cannot verify] `{_location(finding)}`: {finding.problem}")
             continue
-        blocks = finding.severity in BLOCKING_SEVERITIES
+        blocks = _blocks(finding, changes is None or on_changed_line(finding))
         if (
             changes is not None
             and finding.severity in ("medium", "low")
-            and finding.line not in changed_lines.get(finding.file, set())
+            and not on_changed_line(finding)
         ):
             prefix += " [comment: not on a verified changed line]"
             blocks = False

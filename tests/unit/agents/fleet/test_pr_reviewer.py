@@ -171,6 +171,10 @@ def _visible_posts(gh):
     ]
 
 
+def _disposition(*, assessment=None, **kwargs):
+    return reviewer.Disposition(assessment=assessment, **kwargs)
+
+
 def _opus_stream(request):
     body = json.loads(request.content)
     assert body["model"] == "claude-opus-5"
@@ -758,7 +762,7 @@ def test_prior_rejections_are_passed_into_subsequent_review_prompt(sweep):
             _review(
                 summary="Fixed.",
                 dispositions=[
-                    reviewer.Disposition(
+                    _disposition(
                         finding_id=reviewer._finding_id(finding),
                         status="fixed",
                         reason="The check is required again.",
@@ -855,7 +859,7 @@ def test_rereview_rejects_incomplete_or_invalid_dispositions(sweep, broken):
     db, gh, _, call, _ = sweep
     findings = [_finding(problem=f"Problem {i}") for i in range(3)]
     dispositions = [
-        reviewer.Disposition(
+        _disposition(
             finding_id=reviewer._finding_id(finding),
             status="fixed",
             reason="Changed the check.",
@@ -890,7 +894,7 @@ def test_rereview_settles_all_findings_and_suppresses_fixed_and_withdrawn(sweep)
     ]
     first_round = [fixed, withdrawn, unresolved]
     dispositions = [
-        reviewer.Disposition(
+        _disposition(
             finding_id=reviewer._finding_id(finding),
             status=status,
             reason="Checked the current change.",
@@ -966,6 +970,42 @@ def test_rereview_uses_current_head_changed_lines(sweep, severity, line, event):
     )
     assert gh.posts[-1][2] == event
     assert ("not on a verified changed line" in gh.posts[-1][3]) == (event == "APPROVE")
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "changed", "explicit", "expected"),
+    [
+        ("low", "medium", True, False, "REQUEST_CHANGES"),
+        ("low", "medium", False, True, "APPROVE"),
+        ("low", "high", False, True, "REQUEST_CHANGES"),
+        ("medium", "low", True, True, "APPROVE"),
+    ],
+)
+def test_not_fixed_finding_uses_latest_severity(
+    sweep, old, new, changed, explicit, expected
+):
+    db, gh, _, call, _ = sweep
+    initial = _finding(severity=old)
+    current = _finding(severity=new)
+    disposition = _disposition(
+        finding_id=reviewer._finding_id(initial),
+        status="not_fixed",
+        reason="The check is still missing.",
+        assessment=current if explicit else None,
+    )
+    call.side_effect = [
+        _result(_review(findings=[initial])),
+        _result(
+            _review(dispositions=[disposition], findings=[] if explicit else [current])
+        ),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    if changed:
+        gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+new"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == expected
+    assert f"[not fixed] [{new}]" in gh.posts[-1][3]
 
 
 def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt(sweep):
@@ -1088,7 +1128,7 @@ def test_replay_three_recorded_pr_237_reviews_only_blocks_on_unresolved_escalati
                         "This is nonblocking feedback superseded by the new review.",
                     )
                 dispositions.append(
-                    reviewer.Disposition(
+                    _disposition(
                         finding_id=item.finding_id, status=status, reason=reason
                     )
                 )
@@ -1244,7 +1284,7 @@ def test_three_rejections_stop_reviewer_and_post_one_pr_comment(sweep, monkeypat
                 summary=f"Rejection {i}",
                 findings=[finding],
                 dispositions=[
-                    reviewer.Disposition(
+                    _disposition(
                         finding_id=reviewer._finding_id(previous),
                         status="not_fixed",
                         reason="Still present.",
