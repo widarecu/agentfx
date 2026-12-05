@@ -478,10 +478,15 @@ def _last_history(prior_reviews: list[dict[str, str]]) -> ReviewHistory | None:
     return None
 
 
-def _finding_id(finding: Finding | SettledFinding, head: str = "") -> str:
+def _finding_signature(finding: Finding | SettledFinding) -> tuple[str, str]:
     normalized = " ".join(re.findall(r"\w+", finding.problem.casefold()))
+    return finding.file, normalized
+
+
+def _finding_id(finding: Finding | SettledFinding, head: str = "") -> str:
+    path, normalized = _finding_signature(finding)
     return hashlib.sha256(
-        f"{finding.file}\0{finding.line}\0{normalized}\0{head}".encode()
+        f"{path}\0{finding.line}\0{normalized}\0{head}".encode()
     ).hexdigest()
 
 
@@ -539,21 +544,28 @@ def _review_result(
 
     # Persistent IDs don't move. Exact path/description/location matching uses
     # anchors projected into the current head, rather than collapsing same-text findings.
-    for finding_id, finding in prior.items():
-        line = _project_line(finding.line, patches.get(finding.file, ""))
+    projected_lines = {
+        finding_id: _project_line(finding.line, patches.get(finding.file, ""))
+        for finding_id, finding in prior.items()
+    }
+    for finding_id, line in projected_lines.items():
         if line is not None:
-            prior[finding_id] = finding.model_copy(update={"line": line})
+            prior[finding_id] = prior[finding_id].model_copy(update={"line": line})
     settled = {
         finding_id: finding.model_copy(
-            update={
-                "line": _project_line(finding.line, patches.get(finding.file, ""))
-                or finding.line
-            }
+            update={"line": _project_line(finding.line, patches.get(finding.file, ""))}
         )
         for finding_id, finding in (history.settled.items() if history else ())
     }
     prior_anchors = Counter(_finding_id(finding) for finding in prior.values())
-    settled_anchors = {_finding_id(finding) for finding in settled.values()}
+    settled_anchors = {
+        _finding_id(finding) for finding in settled.values() if finding.line is not None
+    }
+    unlocated_settlements = {
+        _finding_signature(finding)
+        for finding in settled.values()
+        if finding.line is None
+    }
     reports: dict[str, list[Finding]] = defaultdict(list)
     for finding in output.findings:
         reports[_finding_id(finding)].append(finding)
@@ -590,11 +602,15 @@ def _review_result(
             f"{finding.problem} — {disposition.reason}"
         )
         if status == "not_fixed":
-            active[finding_id] = finding
+            active[finding_id] = (
+                finding
+                if latest is not None
+                else finding.model_copy(update={"line": projected_lines[finding_id]})
+            )
         else:
             settled[finding_id] = SettledFinding(
                 file=finding.file,
-                line=finding.line,
+                line=projected_lines[finding_id],
                 problem=finding.problem,
                 status=status,
             )
@@ -604,14 +620,16 @@ def _review_result(
         finding_id = _finding_id(finding)
         if finding_id in prior_anchors:
             continue
-        if finding_id in settled_anchors:
+        # Without a surviving anchor, matching text needs changed-line evidence
+        # to distinguish a regression from the old settled finding.
+        matches_settled = (
+            finding_id in settled_anchors
+            or _finding_signature(finding) in unlocated_settlements
+        )
+        if matches_settled:
             if finding.verification != "verified" or not on_changed_line(finding):
                 continue
-        if (
-            finding_id in settled_anchors
-            or finding_id in prior
-            or finding_id in settled
-        ):
+        if matches_settled or finding_id in prior or finding_id in settled:
             finding_id = _finding_id(finding, head)
         prefix = f"[{finding.severity}]"
         if finding.verification == "cannot_verify":

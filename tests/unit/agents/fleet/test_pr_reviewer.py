@@ -1120,6 +1120,53 @@ def test_prior_duplicate_reports_keep_highest_verified_severity(sweep, reverse):
     assert "[not fixed] [high]" in gh.posts[-1][3]
 
 
+def test_replaced_settled_line_needs_changed_line_evidence_to_reopen(sweep):
+    db, gh, _, call, _ = sweep
+    initial = _finding()
+    original = reviewer._finding_id(initial)
+    repeated = _finding(line=11, severity="high")
+    call.side_effect = [
+        _result(_review(findings=[initial])),
+        _result(
+            _review(
+                dispositions=[
+                    _disposition(
+                        finding_id=original,
+                        status="fixed",
+                        reason="The old line was replaced.",
+                    )
+                ]
+            )
+        ),
+        _result(_review(findings=[repeated])),
+        _result(_review(findings=[repeated])),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {
+        "ci.yml": "@@ -10 +10,2 @@\n-old\n+extra\n+replacement"
+    }
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    settled = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    assert settled.settled[original].line is None
+
+    gh.pulls[7]["head"]["sha"] = "4" * 40
+    gh.changes_since.return_value = {}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "APPROVE"
+    assert "[high]" not in reviewer._visible_review(gh.posts[-1][3])
+
+    head = "5" * 40
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = {
+        "ci.yml": "@@ -11 +11 @@\n-replacement\n+regression"
+    }
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    history = reviewer._last_history([{"commit": head, "body": gh.posts[-1][3]}])
+    assert history.open_findings[0].finding_id != original
+
+
 def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt(sweep):
     db, gh, _, call, _ = sweep
     question = _finding(
