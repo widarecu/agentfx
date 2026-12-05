@@ -1,39 +1,51 @@
 """Paths that require independent review in the delivery pipeline."""
 
 from collections.abc import Iterable, Sequence
+import fnmatch
 from typing import Any
 
 PIPELINE_PATHS = (
     ".github/",
     ".railway/",
     "Dockerfile",
+    "Makefile",
+    "docker-compose.staging.yml",
+    "requirements*.txt",
+    "pyproject.toml",
+    "CLAUDE.md",
+    ".claude/rules/ci-and-branch-flow.md",
+    "planning/runbooks/delivery-pipeline.md",
     "scripts/pr_policy.py",
     "scripts/afx.py",
     "scripts/deploy_staging.py",
     "scripts/railway_deploy.py",
-    "src/agentfx/integrations/linear_delivery.py",
-    "src/agentfx/integrations/claim_store.py",
-    "src/agentfx/integrations/deploy_sync.py",
-    "src/agentfx/integrations/github_refs.py",
-    "src/agentfx/integrations/delivery_reconcile.py",
-    "src/agentfx/integrations/pipeline_paths.py",
+    "scripts/linear/",
+    "src/agentfx/__init__.py",
+    "src/agentfx/integrations/",
+    "src/agentfx/services/agent_orchestrator.py",
     "src/agentfx/agents/fleet/github_app.py",
     "src/agentfx/agents/fleet/llm.py",
+    "src/agentfx/agents/fleet/pe_workspace.py",
     "src/agentfx/agents/fleet/pr_reviewer.py",
     "src/agentfx/api/models/pr_review_run.py",
 )
 GITHUB_PR_FILE_LIMIT = 3000
 
 
+def _matches_rule(path: str, rule: str) -> bool:
+    if rule.endswith("/"):
+        return path.startswith(rule)
+    if "*" in rule:
+        return path.count("/") == rule.count("/") and fnmatch.fnmatchcase(path, rule)
+    return path == rule
+
+
 def pipeline_files(paths: Iterable[str]) -> list[str]:
-    """Return matching paths in order, treating directory entries as prefixes."""
+    """Return matching paths in order, treating trailing `/` as prefixes and `*` within a segment."""
     return [
         path
         for path in paths
-        if any(
-            path.startswith(rule) if rule.endswith("/") else path == rule
-            for rule in PIPELINE_PATHS
-        )
+        if any(_matches_rule(path, rule) for rule in PIPELINE_PATHS)
     ]
 
 

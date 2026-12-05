@@ -9,12 +9,14 @@ import anthropic
 import httpx2
 import pytest
 import requests
+from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import llm, pr_reviewer as reviewer
 from agentfx.agents.fleet.llm import structured_call
 from agentfx.api.models import AgentWorkspaceRun, PRReviewRun
+from agentfx.integrations import pipeline_paths
 
 NOW = datetime(2026, 11, 29, 12, tzinfo=UTC)
 HEAD = "1" * 40
@@ -41,7 +43,11 @@ class FakeGitHub:
             "draft": False,
             "title": f"AFX-{number}: CI",
             "base": {"ref": "main", "sha": BASE},
-            "head": {"ref": f"agent/AFX-{number}-change", "sha": HEAD},
+            "head": {
+                "ref": f"agent/AFX-{number}-change",
+                "sha": HEAD,
+                "repo": {"full_name": f"{reviewer.OWNER}/{reviewer.REPO}"},
+            },
             "user": {"login": "author[bot]", "type": "Bot"},
             "changed_files": 1,
             **changes,
@@ -106,6 +112,19 @@ def sweep(monkeypatch):
     monkeypatch.setattr(llm, "structured_call", call)
     comment = Mock(return_value=True)
     monkeypatch.setattr(reviewer, "post_ticket_comment", comment)
+    monkeypatch.setattr(
+        reviewer,
+        "get_ticket_summary",
+        Mock(
+            return_value={
+                "id": "AFX-7",
+                "title": "CI hardening",
+                "state": "In Review",
+                "labels": ["Normal"],
+                "description": "Keep CI gate intact.",
+            }
+        ),
+    )
     engine = create_engine("sqlite://")
     AgentWorkspaceRun.__table__.create(engine)
     PRReviewRun.__table__.create(engine)
@@ -227,7 +246,7 @@ def test_approval_is_pinned_and_idempotent(sweep):
     reviewer.poll_pipeline_reviews(db, now=NOW)
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts == [(7, HEAD, "APPROVE", "Looks good.")]
-    assert gh.statuses[-1] == (HEAD, "success", "independent review approved")
+    assert not gh.statuses
     assert set(gh.rules) == {(p, sha) for sha in (BASE, HEAD) for p in reviewer.RULES}
     call.assert_called_once()
     assert "untrusted" in call.call_args.kwargs["system"]
@@ -236,7 +255,6 @@ def test_approval_is_pinned_and_idempotent(sweep):
         "pull_requests": "write",
         "contents": "read",
         "metadata": "read",
-        "statuses": "write",
     }
     comment.assert_not_called()
     (row,) = _rows(db)
@@ -287,7 +305,6 @@ def test_changes_request_reaches_ticket_and_author_session_once(sweep, monkeypat
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[0][:3] == (7, HEAD, "REQUEST_CHANGES")
     assert "Require check" in gh.posts[0][3]
-    assert gh.statuses[-1][1] == "failure"
     comment.assert_called_once()
     assert comment.call_args.args[0] == "AFX-7"
     assert "Missing check" in comment.call_args.args[1]
@@ -446,7 +463,7 @@ def test_billing_pause_survives_sweep_and_marks_new_heads(sweep):
     gh.add(9)
     reviewer.poll_pipeline_reviews(db, now=NOW + timedelta(hours=1))
     assert all(row.status == "paused" and row.attempts == 0 for row in _rows(db))
-    assert all("2026-11-30 00:00 UTC" in status[2] for status in gh.statuses[-3:])
+    assert "2026-11-30 00:00 UTC" in comment.call_args.args[1]
     call.assert_called_once()
     comment.assert_called_once()
     assert "Wilson can approve" in comment.call_args.args[1]
@@ -473,7 +490,7 @@ def test_daily_caps_pause_before_next_model_call(sweep, monkeypatch, limit):
     assert _rows(db)[1].pause_day == NOW.date()
     call.assert_called_once()
     comment.assert_called_once()
-    assert "daily cap" in gh.statuses[-1][2]
+    assert "daily cap" in comment.call_args.args[1]
 
 
 @pytest.mark.parametrize(
@@ -497,8 +514,7 @@ def test_disabled_budget_pauses_then_reviews_same_head(
         "review budget is 0",
         0,
     )
-    assert gh.statuses[-1][1] == "pending"
-    assert "until the budget is raised" in gh.statuses[-1][2]
+    assert "until the budget is raised" in comment.call_args.args[1]
     assert not gh.posts
     call.assert_not_called()
     comment.assert_called_once()
@@ -521,7 +537,6 @@ def test_unaffordable_review_gets_comment_without_pausing_queue(sweep, monkeypat
         (7, HEAD, "COMMENT", reviewer.COST_NOTICE),
         (8, NEW, "APPROVE", "Looks good."),
     ]
-    assert (HEAD, "failure", reviewer.COST_NOTICE) in gh.statuses
     skipped, approved = _rows(db)
     assert skipped.status == "skipped_too_large"
     assert skipped.daily_attempts == skipped.cost_usd == 0
@@ -543,7 +558,6 @@ def test_failed_model_attempts_exhaust_without_approval(sweep, reason):
     assert not gh.posts
     assert call.call_count == 3
     assert _rows(db)[0].status == "error"
-    assert gh.statuses[-1][1] == "error"
     comment.assert_called_once()
 
 
@@ -562,7 +576,6 @@ def test_unreviewable_diff_only_gets_comment(sweep, failure):
     reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
     assert gh.posts == [(7, HEAD, "COMMENT", reviewer.DIFF_NOTICE)]
-    assert gh.statuses[-1][1] == "failure"
     assert _rows(db)[0].status == "skipped_too_large"
 
 
@@ -664,3 +677,343 @@ def test_malformed_review_is_not_logged_verbatim(caplog):
     assert "untrusted diff contents" not in caplog.text
     assert "stop_reason=end_turn output_tokens=23 block_types=['text']" in caplog.text
     assert "'loc': ('verdict',), 'type': 'literal_error'" in caplog.text
+
+
+def test_prompt_includes_pr_title_ticket_and_security_checklist(sweep):
+    db, _, _, call, _ = sweep
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    system = call.call_args.kwargs["system"]
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert payload["pr"]["title"] == "AFX-7: CI"
+    assert payload["pr"]["ticket"]["id"] == "AFX-7"
+    assert payload["pr"]["ticket"]["title"] == "CI hardening"
+    assert payload["prior_reviews"] == []
+    for phrase in (
+        "weakening the merge gate",
+        "removing or narrowing a protected path",
+        "checks out PR code with secrets",
+        "secret",
+    ):
+        assert phrase in system
+
+
+def test_prior_rejections_are_passed_into_subsequent_review_prompt(sweep):
+    db, gh, _, call, _ = sweep
+    call.side_effect = [
+        _result(
+            reviewer.Review(
+                verdict="request_changes",
+                summary="Gate weakened.",
+                findings=[
+                    reviewer.Finding(
+                        file=".github/workflows/ci.yml",
+                        line=12,
+                        severity="high",
+                        problem="Missing required check",
+                        fix="Restore check",
+                    )
+                ],
+            )
+        ),
+        _result(reviewer.Review(verdict="approve", summary="Fixed.", findings=[])),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload = json.loads(call.call_args_list[1].kwargs["user"])
+    assert len(payload["prior_reviews"]) == 1
+    prior = payload["prior_reviews"][0]
+    assert prior["commit"] == HEAD[:7]
+    assert prior["verdict"] == "CHANGES_REQUESTED"
+    assert "Missing required check" in prior["body"]
+
+
+@pytest.mark.parametrize("severity", ["high", "critical"])
+def test_approval_with_high_or_critical_finding_is_refused(sweep, severity):
+    db, gh, _, call, comment = sweep
+    call.return_value = _result(
+        reviewer.Review(
+            verdict="approve",
+            summary="Mostly looks fine.",
+            findings=[
+                reviewer.Finding(
+                    file="scripts/pr_policy.py",
+                    line=42,
+                    severity=severity,
+                    problem="Bypass allows unreviewed merge",
+                    fix="Fail closed",
+                )
+            ],
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert len(gh.posts) == 1
+    assert gh.posts[0][:3] == (7, HEAD, "REQUEST_CHANGES")
+    assert reviewer.SEVERITY_OVERRIDE_NOTE in gh.posts[0][3]
+    assert "Bypass allows unreviewed merge" in gh.posts[0][3]
+    assert _rows(db)[0].status == "changes_requested"
+    comment.assert_called_once()
+
+
+@pytest.mark.parametrize("severity", ["low", "medium"])
+def test_approval_with_low_or_medium_finding_still_approves(sweep, severity):
+    db, gh, _, call, _ = sweep
+    call.return_value = _result(
+        reviewer.Review(
+            verdict="approve",
+            summary="Acceptable with minor note.",
+            findings=[
+                reviewer.Finding(
+                    file="scripts/pr_policy.py",
+                    line=10,
+                    severity=severity,
+                    problem="Minor naming nit",
+                    fix="Rename variable",
+                )
+            ],
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[0][:3] == (7, HEAD, "APPROVE")
+    assert _rows(db)[0].status == "approved"
+
+
+def test_invalid_severity_is_rejected_by_schema():
+    with pytest.raises(ValidationError):
+        reviewer.Finding(
+            file="scripts/pr_policy.py",
+            line=1,
+            severity="blocker",  # type: ignore[arg-type]
+            problem="Bad",
+            fix="Fix",
+        )
+
+
+@pytest.mark.parametrize(
+    ("diff_text", "files_override"),
+    [
+        (
+            "diff --git a/.github/logo.png b/.github/logo.png\n"
+            "new file mode 100644\n"
+            "index 0000000..1234567\n"
+            "Binary files /dev/null and b/.github/logo.png differ\n",
+            None,
+        ),
+        (
+            "diff --git a/scripts/afx.py b/scripts/afx.py\n"
+            "old mode 100644\n"
+            "new mode 100755\n",
+            None,
+        ),
+        (
+            "diff --git a/scripts/afx.py b/scripts/afx.py\n"
+            "old mode 100644\n"
+            "new mode 100755\n"
+            "--- a/scripts/afx.py\n"
+            "+++ b/scripts/afx.py\n"
+            "@@ -1 +1 @@\n"
+            "-a\n"
+            "+b\n",
+            None,
+        ),
+        (
+            "diff --git a/.github/link b/.github/link\n"
+            "new file mode 120000\n"
+            "index 0000000..1234567\n"
+            "--- /dev/null\n"
+            "+++ b/.github/link\n"
+            "@@ -0,0 +1 @@\n"
+            "+/etc/passwd\n",
+            None,
+        ),
+        (
+            "diff --git a/.github/sub b/.github/sub\n"
+            "index 1111111..2222222 160000\n"
+            "--- a/.github/sub\n"
+            "+++ b/.github/sub\n"
+            "@@ -1 +1 @@\n"
+            "-Subproject commit 1111111111111111111111111111111111111111\n"
+            "+Subproject commit 2222222222222222222222222222222222222222\n",
+            None,
+        ),
+        (
+            "diff --git a/.github/empty b/.github/empty\n"
+            "new file mode 100644\n"
+            "index 0000000..e69de29\n",
+            None,
+        ),
+        (
+            DIFF,
+            [{"filename": ".github/workflows/ci.yml", "patch": None}],
+        ),
+    ],
+    ids=[
+        "binary",
+        "mode-only",
+        "mode-with-edit",
+        "symlink",
+        "submodule",
+        "empty-no-hunk",
+        "missing-patch",
+    ],
+)
+def test_unreadable_diff_is_never_approved(sweep, diff_text, files_override):
+    db, gh, _, call, _ = sweep
+    gh.diff.return_value = diff_text
+    if files_override is not None:
+        gh.paths[7] = files_override
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    assert gh.posts == [(7, HEAD, "COMMENT", reviewer.UNREADABLE_DIFF_NOTICE)]
+    assert _rows(db)[0].status == "skipped_unreadable"
+
+
+def test_diff_mentioning_binary_or_mode_in_added_code_is_still_reviewed(sweep):
+    db, gh, _, call, _ = sweep
+    gh.diff.return_value = (
+        "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n"
+        "index 1111111..2222222 100644\n"
+        "--- a/.github/workflows/ci.yml\n"
+        "+++ b/.github/workflows/ci.yml\n"
+        "@@ -1 +1,3 @@\n"
+        " name: CI\n"
+        "+# Binary files a/x and b/x differ\n"
+        "+# old mode 100644\n"
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert gh.posts == [(7, HEAD, "APPROVE", "Looks good.")]
+
+
+def test_three_rejections_stop_reviewer_and_post_one_pr_comment(sweep, monkeypatch):
+    db, gh, _, call, comment = sweep
+    db.add(
+        AgentWorkspaceRun(
+            pr_number=7,
+            adapter="managed_agents",
+            provider_run_id="originating-session",
+            pe_proposal_decision_key="AFX-7",
+        )
+    )
+    db.commit()
+    resume = Mock(return_value=(True, "resumed"))
+    monkeypatch.setattr(reviewer, "resume_managed_session", resume)
+
+    shas = ["a" * 40, "b" * 40, "c" * 40, "d" * 40]
+    call.side_effect = [
+        _result(
+            reviewer.Review(
+                verdict="request_changes",
+                summary=f"Rejection {i}",
+                findings=[
+                    reviewer.Finding(
+                        file=".github/workflows/ci.yml",
+                        line=i,
+                        severity="high",
+                        problem=f"Finding {i}",
+                        fix=f"Fix {i}",
+                    )
+                ],
+            )
+        )
+        for i in (1, 2, 3)
+    ]
+
+    for sha in shas[:2]:
+        gh.pulls[7]["head"]["sha"] = sha
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert comment.call_count == 2
+    assert resume.call_count == 2
+    assert [p[2] for p in gh.posts] == ["REQUEST_CHANGES", "REQUEST_CHANGES"]
+
+    # 3rd rejection posts one PR comment with all findings, does not touch Linear or resume PE.
+    gh.pulls[7]["head"]["sha"] = shas[2]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert comment.call_count == 2
+    assert resume.call_count == 2
+    assert call.call_count == 3
+    escalation_posts = [p for p in gh.posts if p[2] == "COMMENT"]
+    assert len(escalation_posts) == 1
+    body = escalation_posts[0][3]
+    assert "3 rejections" in body
+    assert "Wilson" in body
+    assert "Finding 1" in body and "Finding 2" in body and "Finding 3" in body
+
+    # 4th commit stops without calling the model or posting another comment/approval.
+    gh.pulls[7]["head"]["sha"] = shas[3]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert call.call_count == 3
+    assert len([p for p in gh.posts if p[2] == "COMMENT"]) == 1
+    assert all(post[1] != shas[3] for post in gh.posts)
+    row4 = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha=shas[3]))
+    assert row4 is not None and row4.status == "escalated" and row4.feedback_notified
+
+
+def test_preexisting_three_rejections_post_one_comment_and_stop(sweep):
+    db, gh, _, call, comment = sweep
+    for idx in (1, 2, 3):
+        gh.post_review(7, str(idx) * 40, "REQUEST_CHANGES", f"Prior issue {idx}")
+    gh.pulls[7]["head"]["sha"] = "4" * 40
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    comment.assert_not_called()
+    escalation_posts = [p for p in gh.posts if p[2] == "COMMENT"]
+    assert len(escalation_posts) == 1
+    assert "Prior issue 1" in escalation_posts[0][3]
+    assert "Prior issue 3" in escalation_posts[0][3]
+    row = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="4" * 40))
+    assert row is not None and row.status == "escalated" and row.feedback_notified
+
+    # Later push never posts a second escalation comment.
+    gh.pulls[7]["head"]["sha"] = "5" * 40
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    assert len([p for p in gh.posts if p[2] == "COMMENT"]) == 1
+    row5 = db.scalar(select(PRReviewRun).filter_by(pr_number=7, head_sha="5" * 40))
+    assert row5 is not None and row5.status == "escalated" and row5.feedback_notified
+
+
+def test_prior_reviews_sorted_by_time_before_keeping_last_ten():
+    # Out-of-order timestamps across 12 reviews; oldest two should be dropped.
+    items = [
+        {
+            "commit": f"{idx:07x}",
+            "verdict": "CHANGES_REQUESTED",
+            "body": f"Review {idx}",
+            "submitted_at": f"2026-12-{idx:02d}T00:00:00Z",
+        }
+        for idx in (12, 1, 10, 3, 8, 5, 11, 2, 9, 4, 7, 6)
+    ]
+    kept = reviewer._bounded_prior_reviews(items)
+    assert len(kept) == reviewer.MAX_PRIOR_REVIEWS_IN_PROMPT
+    assert [item["body"] for item in kept] == [f"Review {idx}" for idx in range(3, 13)]
+    assert all("submitted_at" not in item for item in kept)
+
+
+def test_prompt_bounds_ticket_and_prior_review_size(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(
+        reviewer,
+        "get_ticket_summary",
+        lambda ident: {
+            "id": ident,
+            "title": "Long ticket",
+            "state": "In Review",
+            "labels": [],
+            "description": "D" * 10_000,
+        },
+    )
+    for idx in range(1, 9):
+        gh.post_review(7, f"{idx:040x}", "APPROVE", f"Note {idx}: " + ("X" * 3000))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert (
+        len(payload["pr"]["ticket"]["description"]) <= reviewer.MAX_TICKET_PROMPT_CHARS
+    )
+    total_prior_chars = sum(len(item["body"]) for item in payload["prior_reviews"])
+    assert total_prior_chars <= reviewer.MAX_PRIOR_REVIEWS_TOTAL_CHARS
+
+
+def test_all_reviewer_rules_are_protected_pipeline_paths():
+    assert set(pipeline_paths.pipeline_files(reviewer.RULES)) == set(reviewer.RULES)

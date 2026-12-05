@@ -544,7 +544,7 @@ class TestIndependentPipelineReview:
         out = tmp_path / "out"
         assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_FAILED
         assert gh.last["description"] == (
-            f"pipeline paths changed: independent review pending on {HEAD[:7]}"
+            f"independent review pending on {HEAD[:7]} (pipeline paths changed)"
         )
         assert _outputs(out)["disable"] == "7"
         assert not any("/check-runs" in path for _, path in gh.calls)
@@ -627,22 +627,49 @@ class TestIndependentPipelineReview:
     @pytest.mark.parametrize(
         "filename",
         [
+            "src/agentfx/__init__.py",
+            "src/agentfx/integrations/__init__.py",
+            "src/agentfx/integrations/linear_client.py",
+            "scripts/linear/bootstrap.py",
+            "Makefile",
+            "docker-compose.staging.yml",
+            "requirements.txt",
+            "requirements-api.txt",
+            "requirements-dev.txt",
+            "pyproject.toml",
+            "src/agentfx/services/agent_orchestrator.py",
+            "CLAUDE.md",
+            ".claude/rules/ci-and-branch-flow.md",
+            "planning/runbooks/delivery-pipeline.md",
             "src/agentfx/agents/fleet/llm.py",
             "src/agentfx/agents/fleet/github_app.py",
+            "src/agentfx/agents/fleet/pe_workspace.py",
             "src/agentfx/api/models/pr_review_run.py",
         ],
     )
     def test_reviewer_dependencies_require_independent_review(self, gh, lin, filename):
         gh.set_files(7, [{"filename": filename}])
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert "independent review pending" in gh.last["description"]
+        assert pp.REVIEW_PENDING_PHRASE in gh.last["description"]
+        assert len(gh.last["description"]) <= 140
+
+    def test_all_pipeline_path_rules_exist_in_repo(self):
+        root = Path(__file__).resolve().parents[3]
+        for rule in pp.pipeline_paths.PIPELINE_PATHS:
+            if "*" in rule:
+                assert list(root.glob(rule)), f"glob rule matched nothing: {rule}"
+            else:
+                assert (root / rule).exists(), f"missing pipeline path rule: {rule}"
 
     def test_non_pipeline_paths_do_not_require_review(self, gh, lin):
         gh.set_files(
             7,
             [
                 {"filename": "scripts/pr_policy.py.bak"},
-                {"filename": "src/agentfx/integrations/linear_client.py"},
+                {"filename": "src/agentfx/core/metrics.py"},
+                {"filename": "src/agentfx/api/core/config.py"},
+                {"filename": "docs/requirements.txt"},
+                {"filename": "docs/CLAUDE.md"},
                 {"filename": ".github-example/ci.yml"},
             ],
         )
@@ -1162,3 +1189,75 @@ class TestSweep:
         gh.unsettled[7] = 10
         _run(gh, lin, "--sweep")
         assert gh.slept == []
+
+    def test_clean_pr_with_review_pending_and_newer_review_is_rechecked(
+        self, gh, lin, tmp_path
+    ):
+        """AFX-194: a missed review relay on a clean pipeline PR is caught by sweep."""
+        lin.add("AFX-1", "In Review")
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+        gh.now = "2026-11-26T09:40:00Z"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review pending" in gh.last["description"]
+
+        # Without a newer review, the sweep leaves it alone.
+        gh.now = "2026-11-26T09:42:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 1
+
+        # Once a review arrives after the status was written, the sweep re-checks.
+        gh.now = "2026-11-26T09:43:00Z"
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        gh.now = "2026-11-26T09:45:00Z"
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--sweep", output=out) == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+        assert gh.last["state"] == "success"
+        assert _outputs(out)["eligible"] == "true"
+        assert _outputs(out)["pr"] == "7"
+
+        # A subsequent sweep does not re-check the passing PR.
+        gh.now = "2026-11-26T09:50:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+
+    def test_clean_pr_with_changes_requested_and_newer_human_approval_is_rechecked(
+        self, gh, lin
+    ):
+        lin.add("AFX-1", "In Review")
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+        gh.now = "2026-11-26T09:40:00Z"
+        gh.review(7, pp.DEFAULT_REVIEWER, "CHANGES_REQUESTED", kind="Bot")
+        gh.now = "2026-11-26T09:41:00Z"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "independent review requested changes" in gh.last["description"]
+
+        gh.now = "2026-11-26T09:44:00Z"
+        gh.review(7, "widarecu", "APPROVED", kind="User")
+        gh.now = "2026-11-26T09:45:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+        assert gh.last["state"] == "success"
+
+    def test_long_truncated_multi_reason_status_keeps_review_prefix_for_sweep(
+        self, gh, lin
+    ):
+        """Prefix stays intact under GitHub's 140-char status cap so sweep still matches."""
+        lin.add("AFX-1", "In Review")
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+        gh.now = "2026-11-26T09:40:00Z"
+        long_desc = (
+            f"{pp.REVIEW_PENDING_PHRASE} on {HEAD[:7]} (pipeline paths changed); "
+            + "additional detail " * 10
+        )
+        assert len(long_desc) > 140
+        pp.GitHub("tok", REPO, opener=gh.opener).set_status(HEAD, "failure", long_desc)
+        assert len(gh.last["description"]) == 140
+        assert gh.last["description"].startswith(pp.REVIEW_PENDING_PHRASE)
+
+        gh.now = "2026-11-26T09:43:00Z"
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        gh.now = "2026-11-26T09:45:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+        assert gh.last["state"] == "success"

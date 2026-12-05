@@ -1112,3 +1112,39 @@ class TestFleetGithubToken:
 
         linear_pe_queue.find_merged_pr("AFX-9", [self._URL])
         assert seen[0]["Authorization"] == "Bearer personal-pat"
+
+
+class TestGetTicketSummary:
+    def test_returns_none_on_empty_payload(self, monkeypatch):
+        monkeypatch.setattr(linear_pe_queue.settings, "AGENT_LINEAR_ENABLED", True)
+        _set_pe_creds(monkeypatch)
+        with patch("agentfx.agents.fleet.linear_pe_queue._gql", return_value={}):
+            assert linear_pe_queue.get_ticket_summary("AFX-194") is None
+        with patch(
+            "agentfx.agents.fleet.linear_pe_queue._gql",
+            return_value={"issue": None},
+        ):
+            assert linear_pe_queue.get_ticket_summary("AFX-194") is None
+
+    def test_truncates_long_description_and_normalises_fields(self, monkeypatch):
+        monkeypatch.setattr(linear_pe_queue.settings, "AGENT_LINEAR_ENABLED", True)
+        _set_pe_creds(monkeypatch)
+        long_desc = "A" * (linear_pe_queue.MAX_COMMENT_CHARS + 500)
+        payload = {
+            "issue": {
+                "identifier": "AFX-194",
+                "title": "Harden reviewer",
+                "description": f"  {long_desc}  ",
+                "state": {"name": "In Review"},
+                "labels": {"nodes": [{"name": "pipeline"}, {"name": ""}]},
+            }
+        }
+        with patch("agentfx.agents.fleet.linear_pe_queue._gql", return_value=payload):
+            summary = linear_pe_queue.get_ticket_summary("AFX-194")
+        assert summary is not None
+        assert summary["id"] == "AFX-194"
+        assert summary["title"] == "Harden reviewer"
+        assert summary["state"] == "In Review"
+        assert summary["labels"] == ["pipeline"]
+        assert len(summary["description"]) == linear_pe_queue.MAX_COMMENT_CHARS
+        assert summary["description"] == "A" * linear_pe_queue.MAX_COMMENT_CHARS
