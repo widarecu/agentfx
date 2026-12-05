@@ -193,6 +193,15 @@ class GitHub:
             "/pulls", state="open", base="main", sort="created", direction="asc"
         )
 
+    def case_pulls(self) -> Iterator[dict]:
+        return self._pages("/pulls", state="all", sort="created", direction="asc")
+
+    def case_review_comments(self, number: int) -> Iterator[dict]:
+        return self._pages(f"/pulls/{number}/comments")
+
+    def case_files(self, number: int) -> Iterator[dict]:
+        return self._pages(f"/pulls/{number}/files")
+
     def pull(self, number: int) -> dict:
         return self._json("GET", f"/pulls/{number}")
 

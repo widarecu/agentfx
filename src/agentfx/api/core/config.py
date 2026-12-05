@@ -456,6 +456,11 @@ class Settings(BaseSettings):
         env="AGENT_QA_MODEL",
         description="Quant Analyst Agent model (divergence reports).",
     )
+    AGENT_QA_MEMORY_MAX_TOKENS: int = Field(
+        default=150000,
+        ge=1,
+        description="Full-case recall input limit before index-assisted QA recall.",
+    )
     AGENT_QA_POOL_COOLING_DOWN_THRESHOLD: int = Field(
         default=3,
         env="AGENT_QA_POOL_COOLING_DOWN_THRESHOLD",

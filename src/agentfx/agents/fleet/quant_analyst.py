@@ -33,15 +33,18 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from agentfx.agents.fleet.case_files import CaseReadiness, sync_case_files
+from agentfx.agents.fleet.case_recall import CaseFiler, observe, prepare_case_filer
 from agentfx.agents.fleet.llm import (
     LLMCallResult,
     structured_call_with_backoff,
@@ -285,9 +288,16 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
         return 0
 
     produced = 0
+    load_case_files = cache(lambda: sync_case_files(db))
     for run_id in candidates:
         try:
-            _write_divergence_report(db=db, run_id=run_id, today=today)
+            _write_divergence_report(
+                db=db,
+                run_id=run_id,
+                today=today,
+                load_case_files=load_case_files,
+                invalidate_case_files=load_case_files.cache_clear,
+            )
             produced += 1
         except Exception:
             logger.exception("qa_agent: report failed for run_id=%s", run_id)
@@ -668,6 +678,7 @@ def _render_markdown(
     run_id: str,
     today: date,
     filing_results: Sequence[Any] | None = None,
+    filing_disabled_reason: str = "",
 ) -> str:
     from agentfx.notifications.email import format_filing_result_text
 
@@ -679,6 +690,8 @@ def _render_markdown(
         report.summary,
         "",
     ]
+    if filing_disabled_reason:
+        lines.extend([f"Linear filing disabled: {filing_disabled_reason}", ""])
     if report.classifications:
         lines.append("## Classifications")
         lines.append("")
@@ -703,9 +716,17 @@ def _render_markdown(
     return "\n".join(lines)
 
 
-def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
+def _write_divergence_report(
+    *,
+    db: Session,
+    run_id: str,
+    today: date,
+    load_case_files: Callable[[], CaseReadiness] | None = None,
+    invalidate_case_files: Callable[[], None] | None = None,
+) -> None:
     """Build + file + persist + email a QA report for one paper run."""
     snapshot = _snapshot_run(db, run_id=run_id)
+    readiness = load_case_files() if load_case_files else sync_case_files(db)
 
     llm = _call_sonnet(snapshot)
     if llm.output is None:
@@ -732,11 +753,45 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
     #    report file and email both carry the ticket link / status for
     #    every finding. Never raises — email and decision log still run
     #    on a Linear outage.
-    filing_results = _file_work_orders_to_linear(
-        report=report, run_id=run_id, today=today, snapshot=snapshot
+    case_filer, filing_disabled_reason = prepare_case_filer(
+        db,
+        readiness,
+        [
+            observe(
+                i,
+                wo.model_dump_json(),
+                wo.evidence_ids,
+                snapshot,
+                target_file=_verified_target_file(wo.target_file) or "",
+            )
+            for i, wo in enumerate(report.work_orders)
+        ],
+        key=_report_key_for(run_id, today),
     )
+    filing_results = _file_work_orders_to_linear(
+        report=report,
+        run_id=run_id,
+        today=today,
+        snapshot=snapshot,
+        case_filer=case_filer,
+    )
+    if invalidate_case_files and any(
+        result is not None
+        and (
+            result.action == "created"
+            or (result.filed and result.action == "skipped:relation_incomplete")
+        )
+        for result in filing_results
+    ):
+        invalidate_case_files()
 
-    body_md = _render_markdown(report, run_id, today, filing_results=filing_results)
+    body_md = _render_markdown(
+        report,
+        run_id,
+        today,
+        filing_results=filing_results,
+        filing_disabled_reason=filing_disabled_reason,
+    )
 
     # 2. Markdown on disk — one per (run, date). Previous days'
     #    reports stay available for Reflexion / audit.
@@ -753,6 +808,7 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
             outputs={
                 "report": report.model_dump(),
                 "findings": _filing_decisions(filing_results),
+                "filing_disabled_reason": filing_disabled_reason,
             },
             reasoning=reasoning,
             model=model_used,
@@ -771,6 +827,7 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
         body=body_md,
         report=report,
         filing_results=filing_results,
+        filing_disabled_reason=filing_disabled_reason,
     )
 
 
@@ -781,6 +838,7 @@ def _email_report(
     body: str,
     report: QADivergenceReport,
     filing_results: Sequence[Any] | None = None,
+    filing_disabled_reason: str = "",
 ) -> None:
     try:
         from agentfx.notifications.email import (
@@ -792,7 +850,12 @@ def _email_report(
             f"Divergence report — run {run_id[:16]} — {today.isoformat()}: "
             f"{report.headline}"
         )
-        html = render_qa_divergence_html(report, body, filing_results=filing_results)
+        html = render_qa_divergence_html(
+            report,
+            body,
+            filing_results=filing_results,
+            filing_disabled_reason=filing_disabled_reason,
+        )
         send_agent_message(
             agent_role="QA",
             subject=subject,
@@ -886,10 +949,14 @@ def _without_unverified_target(wo: QAWorkOrder, target: str) -> QAWorkOrder:
 
 
 def _filing_decisions(results: list[Any]) -> list[dict[str, Any]]:
-    return [
-        asdict(result) if result is not None else {"action": "skipped:error"}
-        for result in results
-    ]
+    decisions = []
+    for result in results:
+        data = asdict(result) if result is not None else {"action": "skipped:error"}
+        for item in data.get("evidence_items", ()):
+            if item.get("pnl") is None:
+                item.pop("pnl", None)
+        decisions.append(data)
+    return decisions
 
 
 def _cited_evidence(
@@ -928,6 +995,7 @@ def _file_work_orders_to_linear(
     run_id: str,
     today: date,
     snapshot: dict[str, Any] | None = None,
+    case_filer: CaseFiler | None = None,
 ) -> list[Any]:
     """File each QA work order as a Linear Triage issue (AFX-11, AFX-149).
 
@@ -958,7 +1026,7 @@ def _file_work_orders_to_linear(
         evidence_index[genome["id"]] = genome.get("validation_time")
 
     results: list[FilingResult] = []
-    for wo in report.work_orders:
+    for index, wo in enumerate(report.work_orders):
         items = _cited_evidence(wo.evidence_ids, evidence_index)
         try:
             area = _area_label_for(wo.target_file)
@@ -992,7 +1060,11 @@ def _file_work_orders_to_linear(
                     if item.id in legacy_citations
                 },
             )
-            result = file_finding(spec)
+            result = (
+                case_filer(spec, index)
+                if case_filer is not None
+                else file_finding(spec)
+            )
             if result.action.startswith("skipped:"):
                 logger.info(
                     "qa_agent: linear filing skipped for %r — %s",
@@ -1265,6 +1337,7 @@ def _render_tech_markdown(
     today: date,
     record_count: int,
     filing_results: Sequence[Any] | None = None,
+    filing_disabled_reason: str = "",
 ) -> str:
     from agentfx.notifications.email import format_filing_result_text
 
@@ -1278,6 +1351,8 @@ def _render_tech_markdown(
         f"_Window: {record_count} WARNING+ records in last 24h_",
         "",
     ]
+    if filing_disabled_reason:
+        lines.extend([f"Linear filing disabled: {filing_disabled_reason}", ""])
     if report.anomalies:
         lines.append("## Anomalies")
         lines.append("")
@@ -1476,6 +1551,17 @@ def _resolve_root_anomaly_index(idx: int, anomalies: Sequence[TechnicalAnomaly])
         current = parent
 
 
+def _anomaly_groups(anomalies: Sequence[TechnicalAnomaly]) -> dict[int, list[int]]:
+    groups: dict[int, list[int]] = {}
+    for index, anomaly in enumerate(anomalies):
+        if not _is_benign_anomaly(anomaly):
+            root = _resolve_root_anomaly_index(index, anomalies)
+            symptoms = groups.setdefault(root, [])
+            if index != root:
+                symptoms.append(index)
+    return groups
+
+
 def _render_tech_finding_body(
     anomaly: TechnicalAnomaly,
     *,
@@ -1548,7 +1634,10 @@ def _render_tech_finding_body(
 
 
 def _file_tech_anomalies_to_linear(
-    *, report: TechnicalHealthReport, snapshot: dict[str, Any]
+    *,
+    report: TechnicalHealthReport,
+    snapshot: dict[str, Any],
+    case_filer: CaseFiler | None = None,
 ) -> list[Any]:
     """File critical/degraded technical-health anomalies to Linear Triage
     (AFX-149). Benign anomalies ('noted' or 'noise') are skipped. Linked
@@ -1576,25 +1665,16 @@ def _file_tech_anomalies_to_linear(
         _cited_evidence(anomaly.evidence_ids, evidence_index) for anomaly in anomalies
     ]
 
-    # Partition benign anomalies and group non-benign symptoms under their root.
-    root_to_symptoms: dict[int, list[int]] = {}
-    root_order: list[int] = []
     for idx, anomaly in enumerate(anomalies):
         if _is_benign_anomaly(anomaly):
             results[idx] = FilingResult(
-                filed=False, action="benign", evidence_items=citations[idx]
+                filed=False,
+                action="benign",
+                evidence_items=citations[idx],
+                verdict="not_actionable",
             )
-            continue
-        root_idx = _resolve_root_anomaly_index(idx, anomalies)
-        if root_idx not in root_to_symptoms:
-            root_to_symptoms[root_idx] = []
-            root_order.append(root_idx)
-        if idx != root_idx:
-            root_to_symptoms[root_idx].append(idx)
-
-    for root_idx in root_order:
+    for root_idx, symptom_indices in _anomaly_groups(anomalies).items():
         root = anomalies[root_idx]
-        symptom_indices = root_to_symptoms[root_idx]
         symptoms = [anomalies[i] for i in symptom_indices]
         try:
             component = _extract_tech_component(root)
@@ -1628,7 +1708,11 @@ def _file_tech_anomalies_to_linear(
                     )
                 ),
             )
-            result = file_finding(spec)
+            result = (
+                case_filer(spec, root_idx)
+                if case_filer is not None
+                else file_finding(spec)
+            )
             if result.action.startswith("skipped:"):
                 logger.info(
                     "qa_agent: tech-health linear filing skipped for %r — %s",
@@ -1643,7 +1727,19 @@ def _file_tech_anomalies_to_linear(
             result = FilingResult(filed=False, action="skipped:error")
 
         for idx in (root_idx, *symptom_indices):
-            results[idx] = replace(result, evidence_items=citations[idx])
+            if case_filer is None:
+                results[idx] = replace(result, evidence_items=citations[idx])
+            elif idx == root_idx:
+                results[idx] = result
+            else:
+                supported = {item.id for item in result.evidence_items}
+                results[idx] = replace(
+                    result,
+                    evidence_items=tuple(
+                        item for item in citations[idx] if item.id in supported
+                    ),
+                    grouped_under_index=root_idx,
+                )
 
     return results
 
@@ -1656,6 +1752,7 @@ def _write_tech_report(
     pool_anomalies: list[TechnicalAnomaly] | None = None,
 ) -> None:
     pool_anomalies = pool_anomalies or []
+    readiness = sync_case_files(db)
     model_used: str | None = None
     usd = 0.0
     input_tokens = output_tokens = cache_read = 0
@@ -1712,10 +1809,38 @@ def _write_tech_report(
     # 1. File critical/degraded anomalies to Linear Triage first (AFX-149)
     #    so the saved report file and email show every finding's ticket.
     #    Never raises — decision log and email still run on Linear outage.
-    filing_results = _file_tech_anomalies_to_linear(report=report, snapshot=snapshot)
+    case_filer, filing_disabled_reason = prepare_case_filer(
+        db,
+        readiness,
+        [
+            observe(
+                root,
+                json.dumps(
+                    [report.anomalies[i].model_dump() for i in (root, *symptoms)]
+                ),
+                [
+                    item
+                    for i in (root, *symptoms)
+                    for item in report.anomalies[i].evidence_ids
+                ],
+                snapshot,
+            )
+            for root, symptoms in _anomaly_groups(report.anomalies).items()
+        ],
+        key=_tech_health_key_for(today),
+    )
+    filing_results = _file_tech_anomalies_to_linear(
+        report=report,
+        snapshot=snapshot,
+        case_filer=case_filer,
+    )
 
     body_md = _render_tech_markdown(
-        report, today, snapshot["record_count"], filing_results=filing_results
+        report,
+        today,
+        snapshot["record_count"],
+        filing_results=filing_results,
+        filing_disabled_reason=filing_disabled_reason,
     )
 
     # 2. Markdown on disk — append-only history of tech-health scans.
@@ -1736,6 +1861,7 @@ def _write_tech_report(
             outputs={
                 "report": report.model_dump(),
                 "findings": _filing_decisions(filing_results),
+                "filing_disabled_reason": filing_disabled_reason,
             },
             reasoning=reasoning,
             model=model_used,
@@ -1750,12 +1876,13 @@ def _write_tech_report(
     # 4. Email — only when there's something to report (anomalies
     # list non-empty OR explicitly flagged in headline). Routine
     # "all clear" scans stay in the DB + markdown; no inbox noise.
-    if report.anomalies:
+    if report.anomalies or (filing_disabled_reason and settings.AGENT_LINEAR_ENABLED):
         _email_tech_report(
             today=today,
             body=body_md,
             report=report,
             filing_results=filing_results,
+            filing_disabled_reason=filing_disabled_reason,
         )
 
 
@@ -1765,6 +1892,7 @@ def _email_tech_report(
     body: str,
     report: TechnicalHealthReport,
     filing_results: Sequence[Any] | None = None,
+    filing_disabled_reason: str = "",
 ) -> None:
     try:
         from agentfx.notifications.email import (
@@ -1773,7 +1901,12 @@ def _email_tech_report(
         )
 
         subject = f"Technical health — {today.isoformat()}: {report.headline}"
-        html = render_qa_tech_health_html(report, body, filing_results=filing_results)
+        html = render_qa_tech_health_html(
+            report,
+            body,
+            filing_results=filing_results,
+            filing_disabled_reason=filing_disabled_reason,
+        )
         send_agent_message(
             agent_role="QA",
             subject=subject,

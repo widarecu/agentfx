@@ -55,6 +55,7 @@ _EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
 class FindingEvidence:
     id: str
     observed_at: str | None
+    pnl: float | None = None
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -98,6 +99,199 @@ class FilingResult:
     )
     matched_identifier: str | None = None
     evidence_items: tuple[FindingEvidence, ...] = ()
+    case_identifier: str | None = None
+    canonical_case_identifier: str | None = None
+    verdict: str | None = None
+    cost_pnl: float | None = None
+    grouped_under_index: int | None = None
+
+
+@dataclass(frozen=True)
+class CaseLink:
+    issue_id: str
+    identifier: str
+
+
+def file_case_finding(
+    spec: FindingSpec,
+    *,
+    case: CaseLink | None,
+    related: tuple[CaseLink, ...] = (),
+    now: datetime | None = None,
+) -> FilingResult:
+    """Apply the facts to a semantic match; never choose a match by fingerprint."""
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    canonical = None
+    verdict = None
+    target = None
+    case_id = case.identifier if case else None
+    pnls = [item.pnl for item in spec.evidence_items if item.pnl is not None]
+
+    def result(
+        action: str, *, reason: str = "", issue: dict | None = None, filed: bool = False
+    ) -> FilingResult:
+        return replace(
+            _matched_result(target, action, filed=filed, issue=issue),
+            reason=reason,
+            case_identifier=case_id,
+            canonical_case_identifier=canonical,
+            verdict=verdict,
+            evidence_items=spec.evidence_items,
+            cost_pnl=sum(pnls) if pnls else None,
+        )
+
+    try:
+        if not settings.AGENT_LINEAR_ENABLED:
+            return result("skipped:flag_off")
+        client = qa_read_client()
+        team_key = settings.AGENT_LINEAR_TEAM_KEY
+        if case is None:
+            verdict = "new"
+        else:
+            match = _require_case_link(client, case)
+            chain = _canonical_chain(client, match)
+            if not chain:
+                raise RuntimeError(
+                    f"Cannot follow the Duplicate chain for {case.identifier}"
+                )
+            target = chain[-1]
+            canonical = target["identifier"]
+            recurrence_history = {node["id"]: node for node in chain[:-1]}
+            while True:
+                state = _issue_state(target)
+                if state == "open":
+                    verdict = "known_open"
+                    outcome = _comment_on_open_issue(client, target, spec, now=now)
+                    if outcome.action == "skipped:no_new_evidence":
+                        verdict = "known_no_new_evidence"
+                    return result(
+                        outcome.action, filed=outcome.filed, reason=outcome.reason
+                    )
+                if state == "canceled":
+                    verdict = "explained"
+                    return result("skipped:declined")
+                if state != "done":
+                    raise RuntimeError(f"Cannot verify the state of {canonical}")
+                effective = _parse_timestamp(target.get("completedAt"))
+                if effective is None:
+                    raise RuntimeError(
+                        f"Missing valid Linear completion date for {canonical}"
+                    )
+                post_fix_items = tuple(
+                    item
+                    for item in spec.evidence_items
+                    if (time := _parse_timestamp(item.observed_at)) is not None
+                    and time > effective
+                )
+                if not post_fix_items:
+                    verdict = "explained"
+                    return result("skipped:explained")
+                verdict = "came_back"
+                targets = {
+                    link.issue_id: _require_case_link(client, link) for link in related
+                }
+                targets.update(recurrence_history)
+                targets.pop(target["id"], None)
+                recurrence_id = _stable_linear_id(f"recurrence:{target['id']}")
+                if recurrence_id in recurrence_history:
+                    raise RuntimeError(f"Recurrence cycle for {canonical}")
+                targets.pop(recurrence_id, None)
+                links = [target, *targets.values()]
+                existing = _fetch_issue(client, recurrence_id)
+                if existing is None:
+                    break
+                if _issue_state(existing) == "open":
+                    for link in links:
+                        _ensure_related(client, recurrence_id, link["id"])
+                    recurrence_spec = replace(
+                        spec,
+                        evidence_items=post_fix_items,
+                        evidence=(
+                            spec.evidence
+                            if len(post_fix_items) == len(spec.evidence_items)
+                            else ""
+                        ),
+                    )
+                    outcome = _comment_on_open_issue(
+                        client, existing, recurrence_spec, now=now
+                    )
+                    verdict = (
+                        "known_no_new_evidence"
+                        if outcome.action == "skipped:no_new_evidence"
+                        else "known_open"
+                    )
+                    return result(
+                        outcome.action,
+                        filed=outcome.filed,
+                        reason=outcome.reason,
+                        issue=existing,
+                    )
+                recurrence_history[target["id"]] = target
+                chain = _canonical_chain(client, existing)
+                if not chain or chain[-1]["id"] in recurrence_history:
+                    raise RuntimeError(f"Cannot follow recurrence of {canonical}")
+                recurrence_history.update((node["id"], node) for node in chain[:-1])
+                target = chain[-1]
+                canonical = target["identifier"]
+
+        if (
+            _count_files_today(
+                client, team_key, source_label=spec.source_label, now=now
+            )
+            >= _daily_cap_per_agent()
+        ):
+            return result("skipped:cap_hit")
+        if case is None:
+            created = _create_triage_issue(
+                client, team_key=team_key, spec=spec, now=now
+            )
+        else:
+            recurrence_spec = replace(
+                spec,
+                body=_render_recurrence_body(spec, target, list(targets.values())),
+                evidence_items=post_fix_items,
+            )
+            created = _create_triage_issue(
+                client,
+                team_key=team_key,
+                spec=recurrence_spec,
+                now=now,
+                issue_id=recurrence_id,
+            )
+            if created:
+                try:
+                    for link in links:
+                        _ensure_related(client, created["id"], link["id"])
+                except Exception:
+                    logger.exception(
+                        "Could not complete Linear relations for %s",
+                        created["identifier"],
+                    )
+                    return result(
+                        "skipped:relation_incomplete",
+                        issue=created,
+                        filed=True,
+                        reason=f"Created {created['identifier']} with body links, but Linear relations could not be confirmed.",
+                    )
+        if created is None:
+            return result("skipped:create_failed")
+        return result("created", filed=True, issue=created)
+    except Exception as exc:
+        logger.exception("Linear case filing failed for %s", spec.title)
+        return result(
+            "skipped:case_unavailable", reason=f"Cannot verify Linear filing: {exc}"
+        )
+
+
+def _require_case_link(client: requests.Session, link: CaseLink) -> dict:
+    issue = _fetch_issue(client, link.issue_id)
+    if (
+        issue is None
+        or issue["id"] != link.issue_id
+        or issue["identifier"] != link.identifier
+    ):
+        raise RuntimeError(f"Cannot verify Linear link target {link.identifier}")
+    return issue
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -405,6 +599,131 @@ def _paginated_nodes(fetch: Callable[[str | None], dict]) -> list[dict]:
         seen.add(cursor)
 
 
+def qa_read_client() -> requests.Session:
+    token, error = linear_agent_api.get_qa_token()
+    if token is None:
+        raise RuntimeError(f"Linear QA credentials unavailable ({error})")
+    return _build_client(token, refresh=_refresh_qa_token)
+
+
+def read_team_issues(client: requests.Session, team_key: str) -> list[dict]:
+    query = """
+    query CaseInventory($teamKey: String!, $after: String) {
+      issues(first: 50, after: $after, includeArchived: true,
+             filter: { team: { key: { eq: $teamKey } } }) {
+        nodes {
+          id identifier title description url updatedAt completedAt canceledAt archivedAt
+          state { name type }
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+    """
+    return _paginated_nodes(
+        lambda after: _gql(client, query, {"teamKey": team_key, "after": after})[
+            "issues"
+        ]
+    )
+
+
+_CASE_CONNECTIONS = {
+    "labels": "id name",
+    "comments": "id body createdAt updatedAt user { id name email }",
+    "relations": "type relatedIssue { id identifier title state { type } }",
+    "inverseRelations": "type issue { id identifier title state { type } }",
+    "attachments": "id title url",
+}
+
+
+def read_case_details(client: requests.Session, issue_id: str) -> dict[str, list[dict]]:
+    page_info = "pageInfo { hasNextPage endCursor }"
+    initial_fields = "\n".join(
+        f"{name}(first: 10, includeArchived: true) {{ nodes {{ {fields} }} {page_info} }}"
+        for name, fields in _CASE_CONNECTIONS.items()
+    )
+    initial = _gql(
+        client,
+        f"query CaseDetails($id: String!) {{ issue(id: $id) {{ {initial_fields} }} }}",
+        {"id": issue_id},
+    )["issue"]
+    details = {}
+    for field_name, fields in _CASE_CONNECTIONS.items():
+        query = f"""
+        query CaseDetails($id: String!, $after: String) {{
+          issue(id: $id) {{
+            {field_name}(first: 50, after: $after, includeArchived: true) {{
+              nodes {{ {fields} }}
+              pageInfo {{ hasNextPage endCursor }}
+            }}
+          }}
+        }}
+        """
+        details[field_name] = _paginated_nodes(
+            lambda after: initial[field_name]
+            if after is None
+            else _gql(client, query, {"id": issue_id, "after": after})["issue"][
+                field_name
+            ]
+        )
+    return details
+
+
+def _ensure_related(client: requests.Session, issue_id: str, target_id: str) -> None:
+    def exists() -> bool:
+        for connection, target in (
+            ("relations", "relatedIssue"),
+            ("inverseRelations", "issue"),
+        ):
+            query = f"""
+            query ExistingRelation($id: String!, $after: String) {{
+              issue(id: $id) {{
+                {connection}(first: 50, after: $after, includeArchived: true) {{
+                  nodes {{ type {target} {{ id }} }}
+                  pageInfo {{ hasNextPage endCursor }}
+                }}
+              }}
+            }}
+            """
+            nodes = _paginated_nodes(
+                lambda after: _gql(client, query, {"id": issue_id, "after": after})[
+                    "issue"
+                ][connection]
+            )
+            if any(
+                n["type"] == "related" and n[target]["id"] == target_id for n in nodes
+            ):
+                return True
+        return False
+
+    if exists():
+        return
+    mutation = """
+    mutation RelateCase($input: IssueRelationCreateInput!) {
+      issueRelationCreate(input: $input) { success }
+    }
+    """
+    try:
+        result = _gql(
+            client,
+            mutation,
+            {
+                "input": {
+                    "issueId": issue_id,
+                    "relatedIssueId": target_id,
+                    "type": "related",
+                }
+            },
+        )
+        if result["issueRelationCreate"]["success"]:
+            return
+    except (RuntimeError, requests.RequestException):
+        if exists():
+            return
+        raise
+    if not exists():
+        raise RuntimeError("Linear did not confirm the related issue link")
+
+
 def _search_by_fingerprint(
     client: requests.Session, team_key: str, fingerprint: str, *, closed: bool
 ) -> list[dict]:
@@ -458,7 +777,7 @@ def _fetch_issue(client: requests.Session, issue_id: str) -> dict | None:
     return nodes[0] if nodes else None
 
 
-def _issue_state(issue: dict) -> str:
+def _issue_state(issue: dict, *, allow_archived: bool = False) -> str:
     state = issue.get("state") or {}
     if not isinstance(state, dict):
         return "unknown"
@@ -479,7 +798,7 @@ def _issue_state(issue: dict) -> str:
     if (
         state_name != "done"
         and state_type in _OPEN_STATES
-        and not issue.get("archivedAt")
+        and (allow_archived or not issue.get("archivedAt"))
     ):
         return "open"
     return "unknown"
@@ -623,8 +942,6 @@ def _comment_on_open_issue(
             f"evidence:{issue['id']}:{now.date().isoformat()}"
         )
         comments = _read_comments(client, issue["id"])
-        if any(comment["id"] == comment_id for comment in comments):
-            return _matched_result(issue, "skipped:nightly_comment_limit")
         # Recheck state after comment pagination; an operator may have closed it.
         fresh = _fetch_issue(client, issue["id"])
         if fresh is None or fresh["id"] != issue["id"] or _issue_state(fresh) != "open":
@@ -634,6 +951,8 @@ def _comment_on_open_issue(
         new_items = tuple(item for item in spec.evidence_items if item.id not in cited)
         if not new_items:
             return _matched_result(fresh, "skipped:no_new_evidence")
+        if any(comment["id"] == comment_id for comment in comments):
+            return _matched_result(fresh, "skipped:nightly_comment_limit")
     except Exception:
         logger.exception(
             "linear_client: could not verify evidence on %s", issue.get("identifier")

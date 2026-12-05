@@ -847,6 +847,8 @@ def format_filing_result_text(result: Any | None) -> str:
 
     if action == "created" and ident:
         return f"New: {ref}"
+    if action == "skipped:relation_incomplete" and ident:
+        return f"New: {ref}; Linear relations could not be confirmed"
     if action == "commented" and ident:
         status_part = f" ({state_name})" if state_name else ""
         return f"Known issue: {ref}{status_part}, evidence added"
@@ -856,7 +858,13 @@ def format_filing_result_text(result: Any | None) -> str:
     if action in ("benign", "skipped:benign"):
         return "No ticket needed (benign)"
     ticket_part = f" ({ref})" if ident else ""
-    return f"Not filed: {_not_filed_reason(action)}{ticket_part}"
+    return f"Not filed: {_filing_result_reason(result, action)}{ticket_part}"
+
+
+def _filing_result_reason(result: Any, action: str) -> str:
+    if action in {"skipped:case_unavailable", "skipped:relation_incomplete"}:
+        return getattr(result, "reason", "") or _not_filed_reason(action)
+    return _not_filed_reason(action)
 
 
 def format_filing_result_html(result: Any | None) -> str:
@@ -879,6 +887,8 @@ def format_filing_result_html(result: Any | None) -> str:
 
     if action == "created" and ident:
         return f"New: {ref_html}"
+    if action == "skipped:relation_incomplete" and ident:
+        return f"New: {ref_html}; Linear relations could not be confirmed"
     if action == "commented" and ident:
         status_part = f" ({_escape(state_name)})" if state_name else ""
         return f"Known issue: {ref_html}{status_part}, evidence added"
@@ -887,7 +897,7 @@ def format_filing_result_html(result: Any | None) -> str:
         return f"Reopened: {ref_html}{status_part}, evidence added"
     if action in ("benign", "skipped:benign"):
         return '<span style="color:#6b7280;">No ticket needed (benign)</span>'
-    reason = _escape(_not_filed_reason(action))
+    reason = _escape(_filing_result_reason(result, action))
     ticket_part = f" ({ref_html})" if ident else ""
     return f'<span style="color:#6b7280;">Not filed: {reason}{ticket_part}</span>'
 
@@ -896,6 +906,8 @@ def render_qa_divergence_html(
     report: Any,
     plaintext_body: str,
     filing_results: Any = None,
+    *,
+    filing_disabled_reason: str = "",
 ) -> str:
     """Render a QA divergence report as styled HTML.
 
@@ -962,6 +974,7 @@ def render_qa_divergence_html(
         inner = (
             f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
             f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
+            f"{_filing_disabled_html(filing_disabled_reason)}"
             f"{class_html}"
             f"{wo_html}"
         )
@@ -980,10 +993,20 @@ def render_qa_divergence_html(
         )
 
 
+def _filing_disabled_html(reason: str) -> str:
+    return (
+        f"<p><strong>Linear filing disabled:</strong> {_escape(reason)}</p>"
+        if reason
+        else ""
+    )
+
+
 def render_qa_tech_health_html(
     report: Any,
     plaintext_body: str,
     filing_results: Any = None,
+    *,
+    filing_disabled_reason: str = "",
 ) -> str:
     """Render a QA technical-health report as styled HTML.
 
@@ -1055,6 +1078,7 @@ def render_qa_tech_health_html(
         inner = (
             f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
             f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
+            f"{_filing_disabled_html(filing_disabled_reason)}"
             f"{anomaly_html}"
         )
 
