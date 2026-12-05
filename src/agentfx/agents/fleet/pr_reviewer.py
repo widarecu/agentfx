@@ -97,15 +97,17 @@ SYSTEM_PROMPT = (
     "with a one-line reason. For not_fixed, put the current location, severity, and verification "
     "in assessment if they changed; otherwise use null. If an open finding has no line, "
     "use the assessment to cite its relevant current line where possible. Use null for fixed or withdrawn. "
-    "Critical, high, and medium findings can only be fixed when their cited line changed "
-    "or their file was removed. Never withdraw high/critical findings or downgrade a prior blocker. "
+    "Critical, high, and medium findings can only be fixed when the file was removed or "
+    "a line in the same file changed within 10 lines of the cited line. If no line was cited, "
+    "a change anywhere in that file counts. Never withdraw high/critical findings or downgrade a prior blocker. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
     "findings unless reporting a high/critical concern or a verified regression "
     "that reintroduces a settled defect on a line changed since the previous reviewed head. "
     "Legacy review prose is context only. "
     "On a re-review, use current-head line numbers and focus medium/low findings on changed lines. "
-    "Treat medium/low findings as on changed lines "
-    "if the comparison is unavailable or lacks a patch for the file, or the finding has no line number. "
+    "Treat medium/low findings as changed when the comparison is unavailable, the file has an "
+    "unknown patch (an empty string), or the changed file has a patch but the finding has no line number. "
+    "A file omitted from a successful comparison is unchanged. "
     "Use the PR description to read the author's answers to earlier questions. "
     "If you cannot verify a concern from the supplied evidence, mark its verification cannot_verify "
     "and phrase the concern as a question. High/critical concerns still block. "
@@ -455,16 +457,13 @@ def _changed_lines(patch: str, *, old: bool = False) -> set[int]:
     return lines
 
 
-def _project_line(
-    line: int | None, patch: str, *, keep_replacement: bool = False
-) -> int | None:
-    """Map an old line to its new location, optionally following a single-line replacement."""
+def _project_line(line: int | None, patch: str) -> int | None:
+    """Map an unchanged old line into the new head; deleted lines have no anchor."""
     if line is None or not patch:
         return line
     old = new = offset = 0
     inside = False
-    parts = [part for part in patch.split("\n") if not part.startswith("\\")]
-    for index, part in enumerate(parts):
+    for part in patch.split("\n"):
         if part.startswith("@@"):
             match = HUNK_HEADER.match(part)
             if not match:
@@ -485,16 +484,6 @@ def _project_line(
             new += 1
         elif inside and part.startswith("-"):
             if old == line:
-                if (
-                    keep_replacement
-                    and not parts[index - 1].startswith(("-", "+"))
-                    and index + 1 < len(parts)
-                    and parts[index + 1].startswith("+")
-                    and not any(
-                        p.startswith(("-", "+")) for p in parts[index + 2 : index + 3]
-                    )
-                ):
-                    return new
                 return None
             old += 1
         elif inside and part.startswith("+"):
@@ -594,28 +583,35 @@ def _review_result(
     }
 
     def on_changed_line(finding: Finding) -> bool:
-        return (
-            finding.line is None
-            or finding.file not in changed_lines
-            or finding.line in changed_lines[finding.file]
+        if changes is None or changes.get(finding.file) == "":
+            return True
+        return finding.file in changed_lines and (
+            finding.line is None or finding.line in changed_lines[finding.file]
         )
 
     def can_confirm_fix(finding: Finding) -> bool:
-        return changes is not None and (
-            changes.get(finding.file, "") is None
-            or finding.line in deleted_lines.get(finding.file, set())
+        if changes is None:
+            return False
+        path, line = finding.file, finding.line
+        patch = changes.get(path, "")
+        if patch is None:
+            return True
+        if not patch:
+            return False
+        added, deleted = changed_lines[path], deleted_lines[path]
+        if line is None:
+            return bool(added or deleted)
+        if any(abs(old - line) <= 10 for old in deleted):
+            return True
+        projected = _project_line(line, patch)
+        return projected is not None and any(
+            abs(new - projected) <= 10 for new in added
         )
 
-    def project(
-        finding: Finding | SettledFinding, *, keep_replacement: bool = False
-    ) -> int | None:
+    def project(finding: Finding | SettledFinding) -> int | None:
         if changes is None or (finding.file in changes and not changes[finding.file]):
             return None
-        return _project_line(
-            finding.line,
-            patches.get(finding.file, ""),
-            keep_replacement=keep_replacement,
-        )
+        return _project_line(finding.line, patches.get(finding.file, ""))
 
     # Persistent IDs don't move. Exact path/description/location matching uses
     # anchors projected into the current head, rather than collapsing same-text findings.
@@ -658,7 +654,7 @@ def _review_result(
         ):
             status, reason = (
                 "not_fixed",
-                "No confirmed change at the cited line or removal of the cited file.",
+                "No confirmed change near the finding in the cited file or removal of that file.",
             )
         elif status == "withdrawn" and finding.severity in SEVERE:
             status, reason = (
@@ -700,10 +696,9 @@ def _review_result(
         )
         if status == "not_fixed":
             if latest is None:
-                line = projected_lines[finding_id]
-                if line is None:
-                    line = project(finding, keep_replacement=True)
-                finding = finding.model_copy(update={"line": line})
+                finding = finding.model_copy(
+                    update={"line": projected_lines[finding_id]}
+                )
             active[finding_id] = finding
         else:
             settled[finding_id] = SettledFinding(
@@ -1400,11 +1395,6 @@ def _review_one(
         if row.status == "error":
             _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
-    if not set(changed_files).issubset(output.reviewed_files):
-        row.verdict, row.review_body = "COMMENT", COVERAGE_NOTICE
-        db.commit()
-        _publish(db, gh, row, pr, reviewer)
-        return
     try:
         row.verdict, row.review_body = _review_result(output, history, sha, changes)
     except ValueError as exc:
@@ -1412,6 +1402,10 @@ def _review_one(
         if row.status == "error":
             _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
+    if row.verdict == "APPROVE" and not set(changed_files).issubset(
+        output.reviewed_files
+    ):
+        row.verdict, row.review_body = "COMMENT", COVERAGE_NOTICE
     db.commit()
     _publish(
         db,

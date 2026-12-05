@@ -686,13 +686,16 @@ def test_legacy_pending_approval_is_not_published_without_reviewed_files(sweep):
     assert [post[2] for post in gh.posts] == ["COMMENT"]
 
 
-def test_missing_reviewed_file_gets_one_comment_even_after_lost_response(
-    sweep, monkeypatch
+@pytest.mark.parametrize("severity", [None, "critical"])
+def test_missing_reviewed_file_never_approves_or_hides_a_blocker(
+    sweep, monkeypatch, severity
 ):
     db, gh, _, call, _ = sweep
     gh.pulls[7]["changed_files"] = 2
     gh.paths[7].append({"filename": "other.py"})
     gh.diff.return_value = DIFF + "\ndiff --git a/other.py b/other.py\n+other change"
+    if severity:
+        call.return_value = _result(_review(findings=[_finding(severity=severity)]))
     post = gh.post_review
 
     def lost_response(*args):
@@ -702,13 +705,21 @@ def test_missing_reviewed_file_gets_one_comment_even_after_lost_response(
     monkeypatch.setattr(gh, "post_review", lost_response)
     reviewer.poll_pipeline_reviews(db, now=NOW)
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert _visible_posts(gh) == [(7, HEAD, "COMMENT", reviewer.COVERAGE_NOTICE)]
+    if severity:
+        ((_, _, event, body),) = gh.posts
+        assert event == "REQUEST_CHANGES"
+        assert "[critical] `ci.yml:10`: Missing check" in body
+        history = reviewer._last_history([{"commit": HEAD, "body": body}])
+        assert history.open_findings[0].blocks
+        assert _rows(db)[0].status == "changes_requested"
+    else:
+        assert _visible_posts(gh) == [(7, HEAD, "COMMENT", reviewer.COVERAGE_NOTICE)]
+        assert _rows(db)[0].status == "skipped_incomplete"
     call.assert_called_once()
     assert json.loads(call.call_args.kwargs["user"])["changed_files"] == [
         CI_PATH,
         "other.py",
     ]
-    assert _rows(db)[0].status == "skipped_incomplete"
 
 
 def test_mint_failure_does_not_review_and_logs_once(sweep, monkeypatch, caplog):
@@ -1104,20 +1115,35 @@ def test_rejection_without_readable_history_reviews_as_first_pass(sweep, body):
 
 
 @pytest.mark.parametrize(
-    ("severity", "status", "changes", "event"),
+    ("severity", "line", "status", "changes", "event"),
     [
-        ("high", "fixed", {"ci.yml": "@@ -11 +11 @@\n-old\n+new"}, "REQUEST_CHANGES"),
-        ("high", "fixed", {}, "REQUEST_CHANGES"),
-        ("high", "fixed", None, "REQUEST_CHANGES"),
-        ("critical", "withdrawn", {"ci.yml": None}, "REQUEST_CHANGES"),
-        ("high", "fixed", {"ci.yml": None}, "APPROVE"),
+        ("high", 10, "fixed", {"ci.yml": "@@ -10,0 +11 @@\n+guard"}, "APPROVE"),
+        (
+            "high",
+            10,
+            "fixed",
+            {"ci.yml": "@@ -60 +60 @@\n-old\n+new"},
+            "REQUEST_CHANGES",
+        ),
+        (
+            "high",
+            10,
+            "fixed",
+            {"other.py": "@@ -10 +10 @@\n-old\n+new"},
+            "REQUEST_CHANGES",
+        ),
+        ("high", None, "fixed", {"ci.yml": "@@ -60,0 +61 @@\n+guard"}, "APPROVE"),
+        ("high", 10, "fixed", {}, "REQUEST_CHANGES"),
+        ("high", 10, "fixed", None, "REQUEST_CHANGES"),
+        ("critical", 10, "withdrawn", {"ci.yml": None}, "REQUEST_CHANGES"),
+        ("high", 10, "fixed", {"ci.yml": None}, "APPROVE"),
     ],
 )
 def test_prior_blocker_settlement_requires_evidence(
-    sweep, severity, status, changes, event
+    sweep, severity, line, status, changes, event
 ):
     db, gh, _, call, _ = sweep
-    finding = _finding(severity=severity)
+    finding = _finding(severity=severity, line=line)
     call.return_value = _result(_review(findings=[finding]))
     reviewer.poll_pipeline_reviews(db, now=NOW)
     gh.pulls[7]["head"]["sha"] = NEW
@@ -1138,20 +1164,14 @@ def test_prior_blocker_settlement_requires_evidence(
 
 
 @pytest.mark.parametrize(
-    ("replacement", "line", "fix_at", "event"),
+    ("changes", "event"),
     [
-        ("@@ -10 +11 @@\n-old\n+still broken", 11, 11, "APPROVE"),
-        ("@@ -10 +11 @@\n-old\n+still broken", 11, 12, "REQUEST_CHANGES"),
-        (
-            "@@ -10 +11,2 @@\n-old\n+still broken\n+another line",
-            None,
-            11,
-            "REQUEST_CHANGES",
-        ),
+        ({"ci.yml": "@@ -60 +60 @@\n-old\n+real fix"}, "APPROVE"),
+        ({"other.py": "@@ -10 +10 @@\n-old\n+unrelated"}, "REQUEST_CHANGES"),
     ],
 )
-def test_open_blocker_follows_only_unambiguous_replacement(
-    sweep, replacement, line, fix_at, event
+def test_open_blocker_does_not_guess_a_new_anchor_after_replacement(
+    sweep, changes, event
 ):
     db, gh, _, call, _ = sweep
     finding = _finding(severity="high")
@@ -1175,17 +1195,31 @@ def test_open_blocker_follows_only_unambiguous_replacement(
     ]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     gh.pulls[7]["head"]["sha"] = NEW
-    gh.changes_since.return_value = {"ci.yml": replacement}
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+still broken"}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == "REQUEST_CHANGES"
     history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
-    assert history.open_findings[0].line == line
+    assert history.open_findings[0].line is None
 
     head = "4" * 40
     gh.pulls[7]["head"]["sha"] = head
-    gh.changes_since.return_value = {"ci.yml": f"@@ -{fix_at} +{fix_at} @@\n-old\n+new"}
+    gh.changes_since.return_value = changes
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert next(post[2] for post in gh.posts if post[1] == head) == event
+
+
+@pytest.mark.parametrize(
+    ("changes", "event"), [({}, "APPROVE"), ({"ci.yml": ""}, "REQUEST_CHANGES")]
+)
+def test_rereview_distinguishes_unchanged_file_from_missing_patch(
+    sweep, changes, event
+):
+    db, gh, _, call, _ = sweep
+    gh.post_review(7, NEW, "APPROVE", "Earlier review.")
+    gh.changes_since.return_value = changes
+    call.return_value = _result(_review(findings=[_finding()]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == event
 
 
 @pytest.mark.parametrize("severity", ["high", "critical"])
