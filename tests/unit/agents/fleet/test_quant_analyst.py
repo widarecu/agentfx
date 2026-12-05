@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, date, datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -69,6 +69,38 @@ class TestFallbackReport:
         # Fallback never fabricates classifications or work orders.
         assert report.classifications == []
         assert report.work_orders == []
+
+
+@pytest.mark.parametrize(
+    "action", ["created", "skipped:relation_incomplete", "commented"]
+)
+def test_scan_refreshes_case_inventory_only_after_creating_a_ticket(
+    monkeypatch, action
+):
+    from agentfx.integrations.linear_client import FilingResult
+
+    db = MagicMock()
+    first, refreshed = qa.CaseReadiness(), qa.CaseReadiness()
+    sync = Mock(side_effect=[first, refreshed])
+    prepare = Mock(return_value=(None, ""))
+    monkeypatch.setattr(qa, "_candidate_runs", Mock(return_value=["r1", "r2"]))
+    monkeypatch.setattr(qa, "_snapshot_run", Mock(return_value={}))
+    monkeypatch.setattr(qa, "_call_sonnet", Mock(return_value=Mock(output=None)))
+    monkeypatch.setattr(qa, "sync_case_files", sync)
+    monkeypatch.setattr(qa, "prepare_case_filer", prepare)
+    monkeypatch.setattr(
+        qa,
+        "_file_work_orders_to_linear",
+        Mock(side_effect=[[FilingResult(filed=True, action=action)], []]),
+    )
+    for name in ("write_memory_file", "record_decision", "_email_report"):
+        monkeypatch.setattr(qa, name, Mock())
+
+    assert qa.scan_and_run_reports(db=db) == 2
+    assert prepare.call_args_list[0].args[1] is first
+    assert prepare.call_args_list[1].args[1] is (
+        first if action == "commented" else refreshed
+    )
 
 
 def test_snapshot_carries_trade_entry_and_genome_validation_evidence():

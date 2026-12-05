@@ -292,7 +292,11 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
     for run_id in candidates:
         try:
             _write_divergence_report(
-                db=db, run_id=run_id, today=today, load_case_files=load_case_files
+                db=db,
+                run_id=run_id,
+                today=today,
+                load_case_files=load_case_files,
+                invalidate_case_files=load_case_files.cache_clear,
             )
             produced += 1
         except Exception:
@@ -718,6 +722,7 @@ def _write_divergence_report(
     run_id: str,
     today: date,
     load_case_files: Callable[[], CaseReadiness] | None = None,
+    invalidate_case_files: Callable[[], None] | None = None,
 ) -> None:
     """Build + file + persist + email a QA report for one paper run."""
     snapshot = _snapshot_run(db, run_id=run_id)
@@ -770,6 +775,12 @@ def _write_divergence_report(
         snapshot=snapshot,
         case_filer=case_filer,
     )
+    if invalidate_case_files and any(
+        result.action == "created"
+        or (result.filed and result.action == "skipped:relation_incomplete")
+        for result in filing_results
+    ):
+        invalidate_case_files()
 
     body_md = _render_markdown(
         report,
