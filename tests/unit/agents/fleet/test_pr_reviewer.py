@@ -1244,15 +1244,20 @@ def test_open_blocker_does_not_guess_a_new_anchor_after_replacement(
 
 
 @pytest.mark.parametrize(
-    ("changes", "event"), [({}, "APPROVE"), ({"ci.yml": ""}, "REQUEST_CHANGES")]
+    ("changes", "line", "event"),
+    [
+        ({}, 10, "APPROVE"),
+        ({"ci.yml": ""}, 10, "REQUEST_CHANGES"),
+        ({"ci.yml": None}, None, "REQUEST_CHANGES"),
+    ],
 )
-def test_rereview_distinguishes_unchanged_file_from_missing_patch(
-    sweep, changes, event
+def test_rereview_distinguishes_unchanged_unknown_and_removed_file(
+    sweep, changes, line, event
 ):
     db, gh, _, call, _ = sweep
     gh.post_review(7, NEW, "APPROVE", "Earlier review.")
     gh.changes_since.return_value = changes
-    call.return_value = _result(_review(findings=[_finding()]))
+    call.return_value = _result(_review(findings=[_finding(line=line)]))
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == event
 

@@ -106,7 +106,8 @@ SYSTEM_PROMPT = (
     "Legacy review prose is context only. "
     "On a re-review, use current-head line numbers and focus medium/low findings on changed lines. "
     "Treat medium/low findings as changed when the comparison is unavailable, the file has an "
-    "unknown patch (an empty string), or the changed file has a patch but the finding has no line number. "
+    "unknown patch (an empty string), the file was removed, or the changed file has a patch "
+    "but the finding has no line number. "
     "A file omitted from a successful comparison is unchanged, but review any PR file "
     "omitted from the prior review's coverage as if it were a first review. "
     "Use the PR description to read the author's answers to earlier questions. "
@@ -593,7 +594,7 @@ def _review_result(
         if (
             changes is None
             or finding.file in first_pass_files
-            or changes.get(finding.file) == ""
+            or (finding.file in changes and not changes[finding.file])
         ):
             return True
         return finding.file in changed_lines and (
