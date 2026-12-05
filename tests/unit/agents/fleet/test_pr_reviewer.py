@@ -924,13 +924,15 @@ def test_rereview_settles_all_findings_and_suppresses_fixed_and_withdrawn(sweep)
     db.delete(_rows(db)[0])
     db.commit()
     gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": "@@ -0,0 +1,9 @@\n" + "+added\n" * 9}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     second = reviewer._visible_review(gh.posts[1][3])
-    assert "[fixed] `ci.yml:10`: Problem fixed" in second
-    assert "[withdrawn] `ci.yml:10`: Problem withdrawn" in second
-    assert "[not fixed] `ci.yml:10`: Problem open" in second
-    assert "ci.yml:19" not in second
+    assert "[fixed] `ci.yml:19`: Problem fixed" in second
+    assert "[withdrawn] `ci.yml:19`: Problem withdrawn" in second
+    assert "[not fixed] `ci.yml:19`: Problem open" in second
+    assert "[critical]" not in second
     gh.pulls[7]["head"]["sha"] = "4" * 40
+    gh.changes_since.return_value = {}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert [post[2] for post in gh.posts] == [
         "REQUEST_CHANGES",
@@ -945,6 +947,53 @@ def test_rereview_settles_all_findings_and_suppresses_fixed_and_withdrawn(sweep)
         reviewer._finding_id(fixed),
         reviewer._finding_id(withdrawn),
     }
+
+
+def test_identical_findings_on_different_lines_keep_separate_ids_across_shifts(sweep):
+    db, gh, _, call, _ = sweep
+    first, second = _finding(line=10, severity="low"), _finding(line=20, severity="low")
+    first_id, second_id = reviewer._finding_id(first), reviewer._finding_id(second)
+    call.side_effect = [
+        _result(_review(findings=[first, second])),
+        _result(
+            _review(
+                findings=[
+                    second.model_copy(update={"line": 21, "severity": "high"}),
+                    _finding(line=20, severity="medium"),
+                ],
+                dispositions=[
+                    _disposition(
+                        finding_id=first_id,
+                        status="fixed",
+                        reason="First check restored.",
+                    ),
+                    _disposition(
+                        finding_id=second_id,
+                        status="not_fixed",
+                        reason="Second check still missing.",
+                    ),
+                ],
+            )
+        ),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    initial = reviewer._last_history([{"commit": HEAD, "body": gh.posts[-1][3]}])
+    assert {item.finding_id for item in initial.open_findings} == {first_id, second_id}
+    assert len(initial.open_findings) == 2
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": "@@ -19,0 +20 @@\n+extra line"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    current = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    remaining, new = current.open_findings
+    assert (remaining.finding_id, remaining.line, remaining.severity) == (
+        second_id,
+        21,
+        "high",
+    )
+    assert (new.line, new.severity) == (20, "medium")
+    assert new.finding_id not in (first_id, second_id)
+    assert current.settled[first_id].line == 10
 
 
 @pytest.mark.parametrize(

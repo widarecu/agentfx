@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
@@ -64,7 +65,7 @@ MAX_PRIOR_REVIEWS_TOTAL_CHARS = 12_000
 MAX_REVIEW_BODY_BYTES = 60_000
 HISTORY_PREFIX = "\n\n<!-- agentfx-review-history:v1\n"
 HISTORY_SUFFIX = "\n-->"
-HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+HUNK_HEADER = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
 UNREADABLE_DIFF_NOTICE = (
@@ -154,6 +155,7 @@ class RecordedFinding(Finding):
 
 class SettledFinding(BaseModel):
     file: str
+    line: int | None = None
     problem: str
     status: Settlement
 
@@ -410,12 +412,46 @@ def _added_lines(patch: str) -> set[int]:
     for part in patch.split("\n"):
         if part.startswith("@@"):
             match = HUNK_HEADER.match(part)
-            line = int(match[1]) if match else None
+            line = int(match[3]) if match else None
         elif line is not None and part.startswith(("+", " ")):
             if part.startswith("+"):
                 lines.add(line)
             line += 1
     return lines
+
+
+def _project_line(line: int | None, patch: str) -> int | None:
+    """Map an unchanged old line into the new head; deleted lines have no anchor."""
+    if line is None or not patch:
+        return line
+    old = new = offset = 0
+    inside = False
+    for part in patch.split("\n"):
+        if part.startswith("@@"):
+            match = HUNK_HEADER.match(part)
+            if not match:
+                return None
+            old, old_size, new, new_size = (
+                int(value) if value is not None else 1 for value in match.groups()
+            )
+            old += old_size == 0
+            new += new_size == 0
+            if line < old:
+                return line + offset
+            offset = new + new_size - old - old_size
+            inside = True
+        elif inside and part.startswith(" "):
+            if old == line:
+                return new
+            old += 1
+            new += 1
+        elif inside and part.startswith("-"):
+            if old == line:
+                return None
+            old += 1
+        elif inside and part.startswith("+"):
+            new += 1
+    return line + offset
 
 
 def _visible_review(body: str) -> str:
@@ -441,9 +477,11 @@ def _last_history(prior_reviews: list[dict[str, str]]) -> ReviewHistory | None:
     return None
 
 
-def _finding_id(finding: Finding) -> str:
+def _finding_id(finding: Finding | SettledFinding, head: str = "") -> str:
     normalized = " ".join(re.findall(r"\w+", finding.problem.casefold()))
-    return hashlib.sha256(f"{finding.file}\0{normalized}".encode()).hexdigest()
+    return hashlib.sha256(
+        f"{finding.file}\0{finding.line}\0{normalized}\0{head}".encode()
+    ).hexdigest()
 
 
 def _location(finding: Finding) -> str:
@@ -469,8 +507,6 @@ def _review_result(
     changes: dict[str, str] | None,
 ) -> tuple[str, str]:
     prior = {f.finding_id: f for f in history.open_findings} if history else {}
-    previously_settled = history.settled if history else {}
-    settled = dict(previously_settled)
     dispositions = {d.finding_id: d for d in output.dispositions}
     if (
         len(dispositions) != len(output.dispositions)
@@ -484,20 +520,39 @@ def _review_result(
     ):
         raise ValueError("invalid prior finding dispositions")
 
-    changed_lines = {
-        path: _added_lines(patch) for path, patch in (changes or {}).items()
-    }
+    patches = changes or {}
+    changed_lines = {path: _added_lines(patch) for path, patch in patches.items()}
 
     def on_changed_line(finding: Finding) -> bool:
         return finding.line in changed_lines.get(finding.file, set())
 
+    # Persistent IDs don't move. Exact path/description/location matching uses
+    # anchors projected into the current head, rather than collapsing same-text findings.
+    for finding_id, finding in prior.items():
+        line = _project_line(finding.line, patches.get(finding.file, ""))
+        if line is not None:
+            prior[finding_id] = finding.model_copy(update={"line": line})
+    settled = {
+        finding_id: finding.model_copy(
+            update={
+                "line": _project_line(finding.line, patches.get(finding.file, ""))
+                or finding.line
+            }
+        )
+        for finding_id, finding in (history.settled.items() if history else ())
+    }
+    prior_anchors = Counter(_finding_id(finding) for finding in prior.values())
+    settled_anchors = {_finding_id(finding) for finding in settled.values()}
     reports = {_finding_id(finding): finding for finding in output.findings}
     active: dict[str, RecordedFinding] = {}
     parts = [output.summary.strip()]
     for finding_id, finding in prior.items():
         disposition = dispositions[finding_id]
         status = disposition.status
-        latest = disposition.assessment or reports.get(finding_id)
+        anchor = _finding_id(finding)
+        latest = disposition.assessment
+        if latest is None and prior_anchors[anchor] == 1:
+            latest = reports.get(anchor)
         if status == "not_fixed" and latest is not None:
             finding = RecordedFinding(
                 **latest.model_dump(),
@@ -520,18 +575,26 @@ def _review_result(
             active[finding_id] = finding
         else:
             settled[finding_id] = SettledFinding(
-                file=finding.file, problem=finding.problem, status=status
+                file=finding.file,
+                line=finding.line,
+                problem=finding.problem,
+                status=status,
             )
 
     new_findings: dict[str, tuple[RecordedFinding, str]] = {}
     for finding in output.findings:
         finding_id = _finding_id(finding)
-        if finding_id in prior:
+        if finding_id in prior_anchors:
             continue
-        if finding_id in previously_settled:
+        if finding_id in settled_anchors:
             if finding.verification != "verified" or not on_changed_line(finding):
                 continue
-            finding_id = hashlib.sha256(f"{finding_id}\0{head}".encode()).hexdigest()
+        if (
+            finding_id in settled_anchors
+            or finding_id in prior
+            or finding_id in settled
+        ):
+            finding_id = _finding_id(finding, head)
         prefix = f"[{finding.severity}]"
         if finding.verification == "cannot_verify":
             parts.append(f"- [cannot verify] `{_location(finding)}`: {finding.problem}")
