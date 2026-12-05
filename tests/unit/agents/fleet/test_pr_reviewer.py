@@ -1093,6 +1093,33 @@ def test_not_fixed_finding_uses_latest_severity(
     assert f"[not fixed] [{new}]" in gh.posts[-1][3]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_prior_duplicate_reports_keep_highest_verified_severity(sweep, reverse):
+    db, gh, _, call, _ = sweep
+    initial = _finding(severity="low")
+    disposition = _disposition(
+        finding_id=reviewer._finding_id(initial),
+        status="not_fixed",
+        reason="Still present.",
+    )
+    reports = [
+        _finding(severity="high"),
+        initial,
+        _finding(severity="critical", verification="cannot_verify"),
+    ]
+    if reverse:
+        reports.reverse()
+    call.side_effect = [
+        _result(_review(findings=[initial])),
+        _result(_review(dispositions=[disposition], findings=reports)),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    assert "[not fixed] [high]" in gh.posts[-1][3]
+
+
 def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt(sweep):
     db, gh, _, call, _ = sweep
     question = _finding(

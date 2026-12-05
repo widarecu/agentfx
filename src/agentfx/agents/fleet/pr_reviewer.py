@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, time, timedelta
@@ -122,6 +122,7 @@ _reported_mint_failures: set[str] = set()
 
 Severity = Literal["low", "medium", "high", "critical"]
 BLOCKING_SEVERITIES = frozenset({"medium", "high", "critical"})
+SEVERITY_RANK = {"low": 0, "medium": 1, "high": 2, "critical": 3}
 Settlement = Literal["fixed", "withdrawn"]
 
 
@@ -500,6 +501,16 @@ def _blocks(
     )
 
 
+def _report_rank(finding: Finding, blocks: bool) -> tuple[bool, bool, int, str, str]:
+    return (
+        blocks,
+        finding.verification == "verified",
+        SEVERITY_RANK[finding.severity],
+        finding.problem,
+        finding.fix,
+    )
+
+
 def _review_result(
     output: Review,
     history: ReviewHistory | None,
@@ -543,7 +554,9 @@ def _review_result(
     }
     prior_anchors = Counter(_finding_id(finding) for finding in prior.values())
     settled_anchors = {_finding_id(finding) for finding in settled.values()}
-    reports = {_finding_id(finding): finding for finding in output.findings}
+    reports: dict[str, list[Finding]] = defaultdict(list)
+    for finding in output.findings:
+        reports[_finding_id(finding)].append(finding)
     active: dict[str, RecordedFinding] = {}
     parts = [output.summary.strip()]
     for finding_id, finding in prior.items():
@@ -551,8 +564,13 @@ def _review_result(
         status = disposition.status
         anchor = _finding_id(finding)
         latest = disposition.assessment
-        if latest is None and prior_anchors[anchor] == 1:
-            latest = reports.get(anchor)
+        if latest is None and prior_anchors[anchor] == 1 and anchor in reports:
+            latest = max(
+                reports[anchor],
+                key=lambda report: _report_rank(
+                    report, _blocks(report, on_changed_line(report), finding.blocks)
+                ),
+            )
         if status == "not_fixed" and latest is not None:
             finding = RecordedFinding(
                 **latest.model_dump(),
@@ -608,7 +626,9 @@ def _review_result(
             prefix += " [comment: not on a verified changed line]"
             blocks = False
         duplicate = new_findings.get(finding_id)
-        if duplicate and (duplicate[0].blocks or not blocks):
+        if duplicate and _report_rank(
+            duplicate[0], duplicate[0].blocks
+        ) >= _report_rank(finding, blocks):
             continue
         new_findings[finding_id] = (
             RecordedFinding(
