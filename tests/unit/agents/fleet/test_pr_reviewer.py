@@ -722,6 +722,41 @@ def test_missing_reviewed_file_never_approves_or_hides_a_blocker(
     ]
 
 
+@pytest.mark.parametrize("covered", [False, True])
+def test_unchanged_medium_finding_blocks_if_file_was_not_previously_reviewed(
+    sweep, covered
+):
+    db, gh, _, call, _ = sweep
+    gh.pulls[7]["changed_files"] = 2
+    gh.paths[7].append({"filename": "other.py"})
+    gh.diff.return_value = DIFF + "\ndiff --git a/other.py b/other.py\n+other change"
+    finding = _finding(file=CI_PATH, severity="high")
+    files = [CI_PATH, "other.py"]
+    call.return_value = _result(
+        _review(findings=[finding], reviewed_files=files if covered else [CI_PATH])
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {CI_PATH: "@@ -10 +10 @@\n-broken\n+fixed"}
+    call.return_value = _result(
+        _review(
+            reviewed_files=files,
+            findings=[_finding(file="other.py")],
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status="fixed",
+                    reason="Check restored.",
+                )
+            ],
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == ("APPROVE" if covered else "REQUEST_CHANGES")
+
+
 def test_mint_failure_does_not_review_and_logs_once(sweep, monkeypatch, caplog):
     db, gh, mint, call, _ = sweep
     monkeypatch.setattr(reviewer, "_reported_mint_failures", set())

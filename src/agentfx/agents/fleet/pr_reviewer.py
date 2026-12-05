@@ -107,7 +107,8 @@ SYSTEM_PROMPT = (
     "On a re-review, use current-head line numbers and focus medium/low findings on changed lines. "
     "Treat medium/low findings as changed when the comparison is unavailable, the file has an "
     "unknown patch (an empty string), or the changed file has a patch but the finding has no line number. "
-    "A file omitted from a successful comparison is unchanged. "
+    "A file omitted from a successful comparison is unchanged, but review any PR file "
+    "omitted from the prior review's coverage as if it were a first review. "
     "Use the PR description to read the author's answers to earlier questions. "
     "If you cannot verify a concern from the supplied evidence, mark its verification cannot_verify "
     "and phrase the concern as a question. High/critical concerns still block. "
@@ -561,6 +562,7 @@ def _review_result(
     history: ReviewHistory | None,
     head: str,
     changes: dict[str, str | None] | None,
+    changed_files: set[str],
 ) -> tuple[str, str]:
     prior = {f.finding_id: f for f in history.open_findings} if history else {}
     dispositions = {d.finding_id: d for d in output.dispositions}
@@ -581,9 +583,18 @@ def _review_result(
     deleted_lines = {
         path: _changed_lines(patch, old=True) for path, patch in patches.items()
     }
+    first_pass_files = (
+        changed_files.difference(history.reviewed_files)
+        if history is not None and history.reviewed_files is not None
+        else set()
+    )
 
     def on_changed_line(finding: Finding) -> bool:
-        if changes is None or changes.get(finding.file) == "":
+        if (
+            changes is None
+            or finding.file in first_pass_files
+            or changes.get(finding.file) == ""
+        ):
             return True
         return finding.file in changed_lines and (
             finding.line is None or finding.line in changed_lines[finding.file]
@@ -762,7 +773,7 @@ def _review_result(
         head_sha=head,
         open_findings=list(active.values()),
         settled=settled,
-        reviewed_files=output.reviewed_files,
+        reviewed_files=sorted(changed_files.intersection(output.reviewed_files)),
     )
     payload = (
         snapshot.model_dump_json()
@@ -1396,7 +1407,9 @@ def _review_one(
             _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
     try:
-        row.verdict, row.review_body = _review_result(output, history, sha, changes)
+        row.verdict, row.review_body = _review_result(
+            output, history, sha, changes, set(changed_files)
+        )
     except ValueError as exc:
         _failed(db, row, str(exc))
         if row.status == "error":
