@@ -79,7 +79,7 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     db.query.return_value.order_by.return_value.all.side_effect = lambda: list(
         stored.values()
     )
-    db.query.return_value.filter.return_value = []
+    db.query.return_value.filter.return_value.order_by.return_value = []
     src = [issue(), issue(42)]
     details = {key: [] for key in linear_client._CASE_CONNECTIONS}
     exact = f"Decision: keep this.\n\n`{RUN}`\tDo not paraphrase."
@@ -256,7 +256,7 @@ def test_sightings_count_a_group_once_and_use_logged_cost_after_closure():
         "cost_pnl": -12.5,
     }
     db = MagicMock()
-    db.query.return_value.filter.return_value = [
+    db.query.return_value.filter.return_value.order_by.return_value = [
         SimpleNamespace(
             created_at=row.effective_at, outputs_json={"findings": [decision]}
         ),
@@ -289,7 +289,7 @@ def test_recurrence_comment_is_logged_against_the_original_closed_case():
         cost_pnl=-7,
     )
     db = MagicMock()
-    db.query.return_value.filter.return_value = [
+    db.query.return_value.filter.return_value.order_by.return_value = [
         SimpleNamespace(
             created_at=NOW, outputs_json={"findings": qa._filing_decisions([result])}
         ),
@@ -299,6 +299,49 @@ def test_recurrence_comment_is_logged_against_the_original_closed_case():
 
     assert row.seen_since_closed_count == 1
     assert row.seen_cost_pnl == -7
+
+
+def test_repeated_trade_evidence_contributes_pnl_once_per_case():
+    first, second = case(), case(116)
+    first.effective_at = second.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
+    trade = {"id": "trade_1", "pnl": -7}
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value = [
+        SimpleNamespace(
+            created_at=when,
+            outputs_json={"findings": findings},
+        )
+        for when, findings in (
+            (
+                datetime(2026, 11, 29, tzinfo=UTC),
+                [
+                    {
+                        "case_identifier": first.identifier,
+                        "evidence_items": [trade],
+                        "cost_pnl": -7,
+                    }
+                ],
+            ),
+            (
+                NOW,
+                [
+                    {
+                        "case_identifier": first.identifier,
+                        "canonical_case_identifier": second.identifier,
+                        "evidence_items": [trade, {"id": "trade_2", "pnl": -2}],
+                        "cost_pnl": -9,
+                    },
+                    {"case_identifier": first.identifier, "cost_pnl": -3},
+                ],
+            ),
+        )
+    ]
+
+    case_files._refresh_sightings(db, [first, second])
+
+    assert first.seen_since_closed_count == 3
+    assert first.seen_cost_pnl == -12
+    assert second.seen_cost_pnl == -9
 
 
 @pytest.mark.parametrize("report_type", ["divergence", "tech"])

@@ -336,11 +336,16 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
         case.seen_since_closed_count = 0
         case.last_seen_at = case.seen_cost_pnl = None
     since = min(case.effective_at for case in closed.values())
-    decisions = db.query(AgentDecision).filter(
-        AgentDecision.agent_role == AgentRole.QA.value,
-        AgentDecision.action.in_(("divergence_report", "technical_health")),
-        AgentDecision.created_at > since,
+    decisions = (
+        db.query(AgentDecision)
+        .filter(
+            AgentDecision.agent_role == AgentRole.QA.value,
+            AgentDecision.action.in_(("divergence_report", "technical_health")),
+            AgentDecision.created_at > since,
+        )
+        .order_by(AgentDecision.created_at, AgentDecision.id)
     )
+    counted_evidence: dict[str, set[str]] = defaultdict(set)
     for decision in decisions:
         for finding in (decision.outputs_json or {}).get("findings", []):
             if finding.get("grouped_under_index") is not None:
@@ -360,10 +365,19 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
                 case.seen_since_closed_count += 1
                 if case.last_seen_at is None or decision.created_at > case.last_seen_at:
                     case.last_seen_at = decision.created_at
-                if finding.get("cost_pnl") is not None:
-                    case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + finding[
-                        "cost_pnl"
-                    ]
+                evidence_pnl = [
+                    (item["id"], item["pnl"])
+                    for item in finding.get("evidence_items", ())
+                    if item.get("id") and item.get("pnl") is not None
+                ]
+                if evidence_pnl:
+                    seen = counted_evidence[identifier]
+                    for evidence_id, pnl in evidence_pnl:
+                        if evidence_id not in seen:
+                            seen.add(evidence_id)
+                            case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + pnl
+                elif (cost_pnl := finding.get("cost_pnl")) is not None:
+                    case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + cost_pnl
 
 
 def check_completeness(
