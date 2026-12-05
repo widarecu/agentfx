@@ -156,7 +156,8 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     assert summarize.call_count == 4
 
 
-def test_new_case_is_complete_when_model_accounting_flushes_sql(monkeypatch):
+@pytest.mark.parametrize("rejected", [False, True])
+def test_case_summary_accounting_persists_even_when_rejected(monkeypatch, rejected):
     source = issue()
     source["description"] = "The paper runner stopped."
     monkeypatch.setattr(case_files.settings, "AGENT_LINEAR_ENABLED", True)
@@ -173,7 +174,9 @@ def test_new_case_is_complete_when_model_accounting_flushes_sql(monkeypatch):
         "structured_call",
         Mock(
             return_value=SimpleNamespace(
-                output=case_files.CaseSummary(
+                output=None
+                if rejected
+                else case_files.CaseSummary(
                     claimed="The paper runner stopped.",
                     cause="No reason was recorded.",
                     changed="Nothing recorded.",
@@ -183,7 +186,8 @@ def test_new_case_is_complete_when_model_accounting_flushes_sql(monkeypatch):
                 input_tokens=1,
                 output_tokens=1,
                 cache_read_tokens=0,
-                usd_cost=0,
+                usd_cost=0.02,
+                skipped_reason="invalid output" if rejected else None,
             )
         ),
     )
@@ -192,12 +196,18 @@ def test_new_case_is_complete_when_model_accounting_flushes_sql(monkeypatch):
     QACaseFile.__table__.create(engine)
     with Session(engine, expire_on_commit=False) as db:
         result = case_files.sync_case_files(db, now=NOW)
-        assert result.ready, result.reason
-        assert (
-            db.get(QACaseFile, source["id"]).summary_claimed
-            == "The paper runner stopped."
-        )
-        assert db.query(AgentDecision).one().action == "case_summary"
+        if rejected:
+            assert result.reason == "Cannot summarize AFX-115 (invalid output)"
+            assert db.get(QACaseFile, source["id"]) is None
+        else:
+            assert result.ready, result.reason
+            assert (
+                db.get(QACaseFile, source["id"]).summary_claimed
+                == "The paper runner stopped."
+            )
+        decision = db.query(AgentDecision).one()
+        assert decision.action == "case_summary"
+        assert decision.usd_cost == 0.02
 
 
 @pytest.mark.parametrize(

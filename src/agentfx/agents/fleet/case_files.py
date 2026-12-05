@@ -223,6 +223,7 @@ def _case_summary(
         ),
     )
     if result.output is None:
+        db.commit()
         raise CaseUnavailable(
             f"Cannot summarize {issue['identifier']} ({result.skipped_reason or 'no model output'})"
         )
@@ -432,10 +433,9 @@ def sync_case_files(db: Session, *, now: datetime | None = None) -> CaseReadines
                 for pr in inventory
             ]
             # Commit only complete records. A later failure must not discard backfill progress.
-            with db.begin_nested():
-                row = row if row is not None else QACaseFile(issue_id=issue["id"])
-                _rebuild(db, row, issue, details, prs, now)
-                db.add(row)
+            row = row if row is not None else QACaseFile(issue_id=issue["id"])
+            _rebuild(db, row, issue, details, prs, now)
+            db.add(row)
             db.commit()
             if issue["id"] not in by_id:
                 cases.append(row)
