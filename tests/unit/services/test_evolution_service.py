@@ -1184,6 +1184,27 @@ class TestFindPriorWinners:
         run.best_genome_id = best_genome_id
         db.commit()
 
+    def test_prior_winners_prefer_same_leverage_with_legacy_fallback(
+        self, db: Session
+    ) -> None:
+        current = self._make_completed_run(db)
+        legacy = self._make_completed_run(db)
+        legacy.config_json = {**legacy.config_json, "leverage": 50}
+        db.commit()
+        current_genome = self._seed_genome(db, run=current, fitness=0.5, idx=0)
+        legacy_genome = self._seed_genome(
+            db, run=legacy, fitness=2.0, validator_passed=True, idx=1
+        )
+
+        candidates = SqlAlchemyPersister(db).find_prior_winners(
+            instrument="EUR_USD", granularity="M1", leverage=30, limit=2
+        )
+
+        assert [row["id"] for row in candidates] == [
+            current_genome.id,
+            legacy_genome.id,
+        ]
+
     def test_all_negative_run_returns_empty_after_tier3_removal(
         self, db: Session
     ) -> None:

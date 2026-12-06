@@ -36,6 +36,7 @@ from agentfx.agents.evolution import Genome
 from agentfx.agents.validator import FoldEvaluation
 from agentfx.api import models, schemas
 from agentfx.core.deflated_sharpe import DSR_WINDOW_OVERLAP
+from agentfx.core.position_sizing import DEFAULT_LEVERAGE
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,7 @@ def find_prior_winners(
     data_window_start: datetime | None = None,
     data_window_end: datetime | None = None,
     min_cagr_pct: float | None = None,
+    leverage: int | None = None,
 ) -> list[dict]:
     """Top-K genomes (by fitness) from completed runs evaluated under the
     SAME criteria as the new run, with anti-cascade safeguards.
@@ -183,8 +185,8 @@ def find_prior_winners(
          Validator-passed genomes bypass this rule — multiple Gate B
          clearances from the same run are all real winners.
 
-    Filter strategy (most-to-least preferred), top up until we have
-    `limit` candidates:
+    Prefer candidates scored at the requested leverage before considering
+    other eligible runs. Within each group, top up to `limit` in this order:
       1. validator_passed = TRUE — Gate B clearance; the gold standard
          for inheritance. Bypasses anti-cascade safeguards (real
          winners trump plateau/diversity heuristics).
@@ -240,7 +242,9 @@ def find_prior_winners(
         data_window_start is not None
         or data_window_end is not None
         or min_cagr_pct is not None
+        or leverage is not None
     )
+    preferred_ids: list[str] = []
     if has_config_filter:
         candidate_runs = (
             db.query(models.EvolutionRun.id, models.EvolutionRun.config_json)
@@ -273,7 +277,14 @@ def find_prior_winners(
                     return False
             return True
 
-        matching_ids = [r.id for r in candidate_runs if _matches(r.config_json)]
+        matching_runs = [r for r in candidate_runs if _matches(r.config_json)]
+        matching_ids = [r.id for r in matching_runs]
+        if leverage is not None:
+            preferred_ids = [
+                r.id
+                for r in matching_runs
+                if str(r.config_json.get("leverage", DEFAULT_LEVERAGE)) == str(leverage)
+            ]
         if not matching_ids:
             logger.info(
                 "warm-start: no completed prior runs match the new run's "
@@ -525,29 +536,32 @@ def find_prior_winners(
             seen_source_runs.add(r.run_id)
             rows.append(r)
 
-    # Tier 1: genomes that passed validation (Gate B on OOS). The gold
-    # standard for inheritance — bypasses BOTH layers of plateau exclusion
-    # AND source-run diversity (real winners trump heuristics).
-    _add_until_full(
-        _query(
-            [models.StrategyGenome.validator_passed.is_(True)],
-            allow_plateau_runs=True,
-        ).all(),
-        enforce_source_diversity=False,
-        allow_plateau_specs=True,
+    groups = (
+        [
+            [models.Generation.run_id.in_(preferred_ids)],
+            [models.Generation.run_id.notin_(preferred_ids)],
+        ]
+        if preferred_ids
+        else [[]]
     )
-
-    # Tier 2: genomes with positive training fitness (real Sharpe > 0,
-    # not the zero-trade penalty floor of −100 nor the legacy
-    # fitness=0.0 degenerate cases that re-compute as -100 today).
-    # Top up to `limit` if tier 1 didn't fill. Subject to BOTH layers of
-    # plateau exclusion + source-run diversity.
-    if len(rows) < limit:
+    for group_filters in groups:
+        # Tier 1: Gate B passes bypass plateau and source-diversity rules.
         _add_until_full(
-            _query([models.StrategyGenome.fitness > 0]).all(),
-            enforce_source_diversity=True,
-            allow_plateau_specs=False,
+            _query(
+                [*group_filters, models.StrategyGenome.validator_passed.is_(True)],
+                allow_plateau_runs=True,
+            ).all(),
+            enforce_source_diversity=False,
+            allow_plateau_specs=True,
         )
+        # Tier 2: positive training fitness, subject to both rules.
+        if len(rows) < limit:
+            _add_until_full(
+                _query([*group_filters, models.StrategyGenome.fitness > 0]).all(),
+                enforce_source_diversity=True,
+            )
+        if len(rows) >= limit:
+            break
 
     # Audit log when the picker came up short — the orchestrator falls
     # back to canonical seeds for the missing slots; recording why is
@@ -1493,6 +1507,7 @@ class SqlAlchemyPersister:
         data_window_start: datetime | None = None,
         data_window_end: datetime | None = None,
         min_cagr_pct: float | None = None,
+        leverage: int | None = None,
     ) -> list[dict]:
         """Thin wrapper around the module-level helper so the
         orchestrator can warm-start via its Persister Protocol."""
@@ -1505,6 +1520,7 @@ class SqlAlchemyPersister:
             data_window_start=data_window_start,
             data_window_end=data_window_end,
             min_cagr_pct=min_cagr_pct,
+            leverage=leverage,
         )
 
 
