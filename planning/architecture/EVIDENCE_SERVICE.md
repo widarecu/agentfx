@@ -138,7 +138,7 @@ Tests guard this (build ticket 2): one test lists every route under `/api/v1/evi
 
 ## 6. Every call is recorded
 
-Each call, from any agent including QA, adds one row to a new table, `evidence_calls`: the agent, the question (endpoint and its filters), the run asked about, how many items came back, the first evidence IDs returned, the result (`ok`, `not_found`, `refused`) and the time. Refused calls (bad key, over the rate limit) are recorded with agent `unknown`. The key itself is never recorded or logged.
+Calls from agents, including QA, add one row to `evidence_calls`: the agent, the question (endpoint and its filters), the run asked about, how many items came back, the first evidence IDs returned, the result (`ok`, `not_found`, `refused`) and the time. Authentication refusals (bad key, over the rate limit) are recorded with agent `unknown`. To keep a flood of refusals from creating unbounded database writes, each backend process records at most 60 authentication refusals a minute for anonymous callers combined, and 60 more per authenticated agent. Beyond that, the backend returns `429` without writing a row; anonymous refusals never use an authenticated agent's budget. The key itself is never recorded or logged.
 
 This is separate from `agent_decisions`, which holds the fleet's decisions; a read is not a decision, and outside agents are not fleet roles.
 

@@ -10,7 +10,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
-from agentfx.api.core.agent_auth import authenticate_evidence_agent
+from agentfx.api.core.agent_auth import EvidenceAuthRefusal, authenticate_evidence_agent
 from agentfx.api.core.database import engine
 from agentfx.api.models import RunStatus
 from agentfx.api.services import evidence
@@ -26,8 +26,9 @@ class EvidenceRoute(APIRoute):
         async def get_evidence(request: Request) -> Response:
             try:
                 agent = await authenticate_evidence_agent(request)
-            except HTTPException as exc:
-                await run_in_threadpool(evidence.record_refusal, engine, endpoint)
+            except EvidenceAuthRefusal as exc:
+                if exc.audit:
+                    await run_in_threadpool(evidence.record_refusal, engine, endpoint)
                 exc.headers = (exc.headers or {}) | _NO_STORE
                 raise
             request.state.evidence = evidence.EvidenceQueries(engine, agent=agent)

@@ -159,6 +159,38 @@ def test_validation_and_missing_targets_are_audited_once(client, evidence_db):
     assert calls[-1].run_id == "missing"
 
 
+@pytest.mark.parametrize("authenticated", [False, True])
+def test_refusal_flood_stops_writing_without_blocking_other_agents(
+    client, evidence_db, authenticated
+):
+    if authenticated:
+        for _ in range(60):
+            assert (
+                client.get(f"{PREFIX}/whoami", headers={HEADER: PE_KEY}).status_code
+                == 200
+            )
+
+    for attempt in range(65):
+        headers = {
+            "X-Forwarded-For": f"192.0.2.{attempt + 1}",
+            HEADER: PE_KEY if authenticated else f"invalid-key-{attempt}",
+        }
+        if not authenticated and attempt % 2 == 0:
+            del headers[HEADER]
+        response = client.get(f"{PREFIX}/runs", headers=headers)
+        assert response.status_code == (429 if authenticated or attempt >= 60 else 401)
+
+    assert (
+        client.get(f"{PREFIX}/whoami", headers={HEADER: DEVIN_KEY}).status_code == 200
+    )
+    calls = evidence_db.scalars(select(EvidenceCall).order_by(EvidenceCall.id)).all()
+    assert len(calls) == (121 if authenticated else 61)
+    assert [(call.agent, call.result) for call in calls[-61:]] == [
+        *([("unknown", "refused")] * 60),
+        ("devin", "ok"),
+    ]
+
+
 def test_every_evidence_response_omits_seeded_secrets(client, evidence_db):
     email = "private-email@example.test"
     password_hash = "PRIVATE_PASSWORD_HASH"
