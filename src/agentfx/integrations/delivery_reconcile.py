@@ -9,15 +9,15 @@
    * In Progress for more than 3 days with no PR linked,
    * In Review with no open PR,
    * Done in the window without a deploy-sync (or legacy promote) marker,
-   * Backlog/Ready moves in the window by anyone other than Wilson,
+   * Backlog/Ready moves in the window by an application or anyone other than Wilson,
    * PRs merged into `main` in the window by anyone other than the fleet bot,
    * open PRs into `main` in conflict with it for over a day (AFX-162),
      dated from the oldest `pr-policy` conflict status on the PR head,
    * anything that could not be checked (history or PR state unavailable).
 3. Publishes one digest: the GitHub Actions job summary. `digest.json`
    (uploaded as an artifact) carries the window and a fingerprint of the
-   findings; when the next run's findings match, or there are none, the
-   summary is one line instead of a repeated digest.
+   findings; unchanged drift findings are not repeated. All Backlog/Ready
+   moves in the window are listed separately, even without drift.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from agentfx.integrations import deploy_sync as ds
 from agentfx.integrations import linear_delivery as ld
@@ -59,7 +59,7 @@ _TITLES = {
     STALE: "In Progress over 3 days, no PR",
     REVIEW: "In Review, no open PR",
     UNMARKED: "Done without a deploy marker",
-    TRANSITION: "Backlog/Ready set by someone other than Wilson",
+    TRANSITION: "Backlog/Ready set by an application or someone other than Wilson",
     BY_HAND: "PR merged into main by someone other than the fleet bot",
     CONFLICTED: "Open PR in conflict with main for over a day",
     UNCHECKED: "Could not be checked",
@@ -76,6 +76,15 @@ class Finding:
     @property
     def fingerprint_key(self) -> str:
         return f"{self.kind}|{self.ident}|{self.key or self.detail}"
+
+
+@dataclass(frozen=True)
+class StatusMove:
+    ident: str
+    from_state: str
+    to_state: str
+    at: str
+    who: str
 
 
 @dataclass
@@ -98,7 +107,7 @@ def _parse(ts: str | None) -> datetime | None:
 
 
 def _iso(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def linked_prs(issue: dict, repo: str) -> list[int]:
@@ -123,7 +132,7 @@ def find_drift(
     now: datetime,
     since: datetime,
     wilson_user_id: str,
-) -> list[Finding]:
+) -> tuple[list[Finding], list[StatusMove]]:
     """Read-only. Linear failures listing issues propagate; per-issue
     failures become `unchecked` findings so one bad issue never hides the
     rest of the digest."""
@@ -131,6 +140,7 @@ def find_drift(
         TEAM_KEY, states=WATCHED_STATES, updated_since=_iso(since)
     )
     out: list[Finding] = []
+    status_moves: list[StatusMove] = []
     for issue in sorted(issues, key=lambda i: int(i["identifier"].split("-")[1])):
         ident = issue["identifier"]
         state = (issue.get("state") or {}).get("name") or ""
@@ -162,10 +172,14 @@ def find_drift(
                 if not any(m in b for b in bodies for m in DEPLOY_MARKERS):
                     out.append(Finding(UNMARKED, ident, "no staging deploy recorded"))
         if (_parse(issue.get("updatedAt")) or now) >= since:
-            out.extend(_transition_drift(client, issue, since, wilson_user_id))
+            findings, moves = _transition_drift(
+                client, issue, since, now, wilson_user_id
+            )
+            out.extend(findings)
+            status_moves.extend(moves)
     out.extend(_by_hand_merges(gh, since))
     out.extend(_stale_conflicts(gh, now))
-    return out
+    return out, status_moves
 
 
 def _review_drift(gh, ident: str, prs: list[int]) -> list[Finding]:
@@ -191,41 +205,51 @@ def _review_drift(gh, ident: str, prs: list[int]) -> list[Finding]:
 
 
 def _transition_drift(
-    client: ld.LinearClient, issue: dict, since: datetime, wilson_user_id: str
-) -> list[Finding]:
+    client: ld.LinearClient,
+    issue: dict,
+    since: datetime,
+    now: datetime,
+    wilson_user_id: str,
+) -> tuple[list[Finding], list[StatusMove]]:
     ident = issue["identifier"]
     try:
         moves = client.state_moves(issue["id"])
     except ld.LinearError as exc:
-        return [Finding(UNCHECKED, ident, f"history unavailable: {exc}", "history")]
-    out = []
+        return [Finding(UNCHECKED, ident, f"history unavailable: {exc}", "history")], []
+    findings = []
+    status_moves = []
     for move in moves:
         to = (move.get("toState") or {}).get("name")
         at = _parse(move.get("createdAt"))
-        if to not in HUMAN_OWNED_STATES or at is None or at < since:
+        if to not in HUMAN_OWNED_STATES or at is None or not since <= at <= now:
             continue
         actor = move.get("actor") or {}
         bot = move.get("botActor") or {}
-        if actor.get("id") and actor["id"] == wilson_user_id:
-            continue
+        app = bot.get("name") or bot.get("userDisplayName") or bot.get("id")
+        wilson_without_app = actor.get("id") == wilson_user_id and not app
         who = (
-            actor.get("name")
-            or bot.get("name")
-            or bot.get("userDisplayName")
+            "Wilson (by hand or through a tool)"
+            if wilson_without_app
+            else app
+            or actor.get("name")
             or actor.get("email")
             or "unknown actor (integration)"
         )
-        actor_id = actor.get("id") or bot.get("id") or "-"
         frm = (move.get("fromState") or {}).get("name") or "new"
-        out.append(
+        time = _iso(at)
+        status_moves.append(StatusMove(ident, frm, to, time, who))
+        if wilson_without_app:
+            continue
+        actor_id = actor.get("id") or bot.get("id") or "-"
+        findings.append(
             Finding(
                 TRANSITION,
                 ident,
-                f"{frm} -> {to} by {who} at {_iso(at)}",
+                f"{frm} -> {to} by {who} at {time}",
                 key=f"{to}|{actor_id}|{move.get('createdAt')}",
             )
         )
-    return out
+    return findings, status_moves
 
 
 def _is_fleet_bot(login: str | None) -> bool:
@@ -321,6 +345,7 @@ def render(
     findings: list[Finding],
     sync_lines: list[str],
     *,
+    status_moves: list[StatusMove],
     since: datetime,
     now: datetime,
     run_url: str,
@@ -336,30 +361,44 @@ def render(
     }
     marker = f"{MARKER} {_iso(since)}..{_iso(now)} fp={fp} -->"
     changes = [line for line in sync_lines if "->" in line or "::error" in line]
-    if not findings and not changes:
-        return f"{marker}\nNo delivery drift since {_iso(since)}.\n", state
     prev = previous or {}
-    if prev.get("fingerprint") == fp and not changes:
+    if not findings and not changes:
+        lines = [marker, f"No delivery drift since {_iso(since)}."]
+    elif prev.get("fingerprint") == fp and not changes:
         state["run_url"] = prev.get("run_url") or run_url
-        return (
-            f"{marker}\nSame {len(findings)} finding(s) as the last digest "
-            f"({state['run_url']}); not repeated.\n",
-            state,
-        )
-    lines = [
-        marker,
-        "## Delivery drift digest",
-        "",
-        f"Window: {_iso(since)} to {_iso(now)}. Run: {run_url or 'local'}",
-        "Nothing here was moved; each item needs a person to decide.",
-        "",
-    ]
-    if sync_lines:
-        lines += ["### Deploy sync replay", "", *[f"- {s}" for s in sync_lines], ""]
-    if findings:
-        lines += [f"### Drift ({len(findings)})", "", "| Ticket | Finding | Detail |"]
-        lines += ["|---|---|---|"]
-        lines += [f"| {f.ident} | {_TITLES[f.kind]} | {f.detail} |" for f in findings]
+        lines = [
+            marker,
+            f"Same {len(findings)} finding(s) as the last digest ({state['run_url']}); not repeated.",
+        ]
+    else:
+        lines = [
+            marker,
+            "## Delivery drift digest",
+            "",
+            f"Window: {_iso(since)} to {_iso(now)}. Run: {run_url or 'local'}",
+            "Nothing here was moved; each item needs a person to decide.",
+            "",
+        ]
+        if sync_lines:
+            lines += ["### Deploy sync replay", "", *[f"- {s}" for s in sync_lines], ""]
+        if findings:
+            lines += [
+                f"### Drift ({len(findings)})",
+                "",
+                "| Ticket | Finding | Detail |",
+            ]
+            lines += ["|---|---|---|"]
+            lines += [
+                f"| {f.ident} | {_TITLES[f.kind]} | {f.detail} |" for f in findings
+            ]
+    if status_moves:
+        if lines[-1]:
+            lines.append("")
+        lines += ["### Moves into Backlog or Ready", ""]
+        lines += [
+            f"- {m.ident}: {m.from_state} → {m.to_state} at {m.at} by {m.who}"
+            for m in status_moves
+        ]
     return "\n".join(lines) + "\n", state
 
 
@@ -381,7 +420,7 @@ def reconcile(
     result.sync_lines = list(report.lines)
     result.errors += report.errors
     try:
-        result.findings = find_drift(
+        result.findings, status_moves = find_drift(
             gh, client, repo=repo, now=now, since=since, wilson_user_id=wilson_user_id
         )
     except ld.LinearError as exc:
@@ -391,6 +430,7 @@ def reconcile(
     result.summary, result.state = render(
         result.findings,
         result.sync_lines,
+        status_moves=status_moves,
         since=since,
         now=now,
         run_url=run_url,
