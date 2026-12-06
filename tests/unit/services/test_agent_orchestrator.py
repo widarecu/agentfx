@@ -32,7 +32,7 @@ pytestmark = pytest.mark.unit
 
 
 @pytest.mark.asyncio
-async def test_case_rebuild_is_dispatched_after_the_qa_report_tick(monkeypatch):
+async def test_case_rebuild_is_dispatched_before_the_qa_report_tick(monkeypatch):
     dispatched = []
 
     async def dispatch(tick):
@@ -46,8 +46,8 @@ async def test_case_rebuild_is_dispatched_after_the_qa_report_tick(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await agent_orchestrator._qa_scan_loop()
     assert dispatched == [
-        agent_orchestrator._qa_scan_tick,
         agent_orchestrator._qa_case_sync_tick,
+        agent_orchestrator._qa_scan_tick,
     ]
 
 

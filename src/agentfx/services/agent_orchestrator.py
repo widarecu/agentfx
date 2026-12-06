@@ -387,14 +387,14 @@ async def _qa_scan_loop() -> None:
     )
     while True:
         try:
-            await _run_fleet_tick(_qa_scan_tick)
-        except Exception:
-            logger.exception("agent_orchestrator: QA scan iteration failed")
-
-        try:
             await _run_fleet_tick(_qa_case_sync_tick)
         except Exception:
             logger.exception("agent_orchestrator: QA case sync iteration failed")
+
+        try:
+            await _run_fleet_tick(_qa_scan_tick)
+        except Exception:
+            logger.exception("agent_orchestrator: QA scan iteration failed")
 
         await asyncio.sleep(_QA_SCAN_SECONDS)
 
