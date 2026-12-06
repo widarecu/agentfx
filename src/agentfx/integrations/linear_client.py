@@ -63,6 +63,20 @@ def evidence_pnl_key(evidence_id: str) -> str:
     return evidence_id.removeprefix(TRADE_EXIT_EVIDENCE_PREFIX)
 
 
+def evidence_after(
+    evidence: tuple[FindingEvidence, ...], effective_at: datetime
+) -> tuple[bool, tuple[FindingEvidence, ...]]:
+    """Return whether any evidence was dated and the items after the decision."""
+    dated = {
+        item.id: (item, time)
+        for item in evidence
+        if (time := _parse_timestamp(item.observed_at)) is not None
+    }
+    return bool(dated), tuple(
+        item for item, time in dated.values() if time > effective_at
+    )
+
+
 def total_evidence_pnl(items: tuple[FindingEvidence, ...]) -> float | None:
     pnls: dict[str, float] = {}
     for item in items:
@@ -222,20 +236,13 @@ def file_case_finding(
                     raise RuntimeError(
                         f"Missing valid Linear completion date for {canonical}"
                     )
-                dated = {
-                    item.id: (item, time)
-                    for item in evidence
-                    if (time := _parse_timestamp(item.observed_at)) is not None
-                }
-                if not dated:
+                has_dated, post_fix_items = evidence_after(evidence, effective)
+                if not has_dated:
                     verdict = "undated_evidence"
                     return result(
                         "skipped:undated_evidence",
                         reason="No dated observation evidence to compare with the fix.",
                     )
-                post_fix_items = tuple(
-                    item for item, time in dated.values() if time > effective
-                )
                 if not post_fix_items:
                     verdict = "explained"
                     return result("skipped:explained")

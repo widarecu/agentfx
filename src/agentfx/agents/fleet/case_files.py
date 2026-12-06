@@ -461,8 +461,23 @@ def read_case_sightings(
                     "matched_identifier",
                 )
             }
-            for identifier in identifiers & closed.keys():
+            matching_cases = identifiers & closed.keys()
+            if not matching_cases:
+                continue
+            evidence = tuple(
+                linear_client.FindingEvidence(
+                    item["id"], item.get("observed_at"), item.get("pnl")
+                )
+                for item in finding.get("evidence_items", ())
+                if item.get("id")
+            )
+            for identifier in matching_cases:
                 if observed_at <= closed[identifier]:
+                    continue
+                _, recent_evidence = linear_client.evidence_after(
+                    evidence, closed[identifier]
+                )
+                if not recent_evidence:
                     continue
                 sighting = sightings.setdefault(identifier, CaseSightings())
                 sighting.count += 1
@@ -471,25 +486,21 @@ def read_case_sightings(
                     or observed_at >= sighting.last_seen_at
                 ):
                     sighting.last_seen_at = observed_at
-                    sighting.latest_example = _sighting_example(output, index, finding)
-                evidence_pnl = [
-                    (item["id"], item["pnl"])
-                    for item in finding.get("evidence_items", ())
-                    if item.get("id") and item.get("pnl") is not None
-                ]
-                if evidence_pnl:
-                    seen = counted_evidence[identifier]
-                    for evidence_id, pnl in evidence_pnl:
-                        key = linear_client.evidence_pnl_key(evidence_id)
-                        if key not in seen:
-                            seen.add(key)
-                            sighting.cost_pnl = (sighting.cost_pnl or 0.0) + pnl
-                elif (cost_pnl := finding.get("cost_pnl")) is not None:
-                    sighting.cost_pnl = (sighting.cost_pnl or 0.0) + cost_pnl
+                    sighting.latest_example = _sighting_example(
+                        output, index, recent_evidence
+                    )
+                seen = counted_evidence[identifier]
+                for item in recent_evidence:
+                    key = linear_client.evidence_pnl_key(item.id)
+                    if item.pnl is not None and key not in seen:
+                        seen.add(key)
+                        sighting.cost_pnl = (sighting.cost_pnl or 0.0) + item.pnl
     return sightings
 
 
-def _sighting_example(output: dict, index: int, finding: dict) -> str:
+def _sighting_example(
+    output: dict, index: int, items: tuple[linear_client.FindingEvidence, ...]
+) -> str:
     report = output.get("report") or {}
     observations = report.get("work_orders") or report.get("anomalies") or []
     title = ""
@@ -497,14 +508,11 @@ def _sighting_example(output: dict, index: int, finding: dict) -> str:
         observation = observations[index]
         title = observation.get("title") or observation.get("headline") or ""
     evidence = max(
-        (item for item in finding.get("evidence_items", ()) if item.get("id")),
-        key=lambda item: timestamp(item.get("observed_at"))
+        items,
+        key=lambda item: timestamp(item.observed_at)
         or datetime.min.replace(tzinfo=UTC),
-        default=None,
     )
-    return " — ".join(
-        part for part in (title, evidence["id"] if evidence else "") if part
-    )
+    return f"{title} — {evidence.id}" if title else evidence.id
 
 
 def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:

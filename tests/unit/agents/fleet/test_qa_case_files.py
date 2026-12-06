@@ -596,6 +596,9 @@ def test_sightings_count_a_group_once_and_use_logged_cost_after_closure():
         "canonical_case_identifier": row.identifier,
         "verdict": "explained",
         "cost_pnl": -12.5,
+        "evidence_items": [
+            {"id": "trade_recent", "observed_at": NOW.isoformat(), "pnl": -12.5}
+        ],
     }
     db = MagicMock()
     db.query.return_value.filter.return_value.order_by.return_value = [
@@ -646,8 +649,9 @@ def test_recurrence_comment_is_logged_against_the_original_closed_case():
 def test_repeated_trade_evidence_contributes_pnl_once_per_case():
     first, second = case(), case(116)
     first.effective_at = second.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
-    trade = {"id": "trade_1", "pnl": -7}
-    exit_trade = {"id": "trade_exit_trade_1", "pnl": -7}
+    observed_at = "2026-11-29T00:00:00+00:00"
+    trade = {"id": "trade_1", "pnl": -7, "observed_at": observed_at}
+    exit_trade = {"id": "trade_exit_trade_1", "pnl": -7, "observed_at": observed_at}
     db = MagicMock()
     db.query.return_value.filter.return_value.order_by.return_value = [
         SimpleNamespace(
@@ -674,11 +678,21 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
                         "evidence_items": [
                             trade,
                             exit_trade,
-                            {"id": "trade_2", "pnl": -2},
+                            {
+                                "id": "trade_2",
+                                "pnl": -2,
+                                "observed_at": NOW.isoformat(),
+                            },
                         ],
                         "cost_pnl": -9,
                     },
-                    {"case_identifier": first.identifier, "cost_pnl": -3},
+                    {
+                        "case_identifier": first.identifier,
+                        "cost_pnl": -3,
+                        "evidence_items": [
+                            {"id": "trade_3", "pnl": -3, "observed_at": NOW.isoformat()}
+                        ],
+                    },
                 ],
             ),
         )
@@ -689,6 +703,50 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
     assert first.seen_since_closed_count == 3
     assert first.seen_cost_pnl == -12
     assert second.seen_cost_pnl == -9
+
+
+@pytest.mark.parametrize("outcome", ["fixed", "declined"])
+def test_sightings_require_post_close_evidence_and_exclude_old_trade_cost(outcome):
+    row = case()
+    row.outcome = outcome
+    row.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
+    old = {"id": "trade_old", "observed_at": "2026-11-27T00:00:00Z", "pnl": -99}
+    on_close = {
+        "id": "trade_on_close",
+        "observed_at": row.effective_at.isoformat(),
+        "pnl": -99,
+    }
+    undated = {"id": "trade_undated", "pnl": -99}
+    recent = {"id": "log_recent", "observed_at": NOW.isoformat()}
+    recent_trade = {"id": "trade_recent", "observed_at": NOW.isoformat(), "pnl": -4}
+    db = MagicMock()
+    decisions = db.query.return_value.filter.return_value
+
+    def report(*evidence):
+        return SimpleNamespace(
+            created_at=NOW,
+            outputs_json={
+                "findings": [
+                    {
+                        "case_identifier": row.identifier,
+                        "evidence_items": list(evidence),
+                        "cost_pnl": sum(item.get("pnl", 0) for item in evidence),
+                    }
+                ]
+            },
+        )
+
+    decisions.order_by.return_value = [report(old), report(on_close), report(undated)]
+    assert case_files.read_case_sightings(db, [row]) == {}
+
+    decisions.order_by.return_value += [
+        report(old, recent_trade),
+        report(old, on_close, undated, recent),
+    ]
+    sighting = case_files.read_case_sightings(db, [row])[row.identifier]
+    assert sighting.count == 2
+    assert sighting.cost_pnl == -4
+    assert sighting.latest_example == "log_recent"
 
 
 @pytest.mark.parametrize("tech", [False, True])
@@ -722,7 +780,12 @@ def test_analyst_email_shows_known_issues_only_after_logged_sightings(
                 [
                     {"case_identifier": "AFX-52", "evidence_items": [first, latest]},
                     {"case_identifier": "AFX-38", "evidence_items": [first]},
-                    {"case_identifier": "AFX-91"},
+                    {
+                        "case_identifier": "AFX-91",
+                        "evidence_items": [
+                            {"id": "log_by_design", "observed_at": NOW.isoformat()}
+                        ],
+                    },
                 ],
             ),
         )
