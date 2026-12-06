@@ -55,6 +55,7 @@ _EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
 class FindingEvidence:
     id: str
     observed_at: str | None
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -917,6 +918,7 @@ def _render_evidence_ids(items: tuple[FindingEvidence, ...]) -> str:
                 if (timestamp := _parse_timestamp(item.observed_at))
                 else ""
             )
+            + (f" — {item.detail}" if item.detail else "")
             for item in items
         )
     )

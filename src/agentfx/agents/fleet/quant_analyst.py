@@ -1444,9 +1444,12 @@ def _pool_health_anomalies(db: Session, *, now: datetime) -> list[TechnicalAnoma
         anomaly._observed_evidence = tuple(
             FindingEvidence(
                 id="pool_" + hashlib.sha256(f"{f.kind}:{key}".encode()).hexdigest(),
-                observed_at=occurred.isoformat() if occurred else None,
+                observed_at=event.observed_at.isoformat()
+                if event.observed_at
+                else None,
+                detail=event.detail,
             )
-            for key, occurred in f.events.items()
+            for key, event in f.events.items()
         )
         anomalies.append(anomaly)
     return anomalies
