@@ -551,6 +551,14 @@ def test_deploy_checks_migration_heads_of_the_planned_sha(
     )
     assert check["env"]["TARGET_SHA"] == "${{ steps.plan.outputs.sha }}"
     assert "continue-on-error" not in check
+    assert jobs["plan"]["outputs"]["migration_check"] == (
+        "${{ steps." + check["id"] + ".outcome }}"
+    )
+    summary = next(s for s in jobs["summary"]["steps"] if s.get("id") == "summary")
+    assert '--migration-check-result "$MIGRATION_CHECK_RESULT"' in summary["run"]
+    assert summary["env"]["MIGRATION_CHECK_RESULT"] == (
+        "${{ needs.plan.outputs.migration_check }}"
+    )
     assert check["if"] == (
         "steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'"
     )

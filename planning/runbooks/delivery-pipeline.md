@@ -103,7 +103,7 @@ The OANDA practice key never reaches unreviewed PR code: on PRs, the tests that 
 
 A merge to `main` starts `deploy.yml`: plan, Railway + Vercel deploys, staging verification, then the `deployed/staging` tag moves to the verified commit. Its "Sync tickets" job (deploy sync, `scripts/afx.py deploy-sync`) then reads every PR merged since the previous successful `deployed/staging` commit:
 
-Before either deployment can start, the plan checks that the target commit (including a manual retry's SHA) has exactly one Alembic migration head. If it has two heads, the workflow stops with "two migration heads" and lists the revisions. Fix the graph on `main` before deploying again.
+Before either deployment can start, the plan checks that the target commit (including a manual retry's SHA) has exactly one Alembic migration head. If it has two heads, the workflow stops with "two migration heads" and lists the revisions. A rejected migration graph counts as a backend deploy failure in ticket sync. Fix the graph on `main` before deploying again.
 
 Railway's service settings for the backend (Dockerfile builder, `/health` check, restart policy) live in `.railway/railway.ts`. The backend deploy job plans that file against staging and applies any difference before `railway up`; a failed plan or apply fails the backend deploy like any other failure. Change those settings in the file through a PR, never in the Railway dashboard.
 

@@ -648,6 +648,7 @@ def summarize(
     base_sha: str,
     previous_sha: str,
     stale_now: bool,
+    migration_check_result: str = "",
     backend_detail: str = "",
     frontend_detail: str = "",
     run_url: str = "",
@@ -656,6 +657,9 @@ def summarize(
     backend = (
         component_outcome(backend_planned, backend_result) if planned else "not-run"
     )
+    if migration_check_result == "failure":
+        backend = "failed"
+        backend_detail = "Migration head check failed before deploy; see the Plan job."
     frontend = (
         component_outcome(frontend_planned, frontend_result) if planned else "not-run"
     )
@@ -665,7 +669,12 @@ def summarize(
     tag_moved = record_result == "success" and recorded
     if stale_now or kind == "stale":
         outcome = "stale"
-    elif planned and verify == "passed" and record_result == "success":
+    elif (
+        planned
+        and migration_check_result != "failure"
+        and verify == "passed"
+        and record_result == "success"
+    ):
         outcome = "success"
     else:
         outcome = "failure"
@@ -828,6 +837,7 @@ def main(
     p_sum = sub.add_parser("summary")
     p_sum.add_argument("--sha", default="")
     p_sum.add_argument("--plan-result", default="")
+    p_sum.add_argument("--migration-check-result", default="")
     p_sum.add_argument("--kind", default="")
     p_sum.add_argument("--base-sha", default="")
     p_sum.add_argument("--backend-planned", default="false")
@@ -959,6 +969,7 @@ def main(
             base_sha=args.base_sha,
             previous_sha=args.previous_sha,
             stale_now=stale_now,
+            migration_check_result=args.migration_check_result,
             backend_detail=args.backend_detail,
             frontend_detail=args.frontend_detail,
             run_url=args.run_url,
