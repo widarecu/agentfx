@@ -776,6 +776,100 @@ class TestEvidenceGates:
         assert result.evidence_items[0].observed_at == "2026-11-25T08:30:00Z"
         assert [kind for kind, _ in linear.writes] == ["issueCreate"]
 
+    def test_new_pool_expiry_updates_open_case_then_recurs_after_fix(self, linear):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.user_credentials import UserOandaAccount
+
+        case = _issue("AFX-115", "started", "In Progress")
+        linear.issues[case["id"]] = case
+        linear.open_matches = [case]
+        first_expiry = datetime(2026, 11, 27, tzinfo=UTC)
+        close = datetime(2026, 11, 28, tzinfo=UTC)
+        next_expiry = datetime(2026, 11, 29, tzinfo=UTC)
+        account = UserOandaAccount(
+            id="account_1",
+            oanda_account_id="paper_account",
+            current_run_id="run_1",
+            lease_expires_at=first_expiry,
+        )
+        db = MagicMock()
+        in_use = db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [account]
+
+        def submit(scan_time):
+            anomalies = qa._pool_health_anomalies(db, now=scan_time)
+            return qa._file_tech_anomalies_to_linear(
+                report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+            )[0]
+
+        comment = submit(first_expiry)
+        assert comment.action == "commented"
+        [first] = comment.evidence_items
+        assert first.observed_at == first_expiry.isoformat()
+        assert first.id in linear.writes[0][1]["body"]
+        assert linear.writes[0][1]["issueId"] == case["id"]
+
+        case.update(
+            state={"type": "completed", "name": "Done"}, completedAt=close.isoformat()
+        )
+        linear.open_matches = []
+        linear.closed_matches = [case]
+        assert submit(next_expiry).action == "skipped:explained"
+
+        account.current_run_id = "run_2"
+        account.lease_expires_at = next_expiry
+        recurrence = submit(next_expiry)
+        assert recurrence.action == "created"
+        [later] = recurrence.evidence_items
+        assert later.id != first.id
+        assert later.observed_at == next_expiry.isoformat()
+        assert submit(next_expiry).action == "skipped:recurrence_exists"
+        assert [kind for kind, _ in linear.writes] == ["commentCreate", "issueCreate"]
+        description = linear.writes[1][1]["description"]
+        assert "**Recurrence of:** [AFX-115]" in description
+        assert later.id in description
+
+    def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.run import Run, RunStatus
+
+        case = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-27T00:00:00Z"
+        )
+        linear.issues[case["id"]] = case
+        linear.closed_matches = [case]
+        deadline = datetime(2026, 11, 29, tzinfo=UTC)
+        run = Run(
+            id="silent_run",
+            parameters={"granularity": "M30"},
+            status=RunStatus.RUNNING,
+            created_at=datetime(2026, 11, 28, tzinfo=UTC),
+        )
+        db = MagicMock()
+        db.get.return_value = run
+        query = db.query.return_value.filter.return_value
+        query.order_by.return_value.limit.return_value.all.return_value = []
+        query.filter.return_value.count.return_value = 0
+        snapshot = qa._snapshot_run(db, run_id=run.id, now=deadline)
+        evidence_id = snapshot["run_silence"]["id"]
+        report = qa.QADivergenceReport(
+            work_orders=[
+                qa.QAWorkOrder(title="Check zero trades", evidence_ids=[evidence_id])
+            ]
+        )
+
+        [result] = qa._file_work_orders_to_linear(
+            report=report, run_id=run.id, today=deadline.date(), snapshot=snapshot
+        )
+        assert result.action == "created"
+        assert result.evidence_items == (
+            linear_client.FindingEvidence(evidence_id, deadline.isoformat()),
+        )
+        [(kind, fields)] = linear.writes
+        assert kind == "issueCreate"
+        assert "**Recurrence of:** [AFX-115]" in fields["description"]
+        assert evidence_id in fields["description"]
+
     def test_legacy_range_cannot_hide_a_different_exit(self, linear):
         ticket = _issue(
             "AFX-115",
@@ -834,6 +928,9 @@ class TestEvidenceGates:
             == "skipped:explained"
         )
         assert [kind for kind, _ in linear.writes] == ["commentCreate"]
+        body = linear.writes[0][1]["body"]
+        assert "The worker skips the final status read." in body
+        assert new.evidence_items[0].id in body
 
     def test_open_issue_that_closes_during_history_read_is_not_commented(self, linear):
         issue = _issue("AFX-51", "started", "In Progress")

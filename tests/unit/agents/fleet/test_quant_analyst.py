@@ -76,12 +76,13 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
 
     entered = datetime(2026, 11, 20, tzinfo=UTC)
+    exited = datetime(2026, 11, 21, tzinfo=UTC)
     validated = datetime(2026, 11, 19, tzinfo=UTC)
     db = MagicMock()
     run = Run(id="r1", strategy_genome_id="genome_1")
     genome = StrategyGenome(id="genome_1")
     db.get.side_effect = lambda model, _id: {Run: run, StrategyGenome: genome}[model]
-    trade = Trade(id="trade_1", entry_timestamp=entered)
+    trade = Trade(id="trade_1", entry_timestamp=entered, exit_timestamp=exited)
     fold = ValidationFold(genome_id="genome_1", created_at=validated)
     queries = {
         model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
@@ -101,6 +102,8 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
 
     assert snapshot["trades_recent"][0]["id"] == "trade_1"
     assert snapshot["trades_recent"][0]["entry_time"] == entered.isoformat()
+    assert snapshot["trades_recent"][0]["exit_evidence_id"] == "trade_exit_trade_1"
+    assert snapshot["trades_recent"][0]["exit_time"] == exited.isoformat()
     assert snapshot["genome"]["id"] == "genome_1"
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
 
