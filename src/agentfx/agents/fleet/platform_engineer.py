@@ -483,8 +483,11 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
         "one it closes, in its title and branch.\n"
         "- Keep each PR within the automated reviewer's size limit "
         f"({settings.AGENT_REVIEWER_MAX_DIFF_CHARS:,} diff characters; measure with "
-        "`git diff origin/main...HEAD | wc -m`); split larger work into ordered "
-        "PRs and include the order in your final report so it reaches the ticket."
+        "`git diff origin/main...HEAD | wc -m`). For larger work, plan ordered "
+        "PRs: this ticket's PR delivers the first self-contained part that meets "
+        "its Done when; list each remaining part as a separate follow-up finding "
+        "for the backend to file in Triage. Include the order in your final report "
+        "so it reaches this ticket."
     )
     lines.append("")
 

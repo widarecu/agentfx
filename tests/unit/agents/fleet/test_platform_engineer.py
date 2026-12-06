@@ -586,7 +586,11 @@ class TestDispatchNarrative:
         narrative = platform_engineer._render_dispatch_narrative(issue=_issue())
         assert "123,456 diff characters" in narrative
         assert "ordered PRs" in narrative
-        assert "so it reaches the ticket" in narrative
+        assert "first self-contained part that meets its Done when" in narrative
+        assert (
+            "separate follow-up finding for the backend to file in Triage" in narrative
+        )
+        assert "order in your final report so it reaches this ticket" in narrative
 
     def test_includes_identifier_title_and_url(self):
         iss = _issue(
