@@ -577,6 +577,17 @@ class TestDailyDispatchCap:
 
 
 class TestDispatchNarrative:
+    def test_includes_configured_review_diff_limit_and_split_instructions(
+        self, monkeypatch
+    ):
+        monkeypatch.setattr(
+            platform_engineer.settings, "AGENT_REVIEWER_MAX_DIFF_CHARS", 123_456
+        )
+        narrative = platform_engineer._render_dispatch_narrative(issue=_issue())
+        assert "123,456 diff characters" in narrative
+        assert "ordered PRs" in narrative
+        assert "so it reaches the ticket" in narrative
+
     def test_includes_identifier_title_and_url(self):
         iss = _issue(
             identifier="AFX-500",

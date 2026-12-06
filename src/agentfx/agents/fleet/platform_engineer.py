@@ -480,7 +480,11 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
         "- **Never push to `main`.** Every change reaches `main` through "
         "a PR that passes `CI required` and `pr-policy`.\n"
         "- Your PR targets `main` and names exactly one AFX ticket, the "
-        "one it closes, in its title and branch."
+        "one it closes, in its title and branch.\n"
+        "- Keep each PR within the automated reviewer's size limit "
+        f"({settings.AGENT_REVIEWER_MAX_DIFF_CHARS:,} diff characters; measure with "
+        "`git diff origin/main...HEAD | wc -m`); split larger work into ordered "
+        "PRs and include the order in your final report so it reaches the ticket."
     )
     lines.append("")
 
