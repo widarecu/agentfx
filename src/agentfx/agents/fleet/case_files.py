@@ -195,6 +195,12 @@ def _case_summary(
             changed="No change recorded.",
             evidence_distinction="No evidence distinction recorded.",
         )
+    from agentfx.services.agent_orchestrator import is_within_daily_budget
+
+    if not is_within_daily_budget(db, max_fraction=_CASE_SUMMARY_BUDGET_FRACTION):
+        raise CaseUnavailable(
+            f"Daily QA case summary budget reached before syncing {issue['identifier']}"
+        )
     result = llm.structured_call(
         model=settings.AGENT_PM_MODEL,
         system=(
@@ -315,12 +321,6 @@ def _rebuild(
         ).encode()
     ).hexdigest()
     if row.summary_source_hash != source_hash:
-        from agentfx.services.agent_orchestrator import is_within_daily_budget
-
-        if not is_within_daily_budget(db, max_fraction=_CASE_SUMMARY_BUDGET_FRACTION):
-            raise CaseUnavailable(
-                f"Daily QA case summary budget reached before syncing {issue['identifier']}"
-            )
         summary = _case_summary(
             db,
             issue,

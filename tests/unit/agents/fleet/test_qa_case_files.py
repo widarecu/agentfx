@@ -253,9 +253,54 @@ def test_case_sync_leaves_daily_budget_for_qa_reports(case_sync, monkeypatch):
     assert (
         result.reason == "Daily QA case summary budget reached before syncing AFX-116"
     )
-    assert case_sync.summary.call_count == 1
+    assert case_files.llm.structured_call.call_count == 1
     assert set(case_sync.stored) == {"115"}
     assert agent_orchestrator.is_within_daily_budget(case_sync.db)
+
+
+def test_case_sync_refreshes_without_model_at_summary_budget_cap(
+    case_sync, monkeypatch
+):
+    assert case_files.sync_case_files(case_sync.db).ready
+    monkeypatch.setattr(case_files.settings, "AGENT_FLEET_DAILY_USD_CAP", 2.0)
+    spending = Mock(return_value=1.0)
+    monkeypatch.setattr(agent_orchestrator, "_usd_spent_on", spending)
+    updated = "2026-12-01T03:00:00Z"
+    case_sync.sources[0]["updatedAt"] = updated
+    case_sync.details["comments"] = [
+        {
+            "id": "qa-note",
+            "createdAt": updated,
+            "user": {"id": "qa-app", "name": "AgentFX QA"},
+            "body": RUN,
+        }
+    ]
+    monkeypatch.setattr(
+        linear_client,
+        "read_case_details",
+        lambda _, issue_id: (
+            case_sync.details
+            if issue_id == "115"
+            else case_sync.details | {"comments": []}
+        ),
+    )
+    case_sync.sources.append(issue(116))
+
+    assert case_files.sync_case_files(case_sync.db).ready
+    row = case_sync.stored["115"]
+    assert row.linear_updated_at == case_files.timestamp(updated)
+    assert row.recent_comments[0]["body"] == RUN
+    assert case_sync.stored["116"].summary_cause == "No reason was recorded."
+    spending.assert_not_called()
+
+    case_sync.sources.append(dict(issue(117), description="The diagnosis changed."))
+    result = case_files.sync_case_files(case_sync.db)
+    assert (
+        result.reason == "Daily QA case summary budget reached before syncing AFX-117"
+    )
+    assert "117" not in case_sync.stored
+    spending.assert_called_once()
+    case_files.llm.structured_call.assert_not_called()
 
 
 def test_qa_only_changes_refresh_comments_and_identifiers_without_summary(case_sync):
