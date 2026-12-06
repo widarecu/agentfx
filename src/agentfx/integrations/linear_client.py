@@ -117,6 +117,8 @@ def file_case_finding(
     *,
     case: CaseLink | None,
     related: tuple[CaseLink, ...] = (),
+    stale_case_reasons: dict[str, str] | None = None,
+    observed_evidence: tuple[FindingEvidence, ...] | None = None,
     now: datetime | None = None,
 ) -> FilingResult:
     """Verify a semantic match, using the fingerprint as a backstop for new findings."""
@@ -125,7 +127,9 @@ def file_case_finding(
     verdict = None
     target = None
     case_id = case.identifier if case else None
-    pnls = [item.pnl for item in spec.evidence_items if item.pnl is not None]
+    stale_case_reasons = stale_case_reasons or {}
+    evidence = spec.evidence_items if observed_evidence is None else observed_evidence
+    pnls = [item.pnl for item in evidence if item.pnl is not None]
 
     def result(
         action: str, *, reason: str = "", issue: dict | None = None, filed: bool = False
@@ -136,7 +140,7 @@ def file_case_finding(
             case_identifier=case_id,
             canonical_case_identifier=canonical,
             verdict=verdict,
-            evidence_items=spec.evidence_items,
+            evidence_items=evidence,
             cost_pnl=sum(pnls) if pnls else None,
         )
 
@@ -157,6 +161,12 @@ def file_case_finding(
         if case is None:
             verdict = "new"
         else:
+            if case.identifier in stale_case_reasons:
+                verdict = "unverified"
+                return result(
+                    "skipped:case_unavailable",
+                    reason=stale_case_reasons[case.identifier],
+                )
             match = _require_case_link(client, case)
             chain = _canonical_chain(client, match)
             if not chain:
@@ -167,6 +177,13 @@ def file_case_finding(
             canonical = target["identifier"]
             recurrence_history = {node["id"]: node for node in chain[:-1]}
             while True:
+                for node in chain:
+                    if node["identifier"] in stale_case_reasons:
+                        verdict = "unverified"
+                        return result(
+                            "skipped:case_unavailable",
+                            reason=stale_case_reasons[node["identifier"]],
+                        )
                 state = _issue_state(target)
                 if state == "open":
                     verdict = "known_open"
@@ -186,11 +203,19 @@ def file_case_finding(
                     raise RuntimeError(
                         f"Missing valid Linear completion date for {canonical}"
                     )
-                post_fix_items = tuple(
-                    item
-                    for item in spec.evidence_items
+                dated = {
+                    item.id: (item, time)
+                    for item in evidence
                     if (time := _parse_timestamp(item.observed_at)) is not None
-                    and time > effective
+                }
+                if not dated:
+                    verdict = "undated_evidence"
+                    return result(
+                        "skipped:undated_evidence",
+                        reason="No dated observation evidence to compare with the fix.",
+                    )
+                post_fix_items = tuple(
+                    item for item, time in dated.values() if time > effective
                 )
                 if not post_fix_items:
                     verdict = "explained"
@@ -209,6 +234,12 @@ def file_case_finding(
                 existing = _fetch_issue(client, recurrence_id)
                 if existing is None:
                     break
+                if existing["identifier"] in stale_case_reasons:
+                    verdict = "unverified"
+                    return result(
+                        "skipped:case_unavailable",
+                        reason=stale_case_reasons[existing["identifier"]],
+                    )
                 if _issue_state(existing) == "open":
                     for link in links:
                         _ensure_related(client, recurrence_id, link["id"])
@@ -217,7 +248,7 @@ def file_case_finding(
                         evidence_items=post_fix_items,
                         evidence=(
                             spec.evidence
-                            if len(post_fix_items) == len(spec.evidence_items)
+                            if post_fix_items == spec.evidence_items
                             else ""
                         ),
                     )
@@ -259,6 +290,7 @@ def file_case_finding(
                 spec,
                 body=_render_recurrence_body(spec, target, list(targets.values())),
                 evidence_items=post_fix_items,
+                evidence=spec.evidence if post_fix_items == spec.evidence_items else "",
             )
             created = _create_triage_issue(
                 client,

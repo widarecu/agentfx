@@ -152,6 +152,68 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
 
 
+def test_evidence_timestamp_fallbacks_from_run_and_log_capture(monkeypatch):
+    from agentfx.api.models.evolution import StrategyGenome, ValidationFold
+    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+
+    created = datetime(2026, 11, 20, tzinfo=UTC)
+    exited = datetime(2026, 11, 21, tzinfo=UTC)
+    activity = datetime(2026, 11, 22, tzinfo=UTC)
+    db = MagicMock()
+    models = {
+        Run: Run(id="r1", strategy_genome_id="g1", updated_at=activity),
+        StrategyGenome: StrategyGenome(id="g1", created_at=created),
+    }
+    db.get.side_effect = lambda model, _: models[model]
+    queries = {
+        model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
+    }
+    created_trade = Trade(id="created", exit_timestamp=exited)
+    created_trade.created_at = created
+    queries[
+        Trade
+    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
+        created_trade,
+        Trade(id="exited", exit_timestamp=exited),
+        Trade(id="activity"),
+    ]
+    queries[
+        PaperEquitySnapshot
+    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
+    queries[ValidationFold].filter.return_value.all.return_value = []
+    db.query.side_effect = queries.__getitem__
+    snapshot = qa._snapshot_run(db, run_id="r1")
+    ids = ["created", "exited", "activity", "g1"]
+    items = qa._cited_evidence(ids, qa.snapshot_evidence(snapshot))
+    assert [item.observed_at for item in items] == [
+        created.isoformat(),
+        exited.isoformat(),
+        activity.isoformat(),
+        created.isoformat(),
+    ]
+    snapshot["genome"]["created_at"] = None
+    assert (
+        qa.observe(0, "Finding", ["g1"], snapshot).evidence[0].observed_at
+        == activity.isoformat()
+    )
+
+    buffer = MagicMock()
+    buffer.snapshot_recent.return_value = [
+        MagicMock(
+            to_prompt_dict=lambda: {"ts": "invalid", "created_at": created.isoformat()}
+        ),
+        MagicMock(to_prompt_dict=lambda: {}),
+    ]
+    monkeypatch.setattr(qa, "get_global_buffer", lambda: buffer)
+    snapshot = qa._snapshot_logs()
+    ids = [record["id"] for record in snapshot["records"]]
+    seen = qa.observe(0, "Finding", ids, snapshot)
+    assert [item.observed_at for item in seen.evidence] == [
+        created.isoformat(),
+        snapshot["window_end_utc"],
+    ]
+
+
 class TestTechHealthKeys:
     def test_key_is_date_stamped(self):
         from datetime import date

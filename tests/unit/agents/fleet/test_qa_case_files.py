@@ -175,7 +175,16 @@ def case_sync(monkeypatch):
     )
     summary = Mock(wraps=case_files._case_summary)
     monkeypatch.setattr(case_files, "_case_summary", summary)
-    monkeypatch.setattr(case_files, "record_decision", Mock())
+    marker = db.query.return_value.filter.return_value.first
+    marker.return_value = None
+
+    def record_decision(db, decision):
+        if decision.action == "case_sync_complete":
+            marker.return_value = ("qa_case_sync_complete",)
+
+    monkeypatch.setattr(
+        case_files, "record_decision", Mock(side_effect=record_decision)
+    )
     monkeypatch.setattr(
         case_files.llm,
         "structured_call",
@@ -221,17 +230,91 @@ def test_default_case_rebuild_limit_resumes_and_readiness_does_not_rebuild(case_
     assert len(case_files.load_case_readiness(case_sync.db).cases) == 26
 
 
+def test_stale_cases_only_block_findings_that_match_them(case_sync, monkeypatch):
+    case_sync.sources.append(issue(116))
+    assert not case_files.sync_case_files(case_sync.db, max_rebuild=1).ready
+    cold = case_files.load_case_readiness(case_sync.db)
+    assert not cold.ready
+    assert case_files.sync_case_files(case_sync.db).ready
+    case_sync.sources[1]["updatedAt"] = "2026-12-01T05:00:00Z"
+    readiness = case_files.load_case_readiness(case_sync.db)
+    assert readiness.ready
+    assert set(readiness.stale) == {"AFX-116"}
+
+    spec = linear_client.FindingSpec(
+        "qa:stale", "Finding", "Body", "QA agent", "Bug", "QA"
+    )
+    observations = [case_recall.Observation(i, "Finding", (), {}) for i in range(3)]
+    judgment = case_recall.VerdictBatch(
+        verdicts=[
+            case_recall.ObservationVerdict(
+                observation_index=i,
+                verdict="known_open" if name else "new",
+                case_identifier=name,
+                related_case_identifiers=[],
+                evidence_items=[],
+            )
+            for i, name in enumerate(("AFX-115", "AFX-116", None))
+        ]
+    )
+    model = Mock(return_value=SimpleNamespace(output=judgment))
+    monkeypatch.setattr(case_recall.llm, "structured_call", model)
+    monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+    monkeypatch.setattr(case_recall, "_record_call", Mock())
+    cold_filer, _ = case_recall.prepare_case_filer(
+        case_sync.db, cold, observations, key="qa"
+    )
+    assert cold_filer(spec, 0).action == "skipped:case_unavailable"
+    model.assert_not_called()
+
+    changed = case_sync.sources[1]
+    fresh = {
+        **case_sync.sources[0],
+        "state": {"type": "backlog", "name": "Backlog"},
+        "archivedAt": None,
+    }
+    monkeypatch.setattr(
+        linear_client, "_search_open_by_fingerprint", Mock(return_value=changed)
+    )
+    monkeypatch.setattr(linear_client, "_fetch_issue", Mock(return_value=fresh))
+    comment = Mock(
+        return_value=linear_client.FilingResult(filed=True, action="commented")
+    )
+    monkeypatch.setattr(linear_client, "_comment_on_open_issue", comment)
+    with case_files.track_qa_run_changes():
+        filer, reason = case_recall.prepare_case_filer(
+            case_sync.db, readiness, observations, key="qa"
+        )
+        assert not reason
+        assert filer(spec, 0).action == "commented"
+        for index in (1, 2):
+            result = filer(spec, index)
+            assert result.action == "skipped:case_unavailable"
+            assert result.case_identifier == "AFX-116"
+        comment.assert_called_once()
+        case_sync.sources[0]["updatedAt"] = "2026-12-01T05:00:00Z"
+        assert set(case_files.load_case_readiness(case_sync.db).stale) == {"AFX-116"}
+    assert set(case_files.load_case_readiness(case_sync.db).stale) == {
+        "AFX-115",
+        "AFX-116",
+    }
+
+
 def test_case_sync_with_time_slice_finishes_current_case_but_defers_the_rest(
-    case_sync, monkeypatch
+    case_sync,
+    monkeypatch,
+    caplog,
 ):
     case_sync.sources.append(issue(116))
     tick = iter([0, 31])
     monkeypatch.setattr(case_files, "monotonic", lambda: next(tick))
 
-    result = case_files.sync_case_files(case_sync.db, rebuild_seconds=30)
+    with caplog.at_level("INFO", logger=case_files.__name__):
+        result = case_files.sync_case_files(case_sync.db, rebuild_seconds=30)
 
     assert result.reason == "Linear ticket AFX-116 has no current case file"
     assert set(case_sync.stored) == {"115"}
+    assert "qa_case_sync: built 1 of 2" in caplog.text
 
 
 def test_case_sync_leaves_daily_budget_for_qa_reports(case_sync, monkeypatch):
@@ -364,7 +447,9 @@ def test_retitle_detaches_pr_from_case_on_next_sync(case_sync, merged_at):
     case_sync.gh.pull.return_value = dict(listed, title="Fix the issue")
     case_sync.inventory.clear()
     reason = "PR #192 no longer names AFX-115 but is still attached"
-    assert case_files.load_case_readiness(case_sync.db).reason == reason
+    readiness = case_files.load_case_readiness(case_sync.db)
+    assert readiness.ready
+    assert readiness.stale == {"AFX-115": reason}
 
     assert case_files.sync_case_files(case_sync.db).ready
     assert row.linked_prs == []
@@ -372,6 +457,7 @@ def test_retitle_detaches_pr_from_case_on_next_sync(case_sync, merged_at):
 
 
 def test_pr_that_changes_mid_sync_is_skipped_then_retried(case_sync, caplog):
+    assert case_files.sync_case_files(case_sync.db).ready
     case_sync.sources.append(issue(116))
     listed = pull("2026-11-30T10:00:00Z")
     changing = dict(listed, updated_at="2026-11-30T11:00:00Z")
@@ -388,7 +474,7 @@ def test_pr_that_changes_mid_sync_is_skipped_then_retried(case_sync, caplog):
 
     case_sync.inventory["AFX-115"] = [changing]
     assert (
-        case_files.load_case_readiness(case_sync.db).reason
+        case_files.load_case_readiness(case_sync.db).stale["AFX-115"]
         == "Merged PR #192 is not attached to AFX-115"
     )
     assert case_files.sync_case_files(case_sync.db).ready
@@ -456,7 +542,8 @@ def test_case_summary_accounting_persists_even_when_rejected(monkeypatch, reject
                 db.get(QACaseFile, source["id"]).summary_claimed
                 == "The paper runner stopped."
             )
-        decision = db.query(AgentDecision).one()
+        assert case_files.case_sync_completed(db) is not rejected
+        decision = db.query(AgentDecision).filter_by(action="case_summary").one()
         assert decision.action == "case_summary"
         assert decision.usd_cost == 0.02
 

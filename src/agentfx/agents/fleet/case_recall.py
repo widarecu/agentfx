@@ -14,7 +14,12 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import llm
-from agentfx.agents.fleet.case_files import CaseReadiness, extract_identifiers
+from agentfx.agents.fleet.case_files import (
+    CaseReadiness,
+    extract_identifiers,
+    record_qa_run_change,
+    timestamp,
+)
 from agentfx.agents.fleet.memory import DecisionRecord, record_decision
 from agentfx.api.core.config import settings
 from agentfx.api.models import AgentRole, QACaseFile
@@ -116,30 +121,65 @@ def select_cases(
     return tuple(c for c in cases if c.identifier in selected)
 
 
-def observe(
-    index: int, text: str, ids: list[str], snapshot: dict, *, target_file: str = ""
-) -> Observation:
+def first_evidence_time(*values: str | None) -> str | None:
+    for value in values:
+        if isinstance(value, str) and timestamp(value) is not None:
+            return value
+    return None
+
+
+def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
     inventory = {}
+    activity = snapshot.get("last_activity_at")
+    captured = snapshot.get("snapshot_at")
     for trade in snapshot.get("trades_recent", ()):
         if trade.get("id"):
             pnl = trade.get("pnl")
             inventory[trade["id"]] = FindingEvidence(
                 trade["id"],
-                trade.get("entry_time"),
+                first_evidence_time(
+                    trade.get("entry_time"),
+                    trade.get("created_at"),
+                    trade.get("exit_time"),
+                    activity,
+                    captured,
+                ),
                 pnl if isinstance(pnl, (float, int)) and math.isfinite(pnl) else None,
             )
     genome = snapshot.get("genome") or {}
     if genome.get("id"):
         inventory[genome["id"]] = FindingEvidence(
-            genome["id"], genome.get("validation_time")
+            genome["id"],
+            first_evidence_time(
+                genome.get("validation_time"),
+                genome.get("created_at"),
+                activity,
+                captured,
+            ),
         )
+    for record in snapshot.get("records", ()):
+        if record.get("id"):
+            inventory[record["id"]] = FindingEvidence(
+                record["id"],
+                first_evidence_time(
+                    record.get("ts"),
+                    record.get("created_at"),
+                    snapshot.get("window_end_utc"),
+                ),
+            )
+    return inventory
+
+
+def observe(
+    index: int, text: str, ids: list[str], snapshot: dict, *, target_file: str = ""
+) -> Observation:
+    inventory = snapshot_evidence(snapshot)
+    genome = snapshot.get("genome") or {}
     records = {
         record["id"]: record
         for record in snapshot.get("records", ())
         if record.get("id")
     }
-    for record_id, record in records.items():
-        inventory[record_id] = FindingEvidence(record_id, record.get("ts"))
     evidence = tuple(
         inventory[item] for item in dict.fromkeys(ids) if item in inventory
     )
@@ -187,7 +227,9 @@ def prepare_case_filer(
 ) -> tuple[CaseFiler, str]:
     by_index = {obs.index: obs for obs in observations}
 
-    def blocked(reason: str) -> tuple[CaseFiler, str]:
+    def blocked(
+        reason: str, *, case_identifier: str | None = None
+    ) -> tuple[CaseFiler, str]:
         def file_nothing(spec: FindingSpec, index: int) -> FilingResult:
             items = by_index[index].evidence
             pnls = [item.pnl for item in items if item.pnl is not None]
@@ -198,6 +240,7 @@ def prepare_case_filer(
                 evidence_items=items,
                 cost_pnl=sum(pnls) if pnls else None,
                 verdict="unverified",
+                case_identifier=case_identifier,
             )
 
         return file_nothing, reason
@@ -275,6 +318,9 @@ def prepare_case_filer(
         ids = tuple(dict.fromkeys(item.id for item in verdict.evidence_items))
         named = verdict.case_identifier
         related = set(verdict.related_case_identifiers)
+        if named in readiness.stale:
+            filer, _ = blocked(readiness.stale[named], case_identifier=named)
+            return filer(spec, index)
         if (
             (verdict.verdict == "new") != (named is None)
             or (named is not None and named not in known)
@@ -293,7 +339,11 @@ def prepare_case_filer(
             if named
             else created_by_fingerprint.get(spec.fingerprint),
             related=tuple(known[item] for item in sorted(related) if item != named),
+            stale_case_reasons=readiness.stale,
+            observed_evidence=by_index[index].evidence,
         )
+        if result.filed and result.issue_id:
+            record_qa_run_change(result.issue_id)
         if (
             result.filed
             and result.action in {"created", "skipped:relation_incomplete"}

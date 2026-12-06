@@ -46,8 +46,10 @@ from agentfx.agents.fleet.case_files import load_case_readiness
 from agentfx.agents.fleet.case_recall import (
     CaseFiler,
     Observation,
+    first_evidence_time,
     observe,
     prepare_case_filer,
+    snapshot_evidence,
 )
 from agentfx.agents.fleet.llm import (
     LLMCallResult,
@@ -428,6 +430,16 @@ def _run_has_meaningful_activity(
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _db_evidence_time(value: datetime | None) -> str | None:
+    if not isinstance(value, datetime):
+        return None
+    return (
+        (value if value.tzinfo else value.replace(tzinfo=UTC))
+        .astimezone(UTC)
+        .isoformat()
+    )
+
+
 def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     """Pull the data the LLM needs to reason about a paper run.
 
@@ -453,8 +465,9 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     trade_payload = [
         {
             "id": t.id,
-            "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
-            "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
+            "entry_time": _db_evidence_time(t.entry_timestamp),
+            "created_at": _db_evidence_time(getattr(t, "created_at", None)),
+            "exit_time": _db_evidence_time(t.exit_timestamp),
             "side": getattr(t, "side", None),
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,
             "exit_price": float(t.exit_price) if t.exit_price is not None else None,
@@ -473,7 +486,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     )
     equity_payload = [
         {
-            "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+            "timestamp": _db_evidence_time(e.timestamp),
             "balance": float(e.balance) if e.balance is not None else None,
             "unrealized_pnl": (
                 float(e.unrealized_pnl) if e.unrealized_pnl is not None else None
@@ -490,6 +503,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         if genome is not None:
             genome_payload = {
                 "id": genome.id,
+                "created_at": _db_evidence_time(getattr(genome, "created_at", None)),
                 "fitness": (
                     float(genome.fitness) if genome.fitness is not None else None
                 ),
@@ -506,9 +520,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
                 (f.created_at for f in folds if f.created_at is not None),
                 default=None,
             )
-            genome_payload["validation_time"] = (
-                validation_time.isoformat() if validation_time else None
-            )
+            genome_payload["validation_time"] = _db_evidence_time(validation_time)
             folds_payload = [
                 {
                     "fold_index": getattr(f, "fold_index", None),
@@ -535,12 +547,23 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         created_at_aware = created_at.replace(tzinfo=UTC)
     else:
         created_at_aware = created_at
+    captured_at = datetime.now(UTC)
     run_age_hours = (
-        (datetime.now(UTC) - created_at_aware).total_seconds() / 3600.0
+        (captured_at - created_at_aware).total_seconds() / 3600.0
         if created_at_aware is not None
         else None
     )
 
+    activity_times = [
+        _db_evidence_time(created_at_aware),
+        _db_evidence_time(getattr(run, "updated_at", None)),
+        *(
+            t[key]
+            for t in trade_payload
+            for key in ("entry_time", "created_at", "exit_time")
+        ),
+        *(e["timestamp"] for e in equity_payload),
+    ]
     return {
         "run_id": run_id,
         "run_status": run.status.value if run.status else None,
@@ -548,6 +571,8 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         "pair": getattr(run, "pair", None),
         "granularity": getattr(run, "granularity", None),
         "created_at": created_at_aware.isoformat() if created_at_aware else None,
+        "last_activity_at": max((ts for ts in activity_times if ts), default=None),
+        "snapshot_at": captured_at.isoformat(),
         "run_age_hours": round(run_age_hours, 1) if run_age_hours is not None else None,
         "stop_reason": getattr(run, "stop_reason", None),
         "initial_balance": (
@@ -1006,12 +1031,10 @@ def _filing_decisions(results: list[Any]) -> list[dict[str, Any]]:
 
 
 def _cited_evidence(
-    ids: Sequence[str], evidence_index: dict[str, str | None]
+    ids: Sequence[str], evidence_index: dict[str, FindingEvidence]
 ) -> tuple[FindingEvidence, ...]:
     return tuple(
-        FindingEvidence(id=item, observed_at=evidence_index[item])
-        for item in dict.fromkeys(ids)
-        if item in evidence_index
+        evidence_index[item] for item in dict.fromkeys(ids) if item in evidence_index
     )
 
 
@@ -1064,12 +1087,7 @@ def _file_work_orders_to_linear(
     snapshot = snapshot or {}
     trades = snapshot.get("trades_recent", ())
     legacy_citations = _legacy_trade_citations(run_id, trades)
-    evidence_index = {
-        trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
-    }
-    genome = snapshot.get("genome") or {}
-    if genome.get("id"):
-        evidence_index[genome["id"]] = genome.get("validation_time")
+    evidence_index = snapshot_evidence(snapshot)
 
     results: list[FilingResult] = []
     for index, wo in enumerate(report.work_orders):
@@ -1344,13 +1362,17 @@ def _snapshot_logs(*, hours_back: int = 24) -> dict[str, Any]:
     """Pull the recent log window into a prompt-shaped dict."""
     buffer = get_global_buffer()
     records = buffer.snapshot_recent(minutes=hours_back * 60, limit=200)
+    window_end = datetime.now(UTC).isoformat()
     payload = [r.to_prompt_dict() for r in records]
     for entry in payload:
         key = json.dumps(entry, sort_keys=True).encode()
         entry["id"] = "log_" + hashlib.sha256(key).hexdigest()
+        entry["ts"] = first_evidence_time(
+            entry.get("ts"), entry.get("created_at"), window_end
+        )
     return {
         "window_hours": hours_back,
-        "window_end_utc": datetime.now(UTC).isoformat(),
+        "window_end_utc": window_end,
         "record_count": len(records),
         "records": payload,
     }
@@ -1699,11 +1721,7 @@ def _file_tech_anomalies_to_linear(
 
     anomalies = report.anomalies
     results: list[FilingResult | None] = [None] * len(anomalies)
-    evidence_index = {
-        record["id"]: record.get("ts")
-        for record in snapshot.get("records", ())
-        if record.get("id")
-    }
+    evidence_index = snapshot_evidence(snapshot)
     citations = [
         _cited_evidence(anomaly.evidence_ids, evidence_index) for anomaly in anomalies
     ]

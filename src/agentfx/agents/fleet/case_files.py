@@ -6,8 +6,10 @@ import json
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import cache
 from hashlib import sha256
@@ -28,6 +30,10 @@ from agentfx.integrations.delivery_reconcile import DEFAULT_WILSON_USER_ID
 logger = logging.getLogger(__name__)
 
 _CASE_SUMMARY_BUDGET_FRACTION = 0.5
+_CASE_SYNC_COMPLETE = "case_sync_complete"
+_qa_run_changes: ContextVar[set[str] | None] = ContextVar(
+    "qa_run_changes", default=None
+)
 _TICKET = re.compile(r"\bAFX-\d+\b", re.IGNORECASE)
 _FUNCTION = re.compile(r"\b(?:def|function|fn)\s+([A-Za-z_]\w*)\s*\(")
 _PATTERNS = {
@@ -57,10 +63,25 @@ class CaseSummary(BaseModel):
 class CaseReadiness:
     cases: tuple[QACaseFile, ...] = ()
     reason: str = ""
+    stale: dict[str, str] = field(default_factory=dict)
 
     @property
     def ready(self) -> bool:
         return not self.reason
+
+
+@contextmanager
+def track_qa_run_changes() -> Iterator[None]:
+    token = _qa_run_changes.set(set())
+    try:
+        yield
+    finally:
+        _qa_run_changes.reset(token)
+
+
+def record_qa_run_change(issue_id: str) -> None:
+    if (changes := _qa_run_changes.get()) is not None:
+        changes.add(issue_id)
 
 
 class CaseUnavailable(RuntimeError):
@@ -162,8 +183,11 @@ def _pull_details(gh: GitHub, pull: dict) -> dict:
 
 def _related(details: dict[str, list[dict]]) -> tuple[list[dict], dict | None]:
     related, duplicate = [], None
-    for field, key in (("relations", "relatedIssue"), ("inverseRelations", "issue")):
-        for relation in details[field]:
+    for connection, key in (
+        ("relations", "relatedIssue"),
+        ("inverseRelations", "issue"),
+    ):
+        for relation in details[connection]:
             issue = relation[key]
             item = {
                 "relation_type": relation["type"],
@@ -443,29 +467,36 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
                     case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + cost_pnl
 
 
-def check_completeness(
+def _stale_cases(
     cases: list[QACaseFile],
     issues: list[dict],
     pulls: dict[str, list[dict]],
     *,
     skipped_pulls: set[int] | None = None,
     pull_metadata: Callable[[int], dict] | None = None,
-) -> None:
+    qa_run_changes: set[str] | None = None,
+) -> dict[str, str]:
+    stale: dict[str, str] = {}
     by_id = {case.issue_id: case for case in cases}
     issue_ids = {issue["identifier"]: issue["id"] for issue in issues}
     skipped_pulls = skipped_pulls or set()
+    qa_run_changes = qa_run_changes or set()
     for issue in issues:
+        identifier = issue["identifier"]
         case = by_id.get(issue["id"])
-        if case is None or case.linear_updated_at != _updated_at(issue):
-            raise CaseUnavailable(
-                f"Linear ticket {issue['identifier']} has no current case file"
-            )
-        listed_numbers = {pr["number"] for pr in pulls.get(case.identifier, ())}
+        if issue["id"] not in qa_run_changes and (
+            case is None or case.linear_updated_at != timestamp(issue.get("updatedAt"))
+        ):
+            stale[identifier] = f"Linear ticket {identifier} has no current case file"
+        if case is None:
+            continue
+        listed_numbers = {pr["number"] for pr in pulls.get(identifier, ())}
         for pr in case.linked_prs:
             number = pr["number"]
             if number not in listed_numbers and number not in skipped_pulls:
-                raise CaseUnavailable(
-                    f"PR #{number} no longer names {case.identifier} but is still attached"
+                stale.setdefault(
+                    identifier,
+                    f"PR #{number} no longer names {identifier} but is still attached",
                 )
     for identifier, prs in pulls.items():
         if identifier not in issue_ids:
@@ -477,9 +508,10 @@ def check_completeness(
                         identifier,
                     )
             continue
-        attached = {
-            _pull_signature(pr) for pr in by_id[issue_ids[identifier]].linked_prs
-        }
+        if identifier in stale:
+            continue
+        case = by_id.get(issue_ids[identifier])
+        attached = {_pull_signature(pr) for pr in case.linked_prs} if case else set()
         for pr in prs:
             if (
                 pr.get("merged_at")
@@ -494,9 +526,39 @@ def check_completeness(
                         pr["number"],
                     )
                     continue
-                raise CaseUnavailable(
+                stale[identifier] = (
                     f"Merged PR #{pr['number']} is not attached to {identifier}"
                 )
+                break
+    return stale
+
+
+def check_completeness(
+    cases: list[QACaseFile],
+    issues: list[dict],
+    pulls: dict[str, list[dict]],
+    *,
+    skipped_pulls: set[int] | None = None,
+) -> None:
+    stale = _stale_cases(cases, issues, pulls, skipped_pulls=skipped_pulls)
+    if stale:
+        raise CaseUnavailable(next(iter(stale.values())))
+
+
+def _case_sync_key() -> str:
+    return f"qa_case_sync_complete_{settings.AGENT_LINEAR_TEAM_KEY}"
+
+
+def case_sync_completed(db: Session) -> bool:
+    return (
+        db.query(AgentDecision.id)
+        .filter(
+            AgentDecision.agent_role == AgentRole.QA.value,
+            AgentDecision.action == _CASE_SYNC_COMPLETE,
+            AgentDecision.decision_key == _case_sync_key(),
+        )
+        .first()
+    ) is not None
 
 
 def _inventory() -> tuple[requests.Session, list[dict], GitHub, dict[str, list[dict]]]:
@@ -523,8 +585,21 @@ def load_case_readiness(db: Session) -> CaseReadiness:
     try:
         _, issues, gh, pulls = _inventory()
         cases = db.query(QACaseFile).order_by(QACaseFile.identifier).all()
-        check_completeness(cases, issues, pulls, pull_metadata=gh.pull)
-        return CaseReadiness(cases=tuple(cases))
+        stale = _stale_cases(
+            cases,
+            issues,
+            pulls,
+            pull_metadata=gh.pull,
+            qa_run_changes=_qa_run_changes.get(),
+        )
+        if not cases or not case_sync_completed(db):
+            return CaseReadiness(
+                reason=next(
+                    iter(stale.values()),
+                    "QA case files have never completed an initial sync.",
+                )
+            )
+        return CaseReadiness(cases=tuple(cases), stale=stale)
     except CaseUnavailable as exc:
         return CaseReadiness(reason=str(exc))
     except Exception as exc:
@@ -543,8 +618,10 @@ def sync_case_files(
     now = now or datetime.now(UTC)
     if not settings.AGENT_LINEAR_ENABLED:
         return CaseReadiness(reason="Linear filing is disabled by configuration.")
+    total = built = 0
     try:
         client, issues, gh, pulls = _inventory()
+        total = len(issues)
 
         @cache
         def qa_author_id() -> str | None:
@@ -563,16 +640,20 @@ def sync_case_files(
         rebuilt = 0
         deferred = False
         started = monotonic()
+        pending = []
         for issue in issues:
             row = by_id.get(issue["id"])
             inventory = pulls.get(issue["identifier"], [])
             cached = {_pull_signature(pr): pr for pr in row.linked_prs} if row else {}
             if (
                 row
-                and row.linear_updated_at == _updated_at(issue)
+                and row.linear_updated_at == timestamp(issue.get("updatedAt"))
                 and set(cached) == {_pull_signature(pr) for pr in inventory}
             ):
-                continue
+                built += 1
+            else:
+                pending.append((issue, row, inventory, cached))
+        for issue, row, inventory, cached in pending:
             if rebuilt >= max_rebuild or (
                 rebuilt
                 and rebuild_seconds is not None
@@ -614,6 +695,8 @@ def sync_case_files(
             db.add(row)
             db.commit()
             rebuilt += 1
+            if all(pr["number"] not in skipped_pulls for pr in inventory):
+                built += 1
             if issue["id"] not in by_id:
                 cases.append(row)
         try:
@@ -623,6 +706,15 @@ def sync_case_files(
                 raise
             return CaseReadiness(reason=str(exc))
         _refresh_sightings(db, cases)
+        if not deferred and not skipped_pulls and not case_sync_completed(db):
+            record_decision(
+                db,
+                DecisionRecord(
+                    agent_role=AgentRole.QA,
+                    action=_CASE_SYNC_COMPLETE,
+                    decision_key=_case_sync_key(),
+                ),
+            )
         db.commit()
         return CaseReadiness(
             cases=tuple(sorted(cases, key=lambda case: case.identifier))
@@ -635,3 +727,6 @@ def sync_case_files(
             if isinstance(exc, CaseUnavailable)
             else f"Cannot synchronize QA case files: {exc}"
         )
+    finally:
+        if total:
+            logger.info("qa_case_sync: built %d of %d", built, total)

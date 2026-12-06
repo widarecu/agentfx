@@ -545,10 +545,12 @@ class TestEvidenceGates:
     @pytest.mark.parametrize(
         "type_,name,timestamp,expected",
         [
-            ("completed", "Done", None, "skipped:explained"),
+            ("completed", "Done", None, "skipped:undated_evidence"),
+            ("completed", "Done", "invalid", "skipped:undated_evidence"),
             ("completed", "Done", "2026-11-20T00:00:00Z", "skipped:explained"),
             ("completed", "Done", "2026-11-28T06:41:39Z", "skipped:explained"),
             ("canceled", "Canceled", "2026-11-30T00:00:00Z", "skipped:declined"),
+            ("canceled", "Canceled", None, "skipped:declined"),
         ],
     )
     def test_reviewed_closed_case_only_logs_verified_evidence(
@@ -566,11 +568,64 @@ class TestEvidenceGates:
         result = linear_client.file_case_finding(
             _spec(evidence_items=(evidence,)), case=case
         )
-        assert (result.action, result.verdict) == (expected, "explained")
+        verdict = (
+            "undated_evidence"
+            if expected == "skipped:undated_evidence"
+            else "explained"
+        )
+        assert (result.action, result.verdict) == (expected, verdict)
         assert result.case_identifier == result.canonical_case_identifier == "AFX-115"
         assert result.evidence_items == (evidence,)
         assert result.cost_pnl == -3.25
         assert linear.writes == []
+
+    def test_recurrence_uses_new_observed_evidence_omitted_by_model(
+        self, linear, monkeypatch
+    ):
+        from agentfx.agents.fleet import case_recall
+        from agentfx.agents.fleet.case_files import CaseReadiness
+        from agentfx.api.models import QACaseFile
+
+        old = linear_client.FindingEvidence("trade_old", "2026-11-20T00:00:00Z")
+        new = linear_client.FindingEvidence("trade_new", "2026-11-30T00:00:00Z")
+        linear.issues["AFX-115"] = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-28T00:00:00Z"
+        )
+        batch = case_recall.VerdictBatch(
+            verdicts=[
+                case_recall.ObservationVerdict(
+                    observation_index=0,
+                    verdict="explained",
+                    case_identifier="AFX-115",
+                    related_case_identifiers=[],
+                    evidence_items=[
+                        case_recall.EvidenceCitation(
+                            id=old.id, timestamp=old.observed_at, pnl=None
+                        )
+                    ],
+                )
+            ]
+        )
+        monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+        monkeypatch.setattr(
+            case_recall.llm,
+            "structured_call",
+            lambda **_: SimpleNamespace(output=batch),
+        )
+        monkeypatch.setattr(case_recall, "_record_call", MagicMock())
+        case = QACaseFile(issue_id="AFX-115", identifier="AFX-115")
+        observation = case_recall.Observation(0, "The same issue", (old, new), {})
+        filer, reason = case_recall.prepare_case_filer(
+            MagicMock(), CaseReadiness((case,)), [observation], key="qa"
+        )
+        assert not reason
+        result = filer(_spec(evidence="trade_old"), 0)
+        assert (result.action, result.verdict) == ("created", "came_back")
+        assert result.evidence_items == (old, new)
+        assert linear.relations[result.issue_id] == {"AFX-115"}
+        body = linear.writes[0][1]["description"]
+        assert "trade_new" in body
+        assert "trade_old" not in body
 
     @pytest.mark.parametrize(
         "state,name,observed,cited,action,verdict",

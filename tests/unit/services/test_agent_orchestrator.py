@@ -15,12 +15,13 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from threading import Event, get_ident
+from threading import Event, current_thread, get_ident
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agentfx.agents.fleet import (
+    case_files,
     pe_workspace,
     platform_engineer,
     portfolio_manager,
@@ -38,10 +39,14 @@ async def test_case_rebuild_is_dispatched_before_the_qa_report_tick(monkeypatch)
     async def dispatch(tick):
         dispatched.append(tick)
 
+    async def sync():
+        dispatched.append(agent_orchestrator._qa_case_sync_tick)
+
     async def stop_after_iteration(_seconds):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(agent_orchestrator, "_run_fleet_tick", dispatch)
+    monkeypatch.setattr(agent_orchestrator, "_run_qa_case_sync_tick", sync)
     monkeypatch.setattr(agent_orchestrator.asyncio, "sleep", stop_after_iteration)
     with pytest.raises(asyncio.CancelledError):
         await agent_orchestrator._qa_scan_loop()
@@ -49,6 +54,26 @@ async def test_case_rebuild_is_dispatched_before_the_qa_report_tick(monkeypatch)
         agent_orchestrator._qa_case_sync_tick,
         agent_orchestrator._qa_scan_tick,
     ]
+
+
+@pytest.mark.parametrize(
+    ("completed", "expected"),
+    [
+        (False, {"rebuild_seconds": 300, "max_rebuild": 100}),
+        (True, {"rebuild_seconds": 30}),
+    ],
+)
+def test_qa_case_sync_uses_longer_cold_start_window(monkeypatch, completed, expected):
+    session = MagicMock()
+    db = session.return_value.__enter__.return_value
+    monkeypatch.setattr(agent_orchestrator, "SessionLocal", session)
+    monkeypatch.setattr(agent_orchestrator.settings, "AGENT_LINEAR_ENABLED", True)
+    monkeypatch.setattr(agent_orchestrator, "is_within_daily_budget", lambda _: True)
+    monkeypatch.setattr(case_files, "case_sync_completed", lambda _: completed)
+    sync = MagicMock()
+    monkeypatch.setattr(case_files, "sync_case_files", sync)
+    agent_orchestrator._qa_case_sync_tick()
+    sync.assert_called_once_with(db, **expected)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -192,6 +217,50 @@ class TestLifespanGating:
                 "fleet_pe_workspace_poll",
             }
             await agent_orchestrator.shutdown_lifespan_tasks()
+
+    @pytest.mark.asyncio
+    async def test_case_sync_worker_does_not_block_fleet_ticks(self, monkeypatch):
+        loop = asyncio.get_running_loop()
+        started = loop.create_future()
+        release = Event()
+        fleet_threads = []
+
+        async def idle():
+            return None
+
+        def sync():
+            loop.call_soon_threadsafe(started.set_result, current_thread().name)
+            release.wait(timeout=5)
+
+        monkeypatch.setattr(agent_orchestrator.settings, "AGENT_FLEET_ENABLED", True)
+        for name in (
+            "_pm_daily_loop",
+            "_evolution_filler_loop",
+            "_pe_scan_loop",
+            "_qa_scan_loop",
+            "_pe_workspace_poll_loop",
+        ):
+            monkeypatch.setattr(agent_orchestrator, name, idle)
+        monkeypatch.setattr(agent_orchestrator, "_qa_case_sync_tick", sync)
+        agent_orchestrator.register_lifespan_tasks()
+        sync_task = asyncio.create_task(agent_orchestrator._run_qa_case_sync_tick())
+        try:
+            assert (await asyncio.wait_for(started, timeout=2)).startswith(
+                "qa-case-sync"
+            )
+            await asyncio.wait_for(
+                agent_orchestrator._run_fleet_tick(
+                    lambda: fleet_threads.append(current_thread().name)
+                ),
+                timeout=2,
+            )
+            assert fleet_threads[0].startswith("fleet")
+            assert not sync_task.done()
+        finally:
+            release.set()
+            await sync_task
+            await agent_orchestrator.shutdown_lifespan_tasks()
+        assert agent_orchestrator._qa_case_sync_executor is None
 
 
 @pytest.mark.parametrize(
