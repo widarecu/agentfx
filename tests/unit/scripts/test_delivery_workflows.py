@@ -13,6 +13,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -423,7 +424,7 @@ class TestPrPolicyWorkflow:
         assert "needs.policy.outputs.eligible == 'true'" in job["if"]
         assert "needs.policy.outputs.disable != ''" in job["if"]
         assert job["environment"] == "fleet-bot"
-        assert job["permissions"] == {}
+        assert job["permissions"] == {"contents": "read"}
         assert any("create-github-app-token" in s.get("uses", "") for s in job["steps"])
         assert "gh pr merge" in _runs(job) and "--auto" in _runs(job)
         merge = job["steps"][-1]
@@ -433,6 +434,19 @@ class TestPrPolicyWorkflow:
         assert 'for i in "${!prs[@]}"' in merge["run"]
         assert "--disable-auto" in merge["run"]
         assert merge["env"]["HEAD_SHA"] == "${{ needs.policy.outputs.sha }}"
+
+    def test_rechecks_migration_branches_in_merge_loop_without_deferring(self, policy):
+        merge = policy["jobs"]["auto-merge"]["steps"][-1]
+        assert (
+            merge["env"]["MIGRATION_PRS"] == "${{ needs.policy.outputs.migration_prs }}"
+        )
+        run = merge["run"]
+        loop = run.index('for i in "${!prs[@]}"')
+        guard = run.index('--migration-head "${shas[$i]}"')
+        no_auto = run.index("flags=()")
+        squash = run.index('--squash "${flags[@]}"')
+        assert loop < guard < no_auto < squash
+        assert "continue" in run[guard:no_auto]
 
     def test_ci_workflow_name_matches_trigger(self):
         assert _load("ci.yml")["name"] == "CI"
@@ -497,7 +511,7 @@ def test_every_push_to_main_runs_including_docs_only():
 def test_manual_dispatch_accepts_a_sha():
     sha = _deploy_triggers()["workflow_dispatch"]["inputs"]["sha"]
     assert sha["required"] is False
-    plan = _deploy_jobs()["plan"]["steps"][-1]
+    plan = next(s for s in _deploy_jobs()["plan"]["steps"] if s.get("id") == "plan")
     assert plan["env"]["TARGET_SHA"] == "${{ inputs.sha || github.sha }}"
     assert '"$TARGET_SHA"' in plan["run"]  # never interpolated into the script
 
@@ -515,6 +529,66 @@ def test_plan_compares_with_the_tag_using_full_history():
     assert {"sha", "backend", "frontend", "kind", "base_sha", "stale"} <= set(
         plan["outputs"]
     )
+
+
+@pytest.mark.parametrize(
+    ("heads", "exit_code", "message"),
+    [
+        ((), 1, "no migration heads"),
+        (("first",), 0, "One migration head: first"),
+        (("first", "second"), 1, "two migration heads (first, second)"),
+    ],
+)
+def test_deploy_checks_migration_heads_of_the_planned_sha(
+    git_repo, tmp_path, heads, exit_code, message
+):
+    jobs = _deploy_jobs()
+    for deploy in ("deploy-backend", "deploy-frontend"):
+        assert "plan" in jobs[deploy]["needs"]
+    steps = jobs["plan"]["steps"]
+    check = next(
+        s for s in steps if s.get("name") == "Check target has a single migration head"
+    )
+    assert check["env"]["TARGET_SHA"] == "${{ steps.plan.outputs.sha }}"
+    assert "continue-on-error" not in check
+    assert check["if"] == (
+        "steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'"
+    )
+
+    (tmp_path / "alembic.ini").write_text("[alembic]\nscript_location = migrations\n")
+    versions = tmp_path / "migrations" / "versions"
+    versions.mkdir(parents=True)
+    (versions / ".gitkeep").touch()
+    for head in heads:
+        (versions / f"{head}.py").write_text(
+            f"revision = {head!r}\ndown_revision = None\n"
+        )
+    git_repo("add", "alembic.ini", "migrations")
+    git_repo("commit", "-m", f"Deploy target with {len(heads)} heads")
+    target = git_repo("rev-parse", "HEAD")
+
+    # A manual retry must use the target, even when the workflow checkout is fixed.
+    parent = heads if len(heads) > 1 else next(iter(heads), None)
+    (versions / "fixed.py").write_text(
+        f"revision = 'fixed'\ndown_revision = {parent!r}\n"
+    )
+    git_repo("add", "migrations")
+    git_repo("commit", "-m", "Current checkout has one head")
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", check["run"]],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+            "GITHUB_WORKSPACE": str(_WORKFLOWS.parents[1]),
+            "RUNNER_TEMP": str(tmp_path),
+            "TARGET_SHA": target,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == exit_code, result.stderr
+    assert message in result.stdout
 
 
 def test_components_deploy_only_when_needed_and_independently():

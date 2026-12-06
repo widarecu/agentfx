@@ -81,6 +81,7 @@ jobs:
       pr: ${{ steps.check.outputs.pr }}
       sha: ${{ steps.check.outputs.sha }}
       disable: ${{ steps.check.outputs.disable }}
+      migration_prs: ${{ steps.check.outputs.migration_prs }}
     steps:
       # A schedule event has no repository payload, so the ref is empty and
       # checkout uses that event's own ref: the default branch.
@@ -95,7 +96,7 @@ jobs:
 
       # Exit 1 (policy failed) is reported through the `pr-policy` status,
       # so the job stays green; exit 2 (GitHub/Linear unreachable) fails it.
-      - name: Check ticket, Money-path approval, and pipeline review
+      - name: Check ticket, approvals, and migration branch freshness
         id: check
         env:
           PR_POLICY_REVIEWER: ${{ vars.PR_POLICY_REVIEWER }}
@@ -126,8 +127,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: fleet-bot
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        if: needs.policy.outputs.migration_prs != ''
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
       # An App token, not GITHUB_TOKEN, so the merge to `main` triggers the
       # push workflows (deploy) that GITHUB_TOKEN merges would not start.
       - name: Mint fleet-bot token
@@ -145,6 +153,7 @@ jobs:
           PR_NUMBER: ${{ needs.policy.outputs.pr }}
           HEAD_SHA: ${{ needs.policy.outputs.sha }}
           DISABLE: ${{ needs.policy.outputs.disable }}
+          MIGRATION_PRS: ${{ needs.policy.outputs.migration_prs }}
           REPO: ${{ github.repository }}
         run: |
           for n in $DISABLE; do
@@ -157,7 +166,17 @@ jobs:
           read -ra shas <<< "$HEAD_SHA"
           rc=0
           for i in "${!prs[@]}"; do
-            gh pr merge "${prs[$i]}" --repo "$REPO" --squash --auto \
+            flags=(--auto)
+            if [[ " $MIGRATION_PRS " == *" ${prs[$i]} "* ]]; then
+              # Recheck after any earlier merge in this batch. Merge now or
+              # fail; don't let GitHub queue a migration merge on this result.
+              python3 scripts/pr_policy.py --repo "$REPO" --migration-head "${shas[$i]}" || {
+                rc=1
+                continue
+              }
+              flags=()
+            fi
+            gh pr merge "${prs[$i]}" --repo "$REPO" --squash "${flags[@]}" \
               --match-head-commit "${shas[$i]}" || rc=1
           done
           exit "$rc"

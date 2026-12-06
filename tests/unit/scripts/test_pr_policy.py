@@ -47,6 +47,7 @@ class FakeGitHub:
         self.calls: list[tuple[str, str]] = []
         self.fail_on: str | None = None
         self.ci: dict[str, str] = {}
+        self.comparisons: dict[str, dict] = {}
         # Timestamps for reviews and statuses; tests move it forward.
         self.now = "2026-11-25T12:37:48Z"
         self.main_at = "2026-11-25T09:00:00Z"  # `main`'s latest commit
@@ -130,6 +131,8 @@ class FakeGitHub:
                 body = {**body, "mergeable": None, "mergeable_state": "unknown"}
         elif path == "/branches/main":
             body = {"commit": {"commit": {"committer": {"date": self.main_at}}}}
+        elif m := re.fullmatch(r"/compare/main\.\.\.([^/]+)\?per_page=1", path):
+            body = self.comparisons.get(m[1], {"status": "ahead", "behind_by": 0})
         elif m := re.fullmatch(r"/commits/([^/]+)/status\?per_page=100", path):
             latest = [b for sha, b in reversed(self.statuses) if sha == m[1]][:1]
             body = {"statuses": latest}
@@ -858,6 +861,99 @@ class TestMergeTiming:
         lin.issues["AFX-1"].state = "Blocked"
         _run(gh, lin, "--pr", "7")
         assert not any("check-runs" in path for _, path in gh.calls)
+
+
+class TestMigrationBranches:
+    @pytest.fixture(autouse=True)
+    def _ticket(self, gh, lin):
+        lin.add("AFX-1", "In Progress")
+        gh.add_pr(mergeable=True, mergeable_state="clean")
+
+    def test_main_moves_after_ci_and_second_migration_cannot_merge(
+        self, gh, lin, tmp_path
+    ):
+        first = "first-migration-head"
+        lin.add("AFX-2", "In Progress")
+        gh.add_pr(8, head={"sha": first, "ref": "agent/AFX-2-first"})
+        for number in (7, 8):
+            gh.set_files(number, [{"filename": f"migrations/versions/{number}.py"}])
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--head-sha", first, output=out) == pp.EXIT_OK
+        assert _outputs(out)["migration_prs"] == "8"
+
+        gh.pulls[8]["state"] = "closed"
+        gh.comparisons[HEAD] = {"status": "diverged", "behind_by": 1}
+        gh.pulls[7]["auto_merge"] = {"merge_method": "squash"}
+        assert _run(gh, lin, "--head-sha", HEAD, output=out) == pp.EXIT_FAILED
+        assert gh.last["state"] == "failure"
+        assert "behind main: merge main" in gh.last["description"]
+        assert _outputs(out)["eligible"] == "false"
+        assert _outputs(out)["disable"] == "7"
+
+        updated = "second-with-main"
+        gh.pulls[7]["head"]["sha"] = updated
+        gh.ci[updated] = "failure"  # CI sees both migrations on the same parent.
+        assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_OK
+        assert _outputs(out)["eligible"] == "false"
+
+    @pytest.mark.parametrize(
+        "file",
+        [
+            {"status": "removed", "filename": "migrations/versions/old.py"},
+            {
+                "status": "renamed",
+                "filename": "notes/old.py",
+                "previous_filename": "migrations/versions/old.py",
+            },
+        ],
+    )
+    def test_removing_or_renaming_a_migration_needs_current_main(self, gh, lin, file):
+        gh.set_files(7, [file])
+        gh.comparisons[HEAD] = {"status": "behind", "behind_by": 1}
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "behind main" in gh.last["description"]
+
+    def test_unrelated_branch_can_auto_merge_without_comparing_ancestry(
+        self, gh, lin, tmp_path
+    ):
+        gh.set_files(7, [{"filename": "tests/migrations/example.py"}])
+        gh.comparisons[HEAD] = {"status": "diverged", "behind_by": 1}
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_OK
+        assert _outputs(out)["eligible"] == "true"
+        assert not any("/compare/" in path for _, path in gh.calls)
+
+    def test_incomplete_file_list_cannot_prove_an_exemption(self, gh, lin):
+        gh.pulls[7]["changed_files"] = 1
+        gh.comparisons[HEAD] = {"status": "behind", "behind_by": 1}
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert "behind main" in gh.last["description"]
+
+    @pytest.mark.parametrize("api_failure", [False, True])
+    def test_unknown_migration_ancestry_disables_auto_merge(
+        self, gh, lin, tmp_path, api_failure
+    ):
+        gh.set_files(7, [{"filename": "migrations/env.py"}])
+        gh.pulls[7]["auto_merge"] = {"merge_method": "squash"}
+        gh.comparisons[HEAD] = {"status": "ahead"}
+        if api_failure:
+            gh.fail_on = "/compare/"
+        out = tmp_path / "out"
+        assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_ERROR
+        assert gh.last["state"] == "error"
+        assert _outputs(out)["eligible"] == "false"
+        assert _outputs(out)["disable"] == "7"
+
+    def test_sweep_and_last_minute_guard_recheck_when_main_moves(self, gh, lin):
+        gh.set_files(7, [{"filename": "migrations/versions/new.py"}])
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+        assert _run(gh, lin, "--migration-head", HEAD) == pp.EXIT_OK
+        gh.main_at = "2026-11-25T12:38:00Z"
+        gh.now = "2026-11-25T12:39:00Z"
+        gh.comparisons[HEAD] = {"status": "diverged", "behind_by": 1}
+        assert _run(gh, lin, "--migration-head", HEAD) == pp.EXIT_FAILED
+        assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
+        assert "merge main" in gh.last["description"]
 
 
 class TestSharedHead:

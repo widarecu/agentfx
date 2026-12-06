@@ -11,6 +11,7 @@ tag, the record of the last commit fully running on staging:
 * `guard`   — refuse to deploy a commit older than what staging already runs
   (the tag, and the SHA the live component reports), so a stale "Re-run
   failed jobs" or manual retry cannot regress staging.
+* `migration-heads` — require exactly one Alembic head in the target checkout.
 * `verify`  — backend `/health` and the frontend's `/source-sha.txt` must
   report the target SHA when the component was deployed, or a SHA with the
   same component source when it was not; the frontend URL must also serve.
@@ -21,7 +22,8 @@ tag, the record of the last commit fully running on staging:
 * `ticket-outcomes` — map the summary outcomes to the component outcomes
   `afx deploy-sync run` takes (AFX-122).
 
-Stdlib only, plus `git` and `gh` (`gh api`, authenticated by `GH_TOKEN`):
+Stdlib plus `git` and `gh` (`gh api`, authenticated by `GH_TOKEN`);
+only `migration-heads` also needs Alembic.
 
     python3 scripts/deploy_staging.py plan --sha <sha>
 """
@@ -765,6 +767,25 @@ def _append(path: str | None, text: str) -> None:
             fh.write(text)
 
 
+def check_migration_heads() -> int:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    heads = sorted(ScriptDirectory.from_config(Config("alembic.ini")).get_heads())
+    if len(heads) == 1:
+        print(f"One migration head: {heads[0]}.")
+        return 0
+    if not heads:
+        print("::error::Not deploying: no migration heads. Exactly one is required.")
+    else:
+        count = "two" if len(heads) == 2 else str(len(heads))
+        print(
+            f"::error::Not deploying: {count} migration heads ({', '.join(heads)}). "
+            "Add a merge migration so there is exactly one head."
+        )
+    return 1
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -780,6 +801,8 @@ def main(
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--sha", required=True)
     p_plan.add_argument("--main-ref", default="origin/main")
+
+    sub.add_parser("migration-heads")
 
     p_guard = sub.add_parser("guard")
     p_guard.add_argument("--sha", required=True)
@@ -825,6 +848,8 @@ def main(
         p_tick.add_argument(f"--{name}", default="")
 
     args = parser.parse_args(argv)
+    if args.command == "migration-heads":
+        return check_migration_heads()
     if args.command == "ticket-outcomes":
         result = ticket_outcomes(args.outcome, args.backend, args.frontend, args.verify)
         write_outputs(result)
