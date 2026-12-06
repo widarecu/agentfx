@@ -15,6 +15,7 @@ from starlette.responses import Response
 from .core.config import settings
 from .routers import (
     auth,
+    evidence,
     evolution,
     market_data,
     optimization,
@@ -228,6 +229,7 @@ app.add_middleware(CORSPreflightMiddleware)
 
 # Include routers
 app.include_router(auth.router, prefix=settings.API_V1_STR)
+app.include_router(evidence.router, prefix=settings.API_V1_STR)
 app.include_router(market_data.router, prefix=settings.API_V1_STR, tags=["market-data"])
 app.include_router(runs.router, prefix=f"{settings.API_V1_STR}/runs", tags=["runs"])
 app.include_router(

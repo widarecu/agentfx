@@ -1,7 +1,7 @@
 import os
 from typing import Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agentfx.core.deflated_sharpe import DEFAULT_DSR_THRESHOLD
@@ -87,6 +87,14 @@ class Settings(BaseSettings):
         default=60,  # 1 hour - use refresh tokens for longer sessions
         env="ACCESS_TOKEN_EXPIRE_MINUTES",
         description="JWT token expiration time in minutes",
+    )
+
+    EVIDENCE_KEY_PE: SecretStr = Field(default=SecretStr(""), env="EVIDENCE_KEY_PE")
+    EVIDENCE_KEY_DEVIN: SecretStr = Field(
+        default=SecretStr(""), env="EVIDENCE_KEY_DEVIN"
+    )
+    EVIDENCE_KEY_CLAUDE_LAPTOP: SecretStr = Field(
+        default=SecretStr(""), env="EVIDENCE_KEY_CLAUDE_LAPTOP"
     )
 
     @field_validator("DEBUG", "TESTING", mode="before")

@@ -54,7 +54,7 @@ The backend's own setting for each key is empty by default, and an empty setting
 
 The service address is not a secret. The command defaults to the staging backend URL and reads `AFX_EVIDENCE_URL` if set, so no address has to be configured by hand.
 
-To check during build ticket 2: the hosted PE session can reach the staging backend over the network. If the Managed Agents environment blocks it, the PE falls back to reading logs until its network setting allows that host.
+Hosted PE reachability is not yet verified. Staging's public health endpoint returned `200` from the Devin VM, which does not check the Managed Agents network. From the hosted PE environment, run `curl --fail --silent --show-error --max-time 15 https://agentfx-staging.up.railway.app/health` without a key. If the Managed Agents environment blocks that host, the PE falls back to reading logs until its network setting allows it.
 
 To rotate a key: generate a new one, update the Railway setting and the agent's copy, then run step 8 for that agent. Rotate at once if a key ever appears in a log, ticket or chat.
 
@@ -138,7 +138,7 @@ Tests guard this (build ticket 2): one test lists every route under `/api/v1/evi
 
 ## 6. Every call is recorded
 
-Each call, from any agent including QA, adds one row to a new table, `evidence_calls`: the agent, the question (endpoint and its filters), the run asked about, how many items came back, the first evidence IDs returned, the result (`ok`, `not_found`, `refused`) and the time. Refused calls (bad key, over the rate limit) are recorded with agent `unknown`. The key itself is never recorded or logged.
+Calls from agents, including QA, add one row to `evidence_calls`: the agent, the question (endpoint and its filters), the run asked about, how many items came back, the first evidence IDs returned, the result (`ok`, `not_found`, `refused`) and the time. Authentication refusals (bad key, over the rate limit) are recorded with agent `unknown`. To keep a flood of refusals from creating unbounded database writes, each backend process records at most 60 authentication refusals a minute for anonymous callers combined, and 60 more per authenticated agent. Beyond that, the backend returns `429` without writing a row; anonymous refusals never use an authenticated agent's budget. The key itself is never recorded or logged.
 
 This is separate from `agent_decisions`, which holds the fleet's decisions; a read is not a decision, and outside agents are not fleet roles.
 
