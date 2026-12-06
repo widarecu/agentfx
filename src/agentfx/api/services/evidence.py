@@ -1,0 +1,1061 @@
+"""Bounded paper-run reads shared by QA and future evidence endpoints."""
+
+import base64
+import binascii
+import json
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from math import isfinite
+from typing import Generic, Literal, TypeVar
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import String, cast, func, select, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
+from agentfx.api.models import (
+    AgentDecision,
+    DecisionLog,
+    EvidenceCall,
+    Order,
+    PaperEquitySnapshot,
+    Run,
+    RunEnvironment,
+    RunStatus,
+    StrategyGenome,
+    Trade,
+    ValidationFold,
+)
+from agentfx.core.dsl.grammar import StrategySpec
+from agentfx.core.stop_attribution import BrokerStopKind, StopApplied, attribute_stop
+from agentfx.services.paper_runner import _count_bars_since, pip_size_for_pair
+
+Agent = Literal["qa", "pe", "devin", "claude-laptop"]
+ExitReason = Literal[
+    "stop", "target", "max_hold", "opposite_flip", "user_kill", "broker_other"
+]
+Outcome = Literal["ok", "not_found", "refused"]
+Endpoint = Literal[
+    "whoami", "runs", "run", "trades", "trade", "orders", "equity", "decisions"
+]
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_RANGE = timedelta(days=90)
+_CLOSE_LOG_WINDOW = timedelta(minutes=1)
+_EXIT_REASONS = (
+    "stop",
+    "target",
+    "max_hold",
+    "opposite_flip",
+    "user_kill",
+    "broker_other",
+)
+
+
+class EvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+T = TypeVar("T", bound=EvidenceItem)
+
+
+class EvidenceAnswer(EvidenceItem, Generic[T]):
+    environment: Literal["staging"] = "staging"
+    agent: Agent
+    as_of: datetime
+    items: list[T]
+    next_cursor: str | None = None
+    evidence_ids: list[str]
+
+
+class Identity(EvidenceItem):
+    agent: Agent
+
+
+class RunSummary(EvidenceItem):
+    run_id: str
+    pair: str | None
+    granularity: str | None
+    status: RunStatus | None
+    stop_reason: str | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime | None
+    trade_count: int
+    closed_trades_count: int
+    pnl: float | None
+
+
+class DeployedStrategy(EvidenceItem):
+    genome_id: str | None
+    genome_created_at: datetime | None
+    fitness: float | None
+    validator_passed: bool | None
+    validation_time: datetime | None
+    stop_pips: int | None
+    target_pips: int | None
+    min_hold_bars: int | None
+    max_hold_bars: int | None
+    stop_mode: Literal["close", "wick"] | None
+    risk_pct: float | None
+
+
+class FoldEvidence(EvidenceItem):
+    id: str
+    fold_index: int
+    is_oos: bool
+    fold_start: datetime
+    fold_end: datetime
+    sharpe: float | None
+    max_drawdown: float | None
+    hit_rate: float | None
+    n_trades: int | None
+    passed_gate_b: bool
+
+
+class RunDetail(RunSummary):
+    name: str | None
+    updated_at: datetime | None
+    initial_balance: float | None
+    current_balance: float | None
+    strategy: DeployedStrategy
+    validation_folds: list[FoldEvidence]
+
+
+class TradeEvidence(EvidenceItem):
+    trade_id: str
+    run_id: str
+    side: Literal["buy", "sell"] | None
+    entry_time: datetime | None
+    exit_time: datetime | None
+    entry_price: float | None
+    exit_price: float | None
+    pnl: float | None
+    exit_reason: ExitReason | None
+    configured_stop_pips: int | None
+    min_hold_bars: int | None
+    stop_mode: Literal["close", "wick"] | None
+    bars_held: int | None
+    broker_stop_pips: float | None
+    broker_stop_kind: BrokerStopKind | None
+    exit_distance_pips: float | None
+    stop_applied: StopApplied
+    explanation: str
+    evidence_ids: list[str]
+    log_timestamps: dict[str, datetime]
+
+
+class OrderEvidence(EvidenceItem):
+    order_id: str
+    side: Literal["buy", "sell"] | None
+    size: float | None
+    status: str
+    fill_price: float | None
+    fill_time: datetime | None
+
+
+class EquityEvidence(EvidenceItem):
+    id: str
+    timestamp: datetime
+    balance: float | None
+    unrealized_pnl: float | None
+
+
+class RunnerDecision(EvidenceItem):
+    id: str
+    timestamp: datetime
+    action: str
+    trade_id: str | None
+    signed_units: float | None
+    fill_price: float | None
+    broker_stop_pips: float | None
+    broker_stop_kind: BrokerStopKind | None
+    stop_loss_price: float | None
+    take_profit_price: float | None
+    exit_reason: ExitReason | None
+    exit_price: float | None
+    hold_end_market_close: bool
+
+
+class AgentDecisionEvidence(EvidenceItem):
+    id: str
+    timestamp: datetime
+    agent_role: str
+    action: str
+    classifications: list[str]
+    finding_ids: list[str]
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _number(value: object) -> float | None:
+    if type(value) not in (int, float):
+        return None
+    try:
+        return float(value) if isfinite(value) else None
+    except OverflowError:
+        return None
+
+
+def _mapping(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _list(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
+def run_granularity(run: Run) -> str | None:
+    parameters = _mapping(getattr(run, "parameters", None))
+    value = parameters.get("granularity") or parameters.get("timeframe")
+    return value if isinstance(value, str) else None
+
+
+def _strategy_spec(run: Run) -> StrategySpec | None:
+    payload = _mapping(run.parameters).get("dsl_json")
+    try:
+        return StrategySpec.from_stored_genome(payload)
+    except ValidationError:
+        return None
+
+
+def _summary(run: Run, total: int, closed: int) -> RunSummary:
+    return RunSummary(
+        run_id=run.id,
+        pair=run.pair,
+        granularity=run_granularity(run),
+        status=run.status,
+        stop_reason=run.stop_reason,
+        started_at=_utc(run.started_at),
+        completed_at=_utc(run.completed_at),
+        created_at=_utc(run.created_at),
+        trade_count=total,
+        closed_trades_count=closed,
+        pnl=_number(run.pnl),
+    )
+
+
+def _counts():
+    return (
+        select(func.count(Trade.id))
+        .where(Trade.run_id == Run.id)
+        .correlate(Run)
+        .scalar_subquery(),
+        select(func.count(Trade.id))
+        .where(Trade.run_id == Run.id, Trade.exit_timestamp.is_not(None))
+        .correlate(Run)
+        .scalar_subquery(),
+    )
+
+
+def _runs():
+    return select(Run, *_counts()).where(Run.environment == RunEnvironment.PAPER)
+
+
+def _paper_run(db: Session, run_id: str) -> Run | None:
+    return db.scalar(
+        select(Run).where(Run.id == run_id, Run.environment == RunEnvironment.PAPER)
+    )
+
+
+class InvalidEvidenceQuery(ValueError):
+    """The filters do not describe a bounded approved question."""
+
+
+def _encode_cursor(scope: str, when: datetime, row_id: str) -> str:
+    return base64.urlsafe_b64encode(
+        json.dumps([scope, _utc(when).isoformat(), row_id]).encode()
+    ).decode()
+
+
+def _decode_cursor(cursor: str | None, scope: str) -> tuple[datetime, str] | None:
+    if cursor is None:
+        return None
+    try:
+        if len(cursor) > 2048:
+            raise ValueError
+        saved_scope, when, row_id = json.loads(
+            base64.b64decode(cursor, altchars=b"-_", validate=True)
+        )
+        if saved_scope != scope or not isinstance(row_id, str) or not row_id:
+            raise ValueError
+        return _utc(datetime.fromisoformat(when)), row_id
+    except (ValueError, TypeError, binascii.Error):
+        raise InvalidEvidenceQuery("Invalid evidence cursor.") from None
+
+
+def _page(db, query, when, row_id, *, limit, position, scope):
+    if position:
+        last_time, last_id = position
+        query = query.where(
+            (when < last_time) | ((when == last_time) & (row_id < last_id))
+        )
+    rows = db.execute(
+        query.add_columns(when, row_id)
+        .order_by(when.desc(), row_id.desc())
+        .limit(limit + 1)
+    ).all()
+    cursor = _encode_cursor(scope, *rows[limit - 1][-2:]) if len(rows) > limit else None
+    return [row[:-2] for row in rows[:limit]], cursor
+
+
+def _window(date_from: datetime | None, date_to: datetime | None):
+    start, end = _utc(date_from), _utc(date_to)
+    try:
+        if start is not None and end is None:
+            end = start + _MAX_RANGE
+        elif end is not None and start is None:
+            start = end - _MAX_RANGE
+        if (
+            start is not None
+            and end is not None
+            and not timedelta(0) <= end - start <= _MAX_RANGE
+        ):
+            raise InvalidEvidenceQuery(
+                "Date ranges must be ordered and at most 90 days."
+            )
+    except OverflowError:
+        raise InvalidEvidenceQuery("Date range is out of bounds.") from None
+    return start, end
+
+
+def _within(query, column, start, end):
+    if start is not None:
+        query = query.where(column >= start)
+    if end is not None:
+        query = query.where(column <= end)
+    return query
+
+
+@contextmanager
+def _read_session(engine: Engine) -> Iterator[Session]:
+    if engine.dialect.name == "postgresql":
+        with Session(engine) as db, db.begin():
+            db.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            db.execute(text("SET LOCAL statement_timeout = '3s'"))
+            yield db
+    elif engine.dialect.name == "sqlite":
+        with engine.connect() as connection:
+            original = connection.exec_driver_sql("PRAGMA query_only").scalar_one()
+            connection.exec_driver_sql("PRAGMA query_only = ON")
+            connection.commit()
+            try:
+                with Session(connection) as db:
+                    yield db
+            finally:
+                connection.exec_driver_sql(f"PRAGMA query_only = {int(original)}")
+                connection.commit()
+    else:
+        raise RuntimeError("Evidence reads require a supported read-only transaction.")
+
+
+def _audit(
+    engine: Engine,
+    *,
+    agent: Agent | Literal["unknown"],
+    endpoint: Endpoint,
+    filters: dict,
+    run_id: str | None,
+    count: int,
+    evidence_ids: list[str],
+    result: Outcome,
+) -> None:
+    with Session(engine) as db, db.begin():
+        db.add(
+            EvidenceCall(
+                agent=agent,
+                question={"endpoint": endpoint, "filters": filters},
+                run_id=run_id,
+                item_count=count,
+                evidence_ids=evidence_ids[:10],
+                result=result,
+            )
+        )
+
+
+def record_refusal(engine: Engine, endpoint: Endpoint) -> None:
+    """Record a request rejected before authentication, without caller data."""
+    _audit(
+        engine,
+        agent="unknown",
+        endpoint=endpoint,
+        filters={},
+        run_id=None,
+        count=0,
+        evidence_ids=[],
+        result="refused",
+    )
+
+
+def _broker_stop(outputs: dict) -> tuple[float | None, BrokerStopKind | None]:
+    catastrophic = _number(outputs.get("catastrophic_sl_pips"))
+    if catastrophic is not None and catastrophic > 0:
+        return catastrophic, "catastrophic"
+    failsafe = _number(outputs.get("broker_failsafe_sl_pips"))
+    if failsafe is not None and failsafe > 0:
+        return failsafe, "failsafe"
+    return None, None
+
+
+def _runner_logs(run_id: str):
+    return select(DecisionLog).where(
+        DecisionLog.agent_type == "PAPER_RUNNER",
+        DecisionLog.outputs_json["paper_run_id"].as_string() == run_id,
+    )
+
+
+def _hold_close_reason(outputs: dict) -> ExitReason | None:
+    reason = outputs.get("close_reason")
+    if not isinstance(reason, str):
+        return None
+    match = re.fullmatch(
+        r"min_hold ended with price \d+\.\d+ already past (stop|target) level \d+\.\d+",
+        reason,
+    )
+    return match[1] if match else None
+
+
+def _walk_close_reason(outputs: dict) -> ExitReason | None:
+    reason = outputs.get("close_reason")
+    if not isinstance(reason, str):
+        return None
+    walk_exit = re.fullmatch(
+        r"walk-driven exit at bar ([^ ]+): (stop|target|max_hold|opposite_flip)",
+        reason,
+    )
+    flip = re.fullmatch(r"walk-driven opposite_flip at bar ([^ ]+)", reason)
+    match = walk_exit or flip
+    if match is None:
+        return None
+    try:
+        datetime.fromisoformat(match[1])
+    except ValueError:
+        return None
+    return walk_exit[2] if walk_exit else "opposite_flip"
+
+
+def _hold_close_log(
+    db: Session, trade: Trade, exit_time: datetime
+) -> DecisionLog | None:
+    # The market-close event has no trade ID; only use a unique single-trade
+    # close in the runner's synchronous exit window, never a nearest-log guess.
+    end = exit_time + _CLOSE_LOG_WINDOW
+    start = exit_time - _CLOSE_LOG_WINDOW
+    exits = db.scalars(
+        select(Trade.id)
+        .where(Trade.run_id == trade.run_id, Trade.exit_timestamp.between(start, end))
+        .limit(2)
+    ).all()
+    if exits != [trade.id]:
+        return None
+    matches = db.scalars(
+        _runner_logs(trade.run_id)
+        .where(
+            DecisionLog.action == "USER_POSITION_CLOSED",
+            DecisionLog.created_at.between(start, end),
+            cast(DecisionLog.outputs_json["closed_trade_count"].as_string(), String)
+            == "1",
+            DecisionLog.outputs_json["close_reason"]
+            .as_string()
+            .like("min_hold ended with price % already past stop level %"),
+        )
+        .limit(2)
+    ).all()
+    if (
+        len(matches) == 1
+        and _hold_close_reason(_mapping(matches[0].outputs_json)) == "stop"
+    ):
+        return matches[0]
+    return None
+
+
+def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEvidence]:
+    spec = _strategy_spec(run)
+    exit_rules = spec.exit if spec else None
+    granularity = run_granularity(run)
+    broker_ids = {t.broker_trade_id for t in trades if t.broker_trade_id}
+    entry_logs = {}
+    replacement_logs: dict[str, list[DecisionLog]] = {}
+    if broker_ids:
+        broker_key = cast(
+            DecisionLog.outputs_json["broker_trade_id"].as_string(), String
+        )
+        logs = db.scalars(
+            _runner_logs(run.id)
+            .where(
+                DecisionLog.action.in_(
+                    ("USER_ORDER_PLACED", "USER_EXIT_ORDERS_PLACED")
+                ),
+                broker_key.in_(broker_ids),
+            )
+            .order_by(DecisionLog.created_at.desc(), DecisionLog.id.desc())
+        )
+        for log in logs:
+            broker_trade_id = str(log.outputs_json["broker_trade_id"])
+            if log.action == "USER_ORDER_PLACED":
+                entry_logs.setdefault(broker_trade_id, log)
+            elif log.outputs_json.get("stop_loss_order_id"):
+                replacement_logs.setdefault(broker_trade_id, []).append(log)
+
+    items = []
+    for trade in trades:
+        entry_time, exit_time = _utc(trade.entry_timestamp), _utc(trade.exit_timestamp)
+        bars_held = (
+            _count_bars_since(
+                db=db,
+                instrument=run.pair,
+                granularity=granularity,
+                entry_ts=entry_time,
+                now_utc=exit_time,
+            )
+            if granularity
+            and run.pair
+            and entry_time
+            and exit_time
+            and entry_time <= exit_time
+            else None
+        )
+        side = trade.side if trade.side in ("buy", "sell") else None
+        entry_price, exit_price = _number(trade.entry_price), _number(trade.exit_price)
+        distance = (
+            round(
+                (entry_price - exit_price)
+                * (1 if side == "buy" else -1)
+                / pip_size_for_pair(run.pair),
+                6,
+            )
+            if side and run.pair and entry_price is not None and exit_price is not None
+            else None
+        )
+        entry_log = entry_logs.get(trade.broker_trade_id)
+        broker_pips, broker_kind = (
+            _broker_stop(_mapping(entry_log.outputs_json))
+            if entry_log
+            else (None, None)
+        )
+        hold_log = (
+            _hold_close_log(db, trade, exit_time)
+            if exit_time
+            and trade.exit_reason == "stop"
+            and exit_rules
+            and exit_rules.eval_mode == "wick"
+            and exit_rules.min_hold_bars > 0
+            else None
+        )
+        replacement = None
+        if (
+            not hold_log
+            and exit_rules
+            and exit_rules.eval_mode == "wick"
+            and trade.exit_reason == "stop"
+            and entry_time
+            and exit_time
+        ):
+            replacement = next(
+                (
+                    log
+                    for log in replacement_logs.get(trade.broker_trade_id, ())
+                    if _replacement_matches_exit(log, entry_time, exit_time)
+                ),
+                None,
+            )
+        logs = [log for log in (entry_log, hold_log, replacement) if log is not None]
+        facts = dict(
+            configured_stop_pips=exit_rules.stop_pips if exit_rules else None,
+            min_hold_bars=exit_rules.min_hold_bars if exit_rules else None,
+            stop_mode=exit_rules.eval_mode if exit_rules else None,
+            bars_held=bars_held,
+            broker_stop_pips=broker_pips,
+            broker_stop_kind=broker_kind,
+            exit_distance_pips=distance,
+        )
+        attribution = attribute_stop(
+            exit_reason=trade.exit_reason,
+            is_closed=exit_time is not None,
+            hold_end_market_close=hold_log is not None,
+            strategy_stop_replaced=replacement is not None,
+            **facts,
+        )
+        items.append(
+            TradeEvidence(
+                trade_id=trade.id,
+                run_id=run.id,
+                side=side,
+                entry_time=entry_time,
+                exit_time=exit_time,
+                entry_price=entry_price,
+                exit_price=exit_price,
+                pnl=_number(trade.pnl),
+                exit_reason=trade.exit_reason
+                if trade.exit_reason in _EXIT_REASONS
+                else None,
+                stop_applied=attribution.stop_applied,
+                explanation=attribution.explanation,
+                evidence_ids=[trade.id, *(log.id for log in logs)],
+                log_timestamps={
+                    log.id: _utc(log.created_at) for log in logs if log.created_at
+                },
+                **facts,
+            )
+        )
+    return items
+
+
+def _replacement_matches_exit(
+    log: DecisionLog, entry: datetime, exit: datetime
+) -> bool:
+    placed = _utc(log.created_at)
+    if placed is None or placed < entry:
+        return False
+    if placed <= exit:
+        return True
+    # An immediate broker fill can predate the runner's placement log.
+    return (
+        log.outputs_json.get("filled_immediately") is True
+        and placed - exit <= _CLOSE_LOG_WINDOW
+    )
+
+
+def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
+    spec = _strategy_spec(run)
+    name = _mapping(run.parameters).get("name")
+    genome_id = run.strategy_genome_id
+    genome = (
+        db.execute(
+            select(
+                StrategyGenome.fitness,
+                StrategyGenome.validator_passed,
+                StrategyGenome.created_at,
+            ).where(StrategyGenome.id == genome_id)
+        ).one_or_none()
+        if genome_id
+        else None
+    )
+    folds = (
+        db.scalars(
+            select(ValidationFold)
+            .where(ValidationFold.genome_id == genome_id)
+            .order_by(ValidationFold.fold_index)
+        ).all()
+        if genome_id
+        else []
+    )
+    strategy = DeployedStrategy(
+        genome_id=genome_id,
+        genome_created_at=_utc(genome.created_at) if genome else None,
+        fitness=_number(genome.fitness) if genome else None,
+        validator_passed=genome.validator_passed if genome else None,
+        validation_time=max(
+            (_utc(f.created_at) for f in folds if f.created_at), default=None
+        ),
+        stop_pips=spec.exit.stop_pips if spec else None,
+        target_pips=spec.exit.target_pips if spec else None,
+        min_hold_bars=spec.exit.min_hold_bars if spec else None,
+        max_hold_bars=spec.exit.max_hold_bars if spec else None,
+        stop_mode=spec.exit.eval_mode if spec else None,
+        risk_pct=spec.size.risk_pct if spec else None,
+    )
+    return RunDetail(
+        **_summary(run, total, closed).model_dump(),
+        name=name if isinstance(name, str) else None,
+        updated_at=_utc(run.updated_at),
+        initial_balance=_number(run.initial_balance),
+        current_balance=_number(run.current_balance),
+        strategy=strategy,
+        validation_folds=[
+            FoldEvidence(
+                id=f.id,
+                fold_index=f.fold_index,
+                fold_start=_utc(f.fold_start),
+                fold_end=_utc(f.fold_end),
+                is_oos=f.is_oos,
+                sharpe=_number(f.sharpe),
+                max_drawdown=_number(f.max_drawdown),
+                hit_rate=_number(f.hit_rate),
+                n_trades=f.n_trades,
+                passed_gate_b=f.passed_gate_b,
+            )
+            for f in folds
+        ],
+    )
+
+
+def _runner_item(log: DecisionLog) -> RunnerDecision:
+    outputs = _mapping(log.outputs_json)
+    broker_pips, broker_kind = _broker_stop(outputs)
+    exit_reason = outputs.get("exit_reason")
+    hold_reason = None
+    if log.action == "USER_POSITION_CLOSED":
+        hold_reason = _hold_close_reason(outputs)
+        if exit_reason not in _EXIT_REASONS:
+            exit_reason = hold_reason or _walk_close_reason(outputs)
+    trade_id = outputs.get("trade_id")
+    return RunnerDecision(
+        id=log.id,
+        timestamp=_utc(log.created_at),
+        action=log.action,
+        trade_id=trade_id
+        if isinstance(trade_id, str) and trade_id.startswith("tr_")
+        else None,
+        signed_units=_number(outputs.get("signed_units")),
+        fill_price=_number(outputs.get("fill_price")),
+        broker_stop_pips=broker_pips,
+        broker_stop_kind=broker_kind,
+        stop_loss_price=_number(outputs.get("stop_loss_price")),
+        take_profit_price=_number(outputs.get("take_profit_price")),
+        exit_reason=exit_reason if exit_reason in _EXIT_REASONS else None,
+        exit_price=_number(outputs.get("exit_price")),
+        hold_end_market_close=hold_reason is not None,
+    )
+
+
+def _agent_item(log: AgentDecision) -> AgentDecisionEvidence:
+    outputs = _mapping(log.outputs_json)
+    categories = (
+        "cost_model",
+        "execution_timing",
+        "indicator_handling",
+        "regime_shift",
+        "validator_weakness",
+        "novel_finding",
+        "no_divergence",
+    )
+    classifications = [
+        category
+        for item in _list(_mapping(outputs.get("report")).get("classifications"))
+        if (category := _mapping(item).get("category")) in categories
+    ]
+    identifiers = [
+        identifier
+        for item in _list(outputs.get("findings"))
+        if isinstance(identifier := _mapping(item).get("identifier"), str)
+        and re.fullmatch(r"AFX-\d+", identifier)
+    ]
+    return AgentDecisionEvidence(
+        id=log.id,
+        timestamp=_utc(log.created_at),
+        agent_role=log.agent_role,
+        action=log.action,
+        classifications=classifications,
+        finding_ids=identifiers,
+    )
+
+
+def _ids(item: EvidenceItem) -> list[str]:
+    if isinstance(item, TradeEvidence):
+        return item.evidence_ids
+    if isinstance(item, RunDetail):
+        return [
+            item.run_id,
+            *([item.strategy.genome_id] if item.strategy.genome_id else []),
+            *(fold.id for fold in item.validation_folds),
+        ]
+    if isinstance(item, RunSummary):
+        return [item.run_id]
+    if isinstance(item, OrderEvidence):
+        return [item.order_id]
+    if isinstance(item, Identity):
+        return []
+    return [item.id]
+
+
+class EvidenceQueries:
+    def __init__(self, engine: Engine, *, agent: Agent):
+        self._engine = engine
+        self._agent = agent
+
+    def _answer(
+        self,
+        shape: type[T],
+        endpoint: Endpoint,
+        query: Callable[..., tuple[list[T], str | None] | None],
+        *,
+        run_id: str | None = None,
+        filters: dict | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+        paged: bool = False,
+    ) -> EvidenceAnswer[T]:
+        filters = filters or {}
+        scope = json.dumps([endpoint, run_id, filters], sort_keys=True)
+        as_of = datetime.now(UTC)
+        try:
+            if len(run_id or "") > 120:
+                raise InvalidEvidenceQuery("Run ID is too long.")
+            options = {}
+            if paged:
+                if type(limit) is not int or not 1 <= limit <= 200:
+                    raise InvalidEvidenceQuery("Limit must be between 1 and 200.")
+                options = dict(
+                    limit=limit, position=_decode_cursor(cursor, scope), scope=scope
+                )
+            with _read_session(self._engine) as db:
+                result = query(db, **options)
+        except InvalidEvidenceQuery:
+            _audit(
+                self._engine,
+                agent=self._agent,
+                endpoint=endpoint,
+                filters={},
+                run_id=None,
+                count=0,
+                evidence_ids=[],
+                result="refused",
+            )
+            raise
+        items, next_cursor = result if result is not None else ([], None)
+        ids = list(
+            dict.fromkeys(evidence_id for item in items for evidence_id in _ids(item))
+        )
+        if run_id is None and len(items) == 1 and isinstance(items[0], TradeEvidence):
+            run_id = items[0].run_id
+        if paged:
+            filters = filters | {"limit": limit, "cursor": cursor}
+        _audit(
+            self._engine,
+            agent=self._agent,
+            endpoint=endpoint,
+            filters=filters,
+            run_id=run_id,
+            count=len(items),
+            evidence_ids=ids,
+            result="not_found" if result is None else "ok",
+        )
+        return EvidenceAnswer[shape](
+            agent=self._agent,
+            as_of=as_of,
+            items=items,
+            next_cursor=next_cursor,
+            evidence_ids=ids,
+        )
+
+    def whoami(self) -> EvidenceAnswer[Identity]:
+        return self._answer(
+            Identity, "whoami", lambda db: ([Identity(agent=self._agent)], None)
+        )
+
+    def runs(
+        self,
+        *,
+        status: RunStatus | None = None,
+        pair: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[RunSummary]:
+        def query(db, **page):
+            stmt = _runs()
+            if status is not None:
+                if status not in tuple(RunStatus):
+                    raise InvalidEvidenceQuery("Unknown run status.")
+                stmt = stmt.where(Run.status == status)
+            if pair is not None:
+                if not re.fullmatch(r"[A-Za-z]{3}_?[A-Za-z]{3}", pair):
+                    raise InvalidEvidenceQuery("Invalid currency pair.")
+                normalize = func.replace(func.upper(Run.pair), "_", "")
+                stmt = stmt.where(normalize == pair.upper().replace("_", ""))
+            rows, next_cursor = _page(
+                db, stmt, func.coalesce(Run.created_at, _EPOCH), Run.id, **page
+            )
+            return [_summary(*row) for row in rows], next_cursor
+
+        return self._answer(
+            RunSummary,
+            "runs",
+            query,
+            filters={"status": status, "pair": pair},
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+    def run(self, run_id: str) -> EvidenceAnswer[RunDetail]:
+        def query(db):
+            row = db.execute(_runs().where(Run.id == run_id)).one_or_none()
+            return ([_run_detail(db, *row)], None) if row is not None else None
+
+        return self._answer(RunDetail, "run", query, run_id=run_id)
+
+    def trades(
+        self,
+        run_id: str,
+        *,
+        exit_reason: ExitReason | None = None,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[TradeEvidence]:
+        def query(db, **page):
+            start, end = _window(date_from, date_to)
+            if exit_reason is not None and exit_reason not in _EXIT_REASONS:
+                raise InvalidEvidenceQuery("Unknown exit reason.")
+            run = _paper_run(db, run_id)
+            if run is None:
+                return None
+            stmt = select(Trade).where(Trade.run_id == run_id)
+            when = func.coalesce(Trade.exit_timestamp, Trade.entry_timestamp)
+            stmt = _within(stmt, when, start, end)
+            if exit_reason is not None:
+                stmt = stmt.where(Trade.exit_reason == exit_reason)
+            rows, next_cursor = _page(db, stmt, when, Trade.id, **page)
+            return _trade_items(db, run, [row[0] for row in rows]), next_cursor
+
+        return self._answer(
+            TradeEvidence,
+            "trades",
+            query,
+            run_id=run_id,
+            filters={"exit_reason": exit_reason, **_date_filters(date_from, date_to)},
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+    def trade(self, trade_id: str) -> EvidenceAnswer[TradeEvidence]:
+        def query(db):
+            if len(trade_id) > 200:
+                raise InvalidEvidenceQuery("Trade ID is too long.")
+            row = db.execute(
+                select(Trade, Run)
+                .join(Run, Run.id == Trade.run_id)
+                .where(
+                    Trade.id == trade_id,
+                    Run.environment == RunEnvironment.PAPER,
+                )
+            ).one_or_none()
+            return (_trade_items(db, row[1], [row[0]]), None) if row else None
+
+        return self._answer(
+            TradeEvidence, "trade", query, filters={"trade_id": trade_id}
+        )
+
+    def orders(
+        self,
+        run_id: str,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[OrderEvidence]:
+        def query(db, **page):
+            if _paper_run(db, run_id) is None:
+                return None
+            stmt = select(Order).where(Order.run_id == run_id)
+            rows, next_cursor = _page(
+                db, stmt, func.coalesce(Order.created_at, _EPOCH), Order.id, **page
+            )
+            return [
+                OrderEvidence(
+                    order_id=row.id,
+                    side=row.side if row.side in ("buy", "sell") else None,
+                    size=_number(row.quantity),
+                    status=row.status,
+                    fill_price=_number(row.average_fill_price),
+                    fill_time=_utc(row.filled_at),
+                )
+                for (row,) in rows
+            ], next_cursor
+
+        return self._answer(
+            OrderEvidence,
+            "orders",
+            query,
+            run_id=run_id,
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+    def equity(
+        self,
+        run_id: str,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[EquityEvidence]:
+        def query(db, **page):
+            start, end = _window(date_from, date_to)
+            if _paper_run(db, run_id) is None:
+                return None
+            model = PaperEquitySnapshot
+            stmt = _within(
+                select(model).where(model.run_id == run_id), model.timestamp, start, end
+            )
+            rows, next_cursor = _page(db, stmt, model.timestamp, model.id, **page)
+            return [
+                EquityEvidence(
+                    id=row.id,
+                    timestamp=_utc(row.timestamp),
+                    balance=_number(row.balance),
+                    unrealized_pnl=_number(row.unrealized_pnl),
+                )
+                for (row,) in rows
+            ], next_cursor
+
+        return self._answer(
+            EquityEvidence,
+            "equity",
+            query,
+            run_id=run_id,
+            filters=_date_filters(date_from, date_to),
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+    def decisions(
+        self,
+        run_id: str,
+        *,
+        source: Literal["runner", "agents"],
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[RunnerDecision] | EvidenceAnswer[AgentDecisionEvidence]:
+        def query(db, **page):
+            if source not in ("runner", "agents"):
+                raise InvalidEvidenceQuery("Decision source must be runner or agents.")
+            if _paper_run(db, run_id) is None:
+                return None
+            if source == "runner":
+                rows, next_cursor = _page(
+                    db,
+                    _runner_logs(run_id),
+                    DecisionLog.created_at,
+                    DecisionLog.id,
+                    **page,
+                )
+                return [_runner_item(row) for (row,) in rows], next_cursor
+            stmt = select(AgentDecision).where(
+                AgentDecision.inputs_json["run_id"].as_string() == run_id
+            )
+            rows, next_cursor = _page(
+                db, stmt, AgentDecision.created_at, AgentDecision.id, **page
+            )
+            return [_agent_item(row) for (row,) in rows], next_cursor
+
+        return self._answer(
+            RunnerDecision if source == "runner" else AgentDecisionEvidence,
+            "decisions",
+            query,
+            run_id=run_id,
+            filters={"source": source},
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+
+def _date_filters(start: datetime | None, end: datetime | None) -> dict:
+    return {
+        "from": start.isoformat() if start else None,
+        "to": end.isoformat() if end else None,
+    }

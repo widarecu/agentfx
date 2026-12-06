@@ -132,7 +132,20 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
     inventory = {}
     activity = snapshot.get("last_activity_at")
     captured = snapshot.get("snapshot_at")
-    for trade in snapshot.get("trades_recent", ()):
+    trades = list(snapshot.get("trades_recent", ()))
+    for answer in snapshot.get("evidence_follow_ups", ()):
+        if answer["question"]["kind"] == "trades":
+            trades.extend(answer["items"])
+        else:
+            for item in answer["items"]:
+                if item_id := item.get("id") or item.get("order_id"):
+                    inventory[item_id] = FindingEvidence(
+                        item_id,
+                        first_evidence_time(
+                            item.get("timestamp"), item.get("fill_time")
+                        ),
+                    )
+    for trade in trades:
         pnl = trade.get("pnl")
         pnl = pnl if isinstance(pnl, (float, int)) and math.isfinite(pnl) else None
         if trade.get("id"):
@@ -151,6 +164,8 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
             inventory[exit_id] = FindingEvidence(
                 exit_id, first_evidence_time(trade.get("exit_time")), pnl
             )
+        for log_id, observed in trade.get("log_timestamps", {}).items():
+            inventory[log_id] = FindingEvidence(log_id, first_evidence_time(observed))
     silence = snapshot.get("run_silence") or {}
     if silence_id := silence.get("id"):
         inventory[silence_id] = FindingEvidence(
