@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-from agentfx.core.position_sizing import DEFAULT_LEVERAGE
+from agentfx.core.position_sizing import DEFAULT_LEVERAGE, MAX_LEVERAGE
 
 from .base import BaseSchema
 
@@ -90,12 +90,7 @@ class OrchestratorConfigSchema(BaseModel):
     account_balance: float = Field(default=10000.0, gt=0)
     position_size: int = Field(default=10000, gt=0)
     spread_pips: float | None = None
-    # OANDA retail margin allows 30:1 on majors, 50:1 in some
-    # jurisdictions. Higher leverage = larger position sizes for the
-    # same risk_pct + stop combination, so a tight-stop strategy can
-    # use the extra leverage to amplify dollar P&L without changing
-    # its risk-per-trade % budget.
-    leverage: int = Field(default=DEFAULT_LEVERAGE, ge=1, le=100)
+    leverage: int = Field(default=DEFAULT_LEVERAGE, ge=1, le=MAX_LEVERAGE)
     # Gen-0 seeding layers — see OrchestratorConfig docstring.
     use_prior_winners: bool = True
     n_prior_winners: int = Field(default=3, ge=0, le=20)

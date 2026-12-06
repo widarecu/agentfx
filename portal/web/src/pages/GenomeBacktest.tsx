@@ -4,7 +4,7 @@
  * The orchestrator only persists each genome's fitness + fold summary; we
  * re-execute the backtest on demand from the genome's DSL spec + the run's
  * data window via `GET /evolution-runs/{id}/genomes/{id}/backtest`. The
- * result is deterministic (same DSL + same candles = same trades), so
+ * result is deterministic for the same backtest inputs, so
  * the user effectively gets the same drill-in experience as for an
  * optimisation trial without bloating the DB with per-genome trade rows.
  *
@@ -432,6 +432,9 @@ export default function GenomeBacktest() {
     );
   }
 
+  const originalLeverage = run?.config_json.leverage;
+  const replayLeverage = backtest.sizing?.leverage;
+
   return (
     <div className="container mx-auto px-4 py-8 space-y-5">
       <Link
@@ -467,6 +470,14 @@ export default function GenomeBacktest() {
                 {backtest.data_range_end.slice(0, 10)}
               </span>
             </p>
+            {typeof originalLeverage === 'number' &&
+              replayLeverage != null &&
+              originalLeverage > replayLeverage && (
+                <p className="text-xs text-amber-700 dark:text-amber-300 mt-1">
+                  This backtest uses {replayLeverage}:1 leverage. The original run
+                  specified {originalLeverage}:1, so its saved results may differ.
+                </p>
+              )}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <WindowBadge window={backtest.window} />
               {backtest.sizing && (

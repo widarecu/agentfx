@@ -442,7 +442,7 @@ def _claim_runner(db, run) -> bool:
 
 
 def _snapshot_validated_leverage(db, run) -> None:
-    """Freeze the source evolution run's leverage on paper-run startup."""
+    """Snapshot the source run's effective leverage for new paper runs."""
     from agentfx.api.models import StrategyGenome
 
     params = run.parameters or {}

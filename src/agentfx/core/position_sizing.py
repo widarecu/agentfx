@@ -1,10 +1,12 @@
 """Notional leverage limits shared by backtest and paper sizing."""
 
-DEFAULT_LEVERAGE = 30
+MAX_LEVERAGE = 30
+DEFAULT_LEVERAGE = MAX_LEVERAGE
 
 
 def configured_leverage(config: dict) -> int:
-    return int(config.get("leverage", DEFAULT_LEVERAGE))
+    """Return effective leverage, including for configurations stored before the cap."""
+    return min(int(config.get("leverage", DEFAULT_LEVERAGE)), MAX_LEVERAGE)
 
 
 def max_leveraged_units(

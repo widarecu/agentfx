@@ -405,7 +405,7 @@ class TestSignalTick:
 
     @pytest.mark.parametrize(
         ("parameters", "units"),
-        [({}, 267_857), ({"leverage": 50}, 400_000)],
+        [({}, 267_857), ({"leverage": 50}, 267_857), ({"leverage": 20}, 178_571)],
     )
     def test_entry_uses_snapshotted_leverage(self, parameters, units):
         now = datetime(2026, 7, 10, 12, 0, tzinfo=UTC)

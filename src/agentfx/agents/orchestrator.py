@@ -139,7 +139,7 @@ class OrchestratorConfig:
     account_balance: float = 10000.0
     position_size: int = 10000
     spread_pips: float | None = None  # None = use default
-    leverage: int = DEFAULT_LEVERAGE  # 30:1 retail default, 50:1 opt-in
+    leverage: int = DEFAULT_LEVERAGE
 
     # Gen-0 seeding strategy. The canonical SEED_SPECS are always
     # included; these flags layer additional starting points on top.
