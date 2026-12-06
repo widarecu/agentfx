@@ -10,6 +10,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 HOOKS = ROOT / ".claude" / "hooks"
+CONTINUATION = "\\" + "\n"
 
 
 def run_hook(hook, root, payload=None, **environment):
@@ -42,9 +43,27 @@ def run_hook(hook, root, payload=None, **environment):
         ("docker volume prune", "would delete"),
         ("docker volume rm agentfx_postgres_data", "Refusing to remove"),
         ("docker volume rm agentfx_postgres_uat_data", "Refusing to remove"),
+        (
+            "echo safe # trailing comment\ndocker volume rm agentfx_postgres_uat_data",
+            "Refusing to remove",
+        ),
+        ("cat <<'EOF'\nIt's text\nEOF\ngit push origin main", "Never push to `main`"),
+        ("cat <<'EOF'\nno terminator", "cannot inspect the Bash command"),
+        ("cat <<\nEOF", "cannot inspect the Bash command"),
+        ("echo trailing\\", "cannot inspect the Bash command"),
+        ('echo "$(git push origin main)"', "Never push to `main`"),
+        ("echo $(( $(git push origin main) + 1 ))", "Never push to `main`"),
+        ('echo "$((git push origin main); echo ok)"', "Never push to `main`"),
+        ('echo "$((1 << 4', "cannot inspect the Bash command"),
+        ('echo "$(unterminated', "cannot inspect the Bash command"),
+        ("git push origin main; echo 'unterminated", "cannot inspect the Bash command"),
         ("make e2e PROFILE=uat", "may only run"),
         ("E2E_PROFILE=dev make e2e", "may only run"),
         ("export E2E_PROFILE=uat; ./scripts/run-e2e-tests.sh", "may only run"),
+        (
+            "E2E_PROFILE=uat; export E2E_PROFILE; ./scripts/run-e2e-tests.sh",
+            "may only run",
+        ),
         (".venv/bin/pytest tests/unit", "Bare pytest"),
         ("python3 -m pytest", "Bare pytest"),
         ("npx vitest", "skips the parity"),
@@ -69,6 +88,14 @@ def run_hook(hook, root, payload=None, **environment):
             "Refusing DROP",
         ),
         (
+            f"docker exec agentfx-postgres-uat {CONTINUATION} psql -c 'DROP TABLE candles'",
+            "Refusing DROP",
+        ),
+        (
+            "docker exec -i agentfx-postgres-uat psql <<'SQL'\nTRUNCATE candles;\nSQL",
+            "Refusing DROP",
+        ),
+        (
             'docker compose exec postgres-uat psql --command="DROP TABLE candles"',
             "Refusing DROP",
         ),
@@ -80,6 +107,62 @@ def run_hook(hook, root, payload=None, **environment):
         ),
         ("alembic downgrade -1", "ENVIRONMENT=test"),
         ("ENVIRONMENT=test echo harmless && alembic downgrade -1", "ENVIRONMENT=test"),
+        (
+            "docker compose --profile uat exec -T backend-uat alembic downgrade 9a2f4b8c3e17",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "ENVIRONMENT=test docker compose exec -e ENVIRONMENT=test backend alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker exec --workdir /app agentfx-backend-uat python -m alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose exec --env=ENVIRONMENT=uat backend-test alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker exec -it -eENVIRONMENT=dev agentfx-backend-test alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker exec --env-file .env.uat agentfx-backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker exec --env-file .env.uat agentfx-backend-test alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --rm backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --pull always backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --env-from-file .env.uat backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile test run --env-from-file=.env.uat backend-test alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --rm --entrypoint alembic backend-uat downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --entrypoint=python3 backend-uat -m alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            'docker compose --profile uat run --entrypoint "alembic downgrade" backend-uat -1',
+            "test backend with ENVIRONMENT=test",
+        ),
     ],
 )
 def test_bash_guard_refuses(command, reason):
@@ -97,6 +180,16 @@ def test_bash_guard_refuses(command, reason):
         "git push origin agent/AFX-101-hooks",
         "git push --force-with-lease origin agent/AFX-101-hooks",
         "git status && git diff --stat",
+        "echo '# literal' # docker volume prune",
+        "printf '%s' foo#bar; git status",
+        "cat <<'EOF'\nIt's text containing docker volume prune\nEOF\ngit status",
+        "gh pr create --base main --head agent/AFX-101-hooks --body \"$(cat <<'EOF'\nLone \" quote and it's fine\nEOF\n)\"",
+        "cat <<-'A' <<B\n\tE2E_PROFILE=uat\n\tA\npytest\nB\ngit status",
+        'echo "$((1 << 4))"',
+        "echo $(( (1 << 4) + 2 ))",
+        "echo $((echo a); echo b)",
+        "echo $((echo a); (echo b))",
+        "printf '%s' '<<' '#'; git status",
         "docker compose --profile test down -v",
         "docker compose --profile dev down",
         "docker volume rm agentfx_postgres_test_data",
@@ -106,6 +199,7 @@ def test_bash_guard_refuses(command, reason):
         "ENVIRONMENT=test PYTHONPATH=src .venv/bin/pytest tests/unit",
         "docker compose --profile test exec backend-test pytest",
         "gh pr create --base main --head agent/AFX-101-hooks",
+        f"gh pr create --base main {CONTINUATION} --head agent/AFX-101-hooks",
         "gh pr create -B main -Hagent/AFX-101-hooks",
         "gh pr view 42",
         "gh pr checks 42",
@@ -113,6 +207,12 @@ def test_bash_guard_refuses(command, reason):
         'docker exec agentfx-postgres-uat psql -c "SELECT 1; SELECT 2;"',
         "ENVIRONMENT=test alembic downgrade -1",
         "alembic upgrade head",
+        "docker compose --profile test exec -T backend-test alembic downgrade -1",
+        "docker compose --profile test run --rm backend-test alembic downgrade -1",
+        "docker compose --profile test run --rm --entrypoint alembic backend-test downgrade -1",
+        "docker exec -e ENVIRONMENT=test agentfx-backend-test alembic downgrade -1",
+        "docker compose --profile uat exec backend-uat alembic upgrade head",
+        "docker compose exec backend echo alembic downgrade -1",
         "cd portal/web && npm run test:watch",
     ],
 )
