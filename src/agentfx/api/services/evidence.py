@@ -410,14 +410,34 @@ def _runner_logs(run_id: str):
     )
 
 
-def _is_hold_close(outputs: dict) -> bool:
+def _hold_close_reason(outputs: dict) -> ExitReason | None:
     reason = outputs.get("close_reason")
-    return isinstance(reason, str) and bool(
-        re.fullmatch(
-            r"min_hold ended with price \d+\.\d+ already past stop level \d+\.\d+",
-            reason,
-        )
+    if not isinstance(reason, str):
+        return None
+    match = re.fullmatch(
+        r"min_hold ended with price \d+\.\d+ already past (stop|target) level \d+\.\d+",
+        reason,
     )
+    return match[1] if match else None
+
+
+def _walk_close_reason(outputs: dict) -> ExitReason | None:
+    reason = outputs.get("close_reason")
+    if not isinstance(reason, str):
+        return None
+    walk_exit = re.fullmatch(
+        r"walk-driven exit at bar ([^ ]+): (stop|target|max_hold|opposite_flip)",
+        reason,
+    )
+    flip = re.fullmatch(r"walk-driven opposite_flip at bar ([^ ]+)", reason)
+    match = walk_exit or flip
+    if match is None:
+        return None
+    try:
+        datetime.fromisoformat(match[1])
+    except ValueError:
+        return None
+    return walk_exit[2] if walk_exit else "opposite_flip"
 
 
 def _hold_close_log(
@@ -447,7 +467,10 @@ def _hold_close_log(
         )
         .limit(2)
     ).all()
-    if len(matches) == 1 and _is_hold_close(_mapping(matches[0].outputs_json)):
+    if (
+        len(matches) == 1
+        and _hold_close_reason(_mapping(matches[0].outputs_json)) == "stop"
+    ):
         return matches[0]
     return None
 
@@ -663,7 +686,11 @@ def _runner_item(log: DecisionLog) -> RunnerDecision:
     outputs = _mapping(log.outputs_json)
     broker_pips, broker_kind = _broker_stop(outputs)
     exit_reason = outputs.get("exit_reason")
-    hold_close = _is_hold_close(outputs)
+    hold_reason = None
+    if log.action == "USER_POSITION_CLOSED":
+        hold_reason = _hold_close_reason(outputs)
+        if exit_reason not in _EXIT_REASONS:
+            exit_reason = hold_reason or _walk_close_reason(outputs)
     trade_id = outputs.get("trade_id")
     return RunnerDecision(
         id=log.id,
@@ -678,13 +705,9 @@ def _runner_item(log: DecisionLog) -> RunnerDecision:
         broker_stop_kind=broker_kind,
         stop_loss_price=_number(outputs.get("stop_loss_price")),
         take_profit_price=_number(outputs.get("take_profit_price")),
-        exit_reason=exit_reason
-        if exit_reason in _EXIT_REASONS
-        else "stop"
-        if hold_close
-        else None,
+        exit_reason=exit_reason if exit_reason in _EXIT_REASONS else None,
         exit_price=_number(outputs.get("exit_price")),
-        hold_end_market_close=hold_close,
+        hold_end_market_close=hold_reason is not None,
     )
 
 

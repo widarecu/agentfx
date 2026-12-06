@@ -287,6 +287,51 @@ def test_allowed_orders_equity_and_decisions_are_shaped_and_paper_scoped(evidenc
     assert evidence.whoami().environment == "staging"
 
 
+@pytest.mark.parametrize(
+    ("reason", "expected", "hold_close"),
+    [
+        ("walk-driven exit at bar 2026-12-04T06:30:00+00:00: stop", "stop", False),
+        ("walk-driven exit at bar 2026-12-04T06:30:00+00:00: target", "target", False),
+        (
+            "walk-driven exit at bar 2026-12-04T06:30:00+00:00: max_hold",
+            "max_hold",
+            False,
+        ),
+        (
+            "walk-driven opposite_flip at bar 2026-12-04T06:30:00+00:00",
+            "opposite_flip",
+            False,
+        ),
+        (
+            "min_hold ended with price 0.66700 already past target level 0.66600",
+            "target",
+            True,
+        ),
+        ("walk-driven exit at bar RUNNER_SECRET: stop", None, False),
+    ],
+)
+def test_runner_decisions_normalize_known_close_reasons(
+    evidence_db, reason, expected, hold_close
+):
+    db = evidence_db
+    run = _run()
+    db.add_all(
+        [
+            run,
+            _runner_log("close", run.id, "USER_POSITION_CLOSED", close_reason=reason),
+        ]
+    )
+    db.commit()
+    [item] = (
+        EvidenceQueries(db.get_bind(), agent="qa")
+        .decisions(run.id, source="runner")
+        .items
+    )
+    assert item.exit_reason == expected
+    assert item.hold_end_market_close is hold_close
+    assert "RUNNER_SECRET" not in item.model_dump_json()
+
+
 def test_keyset_cursor_limits_windows_and_call_results(evidence_db):
     db = evidence_db
     db.add_all(_run(f"r{i:03}") for i in range(205))
