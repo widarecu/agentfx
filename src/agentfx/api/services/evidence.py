@@ -455,6 +455,7 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
     granularity = run_granularity(run)
     broker_ids = {t.broker_trade_id for t in trades if t.broker_trade_id}
     entry_logs = {}
+    replacement_logs: dict[str, list[DecisionLog]] = {}
     if broker_ids:
         broker_key = cast(
             DecisionLog.outputs_json["broker_trade_id"].as_string(), String
@@ -462,13 +463,19 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
         logs = db.scalars(
             _runner_logs(run.id)
             .where(
-                DecisionLog.action == "USER_ORDER_PLACED",
+                DecisionLog.action.in_(
+                    ("USER_ORDER_PLACED", "USER_EXIT_ORDERS_PLACED")
+                ),
                 broker_key.in_(broker_ids),
             )
             .order_by(DecisionLog.created_at.desc(), DecisionLog.id.desc())
         )
         for log in logs:
-            entry_logs.setdefault(str(log.outputs_json["broker_trade_id"]), log)
+            broker_trade_id = str(log.outputs_json["broker_trade_id"])
+            if log.action == "USER_ORDER_PLACED":
+                entry_logs.setdefault(broker_trade_id, log)
+            elif log.outputs_json.get("stop_loss_order_id"):
+                replacement_logs.setdefault(broker_trade_id, []).append(log)
 
     items = []
     for trade in trades:
@@ -520,6 +527,25 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
         )
         if hold_log:
             evidence_ids.append(hold_log)
+        replacement = None
+        if (
+            not hold_log
+            and exit_rules
+            and exit_rules.eval_mode == "wick"
+            and trade.exit_reason == "stop"
+            and entry_time
+            and exit_time
+        ):
+            replacement = next(
+                (
+                    log
+                    for log in replacement_logs.get(trade.broker_trade_id, ())
+                    if _replacement_matches_exit(log, entry_time, exit_time)
+                ),
+                None,
+            )
+        if replacement is not None:
+            evidence_ids.append(replacement.id)
         facts = dict(
             configured_stop_pips=exit_rules.stop_pips if exit_rules else None,
             min_hold_bars=exit_rules.min_hold_bars if exit_rules else None,
@@ -533,6 +559,7 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             exit_reason=trade.exit_reason,
             is_closed=exit_time is not None,
             hold_end_market_close=hold_log is not None,
+            strategy_stop_replaced=replacement is not None,
             **facts,
         )
         items.append(
@@ -555,6 +582,21 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             )
         )
     return items
+
+
+def _replacement_matches_exit(
+    log: DecisionLog, entry: datetime, exit: datetime
+) -> bool:
+    placed = _utc(log.created_at)
+    if placed is None or placed < entry:
+        return False
+    if placed <= exit:
+        return True
+    # An immediate broker fill can predate the runner's placement log.
+    return (
+        log.outputs_json.get("filled_immediately") is True
+        and placed - exit <= _CLOSE_LOG_WINDOW
+    )
 
 
 def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:

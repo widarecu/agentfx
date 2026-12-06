@@ -30,6 +30,7 @@ def attribute_stop(
     broker_stop_kind: BrokerStopKind | None = None,
     exit_distance_pips: float | None = None,
     hold_end_market_close: bool = False,
+    strategy_stop_replaced: bool = False,
     is_closed: bool = True,
 ) -> StopAttribution:
     if not is_closed:
@@ -65,6 +66,12 @@ def attribute_stop(
             "strategy_at_hold_end",
             "The runner logged a market close as it ended the minimum hold, "
             f"with the exit {exit_distance_pips:g} pips against entry.",
+        )
+    if stop_mode == "wick" and strategy_stop_replaced:
+        return StopAttribution(
+            "strategy",
+            f"The runner replaced the wide broker stop with the strategy stop before this exit, "
+            f"which filled {exit_distance_pips:g} pips against entry.",
         )
     if bars_held is None or bars_held < 0:
         return StopAttribution("unknown", "The completed candle count is unavailable.")

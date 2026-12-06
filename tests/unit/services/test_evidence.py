@@ -166,6 +166,51 @@ def test_trade_attribution_uses_deployed_strategy_completed_bars_and_scoped_logs
     assert "SECRET" not in detail.model_dump_json()
 
 
+@pytest.mark.parametrize(
+    ("seconds_from_exit", "immediate", "order_id", "expected"),
+    [
+        (-3, False, "202", "strategy"),
+        (1, True, "202", "strategy"),
+        (1, False, "202", "catastrophic"),
+        (-3, False, None, "catastrophic"),
+    ],
+)
+def test_successful_wick_replacement_prevents_crediting_the_canceled_entry_stop(
+    evidence_db,
+    seconds_from_exit,
+    immediate,
+    order_id,
+    expected,
+):
+    db = evidence_db
+    run = _run(stop_pips=9, min_hold_bars=10, max_hold_bars=20, eval_mode="wick")
+    replacement = _runner_log(
+        "replacement",
+        run.id,
+        "USER_EXIT_ORDERS_PLACED",
+        broker_trade_id="123",
+        stop_loss_order_id=order_id,
+        stop_loss_price=0.66084,
+        filled_immediately=immediate,
+    )
+    replacement.created_at = NOW + timedelta(hours=5, seconds=seconds_from_exit)
+    db.add_all(
+        [
+            run,
+            _trade("tr_stop", run.id),
+            _runner_log(
+                "entry", run.id, broker_trade_id="123", catastrophic_sl_pips=42
+            ),
+            replacement,
+        ]
+    )
+    db.commit()
+    [item] = EvidenceQueries(db.get_bind(), agent="qa").trade("tr_stop").items
+    assert item.stop_applied == expected
+    assert item.broker_stop_pips == 42
+    assert ("replacement" in item.evidence_ids) == (expected == "strategy")
+
+
 def test_allowed_orders_equity_and_decisions_are_shaped_and_paper_scoped(evidence_db):
     db = evidence_db
     db.add_all(
