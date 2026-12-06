@@ -1,0 +1,76 @@
+import pytest
+
+from agentfx.core.stop_attribution import attribute_stop
+
+
+@pytest.mark.parametrize(
+    ("changes", "verdict"),
+    [
+        ({}, "strategy"),
+        ({"exit_reason": "target"}, "none"),
+        ({"exit_reason": None}, "unknown"),
+        ({"broker_stop_pips": None}, "unknown"),
+        ({"broker_stop_kind": "unrecognized"}, "unknown"),
+        ({"exit_distance_pips": -5}, "unknown"),
+        ({"min_hold_bars": 20, "exit_distance_pips": 12}, "unknown"),
+        (
+            {
+                "min_hold_bars": 20,
+                "broker_stop_kind": "catastrophic",
+                "exit_distance_pips": 42,
+            },
+            "catastrophic",
+        ),
+        # AFX-211: 41.3 pips against a 14-pip wick stop after 13 M30 bars.
+        ({"exit_distance_pips": 41.3}, "failsafe"),
+        ({"exit_distance_pips": 41.3, "broker_stop_pips": 100}, "strategy"),
+        ({"exit_distance_pips": 41.3, "min_hold_bars": None}, "unknown"),
+        # AFX-212: a 9-pip stop exiting 39–45 pips away after 10 M30 bars.
+        (
+            {
+                "configured_stop_pips": 9,
+                "bars_held": 10,
+                "min_hold_bars": 10,
+                "broker_stop_pips": 100,
+                "exit_distance_pips": 42,
+                "stop_mode": "close",
+            },
+            "strategy_at_hold_end",
+        ),
+        (
+            {
+                "configured_stop_pips": 9,
+                "bars_held": 10,
+                "min_hold_bars": 10,
+                "broker_stop_pips": 100,
+                "exit_distance_pips": 39.6,
+                "hold_end_market_close": True,
+            },
+            "strategy_at_hold_end",
+        ),
+        (
+            {
+                "configured_stop_pips": 9,
+                "bars_held": 10,
+                "min_hold_bars": 10,
+                "broker_stop_pips": 100,
+                "exit_distance_pips": 45,
+            },
+            "unknown",
+        ),
+    ],
+)
+def test_attribute_stop(changes, verdict):
+    facts = {
+        "exit_reason": "stop",
+        "configured_stop_pips": 14,
+        "min_hold_bars": 0,
+        "stop_mode": "wick",
+        "bars_held": 13,
+        "broker_stop_pips": 42,
+        "broker_stop_kind": "failsafe",
+        "exit_distance_pips": 14.5,
+    }
+    result = attribute_stop(**(facts | changes))
+    assert result.stop_applied == verdict
+    assert result.explanation

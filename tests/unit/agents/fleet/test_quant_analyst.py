@@ -93,10 +93,17 @@ def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
         qa,
         "_call_sonnet",
         lambda snapshot: Mock(
+            spec=qa.LLMCallResult,
             output=qa.QADivergenceReport(
                 headline="QA",
                 work_orders=[qa.QAWorkOrder(title=f"Finding for {snapshot['run_id']}")],
-            )
+            ),
+            reasoning="",
+            model="",
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            usd_cost=0,
         ),
     )
     monkeypatch.setattr(qa, "load_case_readiness", readiness)
@@ -118,34 +125,51 @@ def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
     ]
 
 
-def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
-    from agentfx.api.models.evolution import StrategyGenome, ValidationFold
-    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db):
+    from agentfx.api.models import (
+        EvidenceCall,
+        Run,
+        RunEnvironment,
+        Trade,
+        ValidationFold,
+    )
 
     entered = datetime(2026, 11, 20, tzinfo=UTC)
     exited = datetime(2026, 11, 21, tzinfo=UTC)
     validated = datetime(2026, 11, 19, tzinfo=UTC)
-    db = MagicMock()
-    run = Run(id="r1", strategy_genome_id="genome_1")
-    genome = StrategyGenome(id="genome_1")
-    db.get.side_effect = lambda model, _id: {Run: run, StrategyGenome: genome}[model]
-    trade = Trade(id="trade_1", entry_timestamp=entered, exit_timestamp=exited, pnl=-7)
-    fold = ValidationFold(genome_id="genome_1", created_at=validated)
-    queries = {
-        model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
-    }
-    queries[
-        Trade
-    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
-        trade
-    ]
-    queries[
-        PaperEquitySnapshot
-    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
-    queries[ValidationFold].filter.return_value.all.return_value = [fold]
-    db.query.side_effect = queries.__getitem__
-
-    snapshot = qa._snapshot_run(db, run_id="r1")
+    evidence_db.add_all(
+        [
+            Run(
+                id="r1",
+                strategy_genome_id="genome_1",
+                pair="AUD_USD",
+                environment=RunEnvironment.PAPER,
+                parameters={"granularity": "M30"},
+            ),
+            Trade(
+                id="trade_1",
+                run_id="r1",
+                entry_timestamp=entered,
+                exit_timestamp=exited,
+                side="buy",
+                entry_price=0.66,
+                quantity=100,
+                pnl=-7,
+            ),
+            ValidationFold(
+                id="fold_1",
+                genome_id="genome_1",
+                created_at=validated,
+                fold_index=0,
+                fold_start=validated,
+                fold_end=entered,
+                is_oos=True,
+                passed_gate_b=True,
+            ),
+        ]
+    )
+    evidence_db.commit()
+    snapshot = qa._snapshot_run(evidence_db, run_id="r1")
 
     assert snapshot["trades_recent"][0]["id"] == "trade_1"
     assert snapshot["trades_recent"][0]["entry_time"] == entered.isoformat()
@@ -153,43 +177,66 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     assert snapshot["trades_recent"][0]["exit_time"] == exited.isoformat()
     assert snapshot["genome"]["id"] == "genome_1"
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
+    calls = evidence_db.query(EvidenceCall).order_by(EvidenceCall.id).all()
+    assert [
+        (call.agent, call.question["endpoint"], call.item_count) for call in calls
+    ] == [
+        ("qa", "run", 1),
+        ("qa", "trades", 1),
+        ("qa", "equity", 0),
+    ]
+    assert all(
+        call.run_id == "r1" and call.result == "ok" and call.created_at
+        for call in calls
+    )
+    assert calls[1].evidence_ids == ["trade_1"]
     exit_id = snapshot["trades_recent"][0]["exit_evidence_id"]
     assert qa.observe(0, "Exit", [exit_id], snapshot).evidence == (
         qa.FindingEvidence(exit_id, exited.isoformat(), -7),
     )
 
 
-def test_evidence_timestamp_fallbacks_from_run_and_log_capture(monkeypatch):
-    from agentfx.api.models.evolution import StrategyGenome, ValidationFold
-    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+def test_evidence_timestamp_fallbacks_from_run_and_log_capture(
+    monkeypatch, evidence_db
+):
+    from agentfx.api.models import Run, RunEnvironment, StrategyGenome
+    from agentfx.api.models.evolution import GenomeOrigin
 
     created = datetime(2026, 11, 20, tzinfo=UTC)
     exited = datetime(2026, 11, 21, tzinfo=UTC)
     activity = datetime(2026, 11, 22, tzinfo=UTC)
-    db = MagicMock()
-    models = {
-        Run: Run(id="r1", strategy_genome_id="g1", updated_at=activity),
-        StrategyGenome: StrategyGenome(id="g1", created_at=created),
-    }
-    db.get.side_effect = lambda model, _: models[model]
-    queries = {
-        model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
-    }
-    created_trade = Trade(id="created", exit_timestamp=exited)
-    created_trade.created_at = created
-    queries[
-        Trade
-    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = [
-        created_trade,
-        Trade(id="exited", exit_timestamp=exited),
-        Trade(id="activity"),
+    evidence_db.add_all(
+        [
+            Run(
+                id="r1",
+                strategy_genome_id="g1",
+                pair="AUD_USD",
+                environment=RunEnvironment.PAPER,
+                parameters={"granularity": "M30"},
+                created_at=created,
+                updated_at=activity,
+            ),
+            StrategyGenome(
+                id="g1",
+                created_at=created,
+                generation_id="gen1",
+                origin=GenomeOrigin.SEED,
+                dsl_json={},
+            ),
+        ]
+    )
+    evidence_db.commit()
+    snapshot = qa._snapshot_run(evidence_db, run_id="r1")
+    # Older or incomplete snapshot payloads may lack trade entry timestamps.
+    snapshot["trades_recent"] = [
+        {
+            "id": "created",
+            "created_at": created.isoformat(),
+            "exit_time": exited.isoformat(),
+        },
+        {"id": "exited", "exit_time": exited.isoformat()},
+        {"id": "activity"},
     ]
-    queries[
-        PaperEquitySnapshot
-    ].filter.return_value.order_by.return_value.limit.return_value.all.return_value = []
-    queries[ValidationFold].filter.return_value.all.return_value = []
-    db.query.side_effect = queries.__getitem__
-    snapshot = qa._snapshot_run(db, run_id="r1")
     ids = ["created", "exited", "activity", "g1"]
     items = qa._cited_evidence(ids, qa.snapshot_evidence(snapshot))
     assert [item.observed_at for item in items] == [
@@ -221,21 +268,21 @@ def test_evidence_timestamp_fallbacks_from_run_and_log_capture(monkeypatch):
     ]
 
 
-def test_trade_free_run_cites_when_silence_threshold_was_crossed():
-    from agentfx.api.models.run import Run, RunStatus, Trade
+def test_trade_free_run_cites_when_silence_threshold_was_crossed(evidence_db):
+    from agentfx.api.models.run import Run, RunEnvironment, RunStatus, Trade
     from agentfx.integrations.linear_client import FilingResult
 
     run = Run(
         id="run_1",
+        pair="AUD_USD",
+        environment=RunEnvironment.PAPER,
         parameters={"granularity": "M30"},
         status=RunStatus.RUNNING,
         created_at=datetime(2026, 11, 27, tzinfo=UTC),
     )
-    db = MagicMock()
-    db.get.return_value = run
-    query = db.query.return_value.filter.return_value
-    query.order_by.return_value.limit.return_value.all.return_value = []
-    query.filter.return_value.count.return_value = 0
+    db = evidence_db
+    db.add(run)
+    db.commit()
     deadline = datetime(2026, 11, 28, tzinfo=UTC)
     assert qa._run_has_meaningful_activity(db, run=run, now=deadline)
     before = qa._snapshot_run(db, run_id=run.id, now=deadline - timedelta(seconds=1))
@@ -265,11 +312,108 @@ def test_trade_free_run_cites_when_silence_threshold_was_crossed():
         qa.FindingEvidence(evidence_id, deadline.isoformat()),
     )
 
-    query.order_by.return_value.limit.return_value.all.side_effect = [
-        [Trade(id="open_trade", entry_timestamp=deadline)],
-        [],
-    ]
+    db.add(
+        Trade(
+            id="open_trade",
+            run_id=run.id,
+            entry_timestamp=deadline,
+            side="buy",
+            entry_price=0.66,
+            quantity=100,
+        )
+    )
+    db.commit()
     assert qa._snapshot_run(db, run_id=run.id, now=deadline)["run_silence"] is None
+
+
+def test_qa_asks_for_stop_exits_outside_snapshot_and_cites_them(evidence_db):
+    from agentfx.agents.fleet.llm import LLMCallResult
+    from agentfx.api.models import EvidenceCall, Run, RunEnvironment, Trade
+    from agentfx.integrations.linear_client import FilingResult
+
+    entered = datetime(2026, 11, 28, tzinfo=UTC)
+    exited = entered + timedelta(hours=5)
+    evidence_db.add_all(
+        [
+            Run(
+                id="r1",
+                environment=RunEnvironment.PAPER,
+                pair="AUD_USD",
+                parameters={"granularity": "M30"},
+            ),
+            Trade(
+                id="old_stop",
+                run_id="r1",
+                side="buy",
+                quantity=100,
+                entry_price=0.65,
+                entry_timestamp=entered,
+                exit_timestamp=exited,
+                exit_price=0.64,
+                exit_reason="stop",
+            ),
+            Trade(
+                id="not_stop",
+                run_id="r1",
+                side="buy",
+                quantity=100,
+                entry_price=0.65,
+                entry_timestamp=entered,
+                exit_timestamp=exited,
+                exit_price=0.66,
+                exit_reason="target",
+            ),
+        ]
+    )
+    evidence_db.commit()
+
+    def sonnet(snapshot):
+        pages = snapshot.get("evidence_follow_ups")
+        if pages:
+            assert [trade["id"] for trade in pages[0]["items"]] == ["old_stop"]
+            output = qa.QADivergenceReport(
+                work_orders=[
+                    qa.QAWorkOrder(
+                        title="Check stop", evidence_ids=["trade_exit_old_stop"]
+                    ),
+                ]
+            )
+        else:
+            output = qa.QADivergenceReport(
+                evidence_question=qa.QAEvidenceQuestion(
+                    kind="trades",
+                    exit_reason="stop",
+                )
+            )
+        return LLMCallResult(output, "", "sonnet", 100, 50, 25, 0.02)
+
+    snapshot = {"trades_recent": []}
+    with patch.object(qa, "_call_sonnet", side_effect=sonnet) as call:
+        result = qa._call_with_evidence(evidence_db, run_id="r1", snapshot=snapshot)
+    assert call.call_count == 2
+    assert (
+        result.input_tokens,
+        result.output_tokens,
+        result.cache_read_tokens,
+        result.usd_cost,
+    ) == (200, 100, 50, 0.04)
+    call_record = evidence_db.query(EvidenceCall).one()
+    assert call_record.agent == "qa"
+    assert call_record.question["filters"]["exit_reason"] == "stop"
+    assert call_record.evidence_ids == ["old_stop"]
+    with patch(
+        "agentfx.integrations.linear_client.file_finding",
+        return_value=FilingResult(filed=False),
+    ) as file:
+        qa._file_work_orders_to_linear(
+            report=result.output,
+            run_id="r1",
+            today=exited.date(),
+            snapshot=snapshot,
+        )
+    assert file.call_args.args[0].evidence_items == (
+        qa.FindingEvidence("trade_exit_old_stop", exited.isoformat()),
+    )
 
 
 class TestTechHealthKeys:
