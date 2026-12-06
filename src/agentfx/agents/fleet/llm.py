@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from math import ceil
 from typing import Any, TypeVar
 
 try:
@@ -75,11 +76,14 @@ MODEL_PRICING: dict[str, ModelPricing] = {
 }
 
 
-def estimate_max_call_cost(model: str, input_bytes: int, max_tokens: int) -> float:
-    """Conservative reservation: one token per byte and room for schema overhead."""
+def estimate_max_call_cost(
+    model: str, user_chars: int, max_tokens: int, *, system_chars: int
+) -> float:
+    """Estimate input tokens plus schema overhead and reserve the full output cap."""
     pricing = MODEL_PRICING.get(model, MODEL_PRICING["claude-opus-5"])
     return (
-        (input_bytes + 4096) * pricing.cache_write_per_mtok
+        (ceil(user_chars / 3.5) + 2048) * pricing.input_per_mtok
+        + ceil(system_chars / 3.5) * pricing.cache_write_per_mtok
         + max_tokens * pricing.output_per_mtok
     ) / 1_000_000
 
@@ -149,6 +153,7 @@ def structured_call(
     client: Any = None,
     max_retries: int = 4,
     log_details: bool = True,
+    timeout: float | None = None,
 ) -> LLMCallResult:
     """Make one structured Claude call for a fleet agent.
 
@@ -188,9 +193,10 @@ def structured_call(
         # 4 retries covers ~1–2 min of API trouble before the SDK
         # gives up; the application-level retry wrapper
         # (`structured_call_with_backoff`) covers the longer tail.
-        client = anthropic.Anthropic(
-            max_retries=max_retries, **({} if log_details else {"timeout": 90.0})
-        )
+        if timeout is None and not log_details:
+            timeout = 90.0
+        kwargs = {"timeout": timeout} if timeout is not None else {}
+        client = anthropic.Anthropic(max_retries=max_retries, **kwargs)
 
     try:
         # Use streaming (not `messages.parse`) because Sonnet 5 with

@@ -491,7 +491,7 @@ def test_pause_notice_does_not_suppress_findings_after_recovery(sweep, monkeypat
     (row,) = _rows(db)
     assert row.pause_notified and not row.feedback_notified
     assert "review budget is 0" in comment.call_args.args[1]
-    assert not gh.posts
+    assert "review budget is 0" in gh.posts[-1][3]
     resume.assert_not_called()
 
     monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 2)
@@ -499,7 +499,7 @@ def test_pause_notice_does_not_suppress_findings_after_recovery(sweep, monkeypat
     reviewer.poll_pipeline_reviews(db, now=NOW)
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert row.pause_notified and row.feedback_notified
-    assert _visible_posts(gh) == [
+    assert _visible_posts(gh)[1:] == [
         (
             7,
             HEAD,
@@ -542,11 +542,24 @@ def test_daily_caps_pause_before_next_model_call(sweep, monkeypatch, limit):
     )
     monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert [r.status for r in _rows(db)] == ["approved", "paused"]
+    gh.add(9)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert [r.status for r in _rows(db)] == ["approved", "paused", "paused"]
     assert _rows(db)[1].pause_day == NOW.date()
     call.assert_called_once()
     comment.assert_called_once()
     assert "daily cap" in comment.call_args.args[1]
+    cap = "review count limit" if limit.endswith("REVIEWS_PER_DAY") else "review budget"
+    assert [(number, event) for number, _, event, _ in gh.posts] == [
+        (7, "APPROVE"),
+        (8, "COMMENT"),
+        (9, "COMMENT"),
+    ]
+    for _, _, _, body in gh.posts[1:]:
+        assert cap in body
+        assert "2026-11-30 00:00 UTC" in body
+        assert "Wilson can approve" in body
 
 
 @pytest.mark.parametrize(
@@ -571,14 +584,15 @@ def test_disabled_budget_pauses_then_reviews_same_head(
         0,
     )
     assert "until the budget is raised" in comment.call_args.args[1]
-    assert not gh.posts
+    assert len(gh.posts) == 1
+    assert "review budget is 0" in gh.posts[0][3]
     call.assert_not_called()
     comment.assert_called_once()
 
     monkeypatch.setattr(reviewer.settings, setting, restored)
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert row.pause_day is None
-    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    assert _visible_posts(gh)[1:] == [(7, HEAD, "APPROVE", "Looks good.")]
 
 
 def test_unaffordable_review_gets_comment_without_pausing_queue(sweep, monkeypatch):
@@ -634,6 +648,67 @@ def test_unreviewable_diff_only_gets_comment(sweep, failure):
     call.assert_not_called()
     assert gh.posts == [(7, HEAD, "COMMENT", reviewer.DIFF_NOTICE)]
     assert _rows(db)[0].status == "skipped_too_large"
+
+
+def test_reviews_diff_the_size_of_pr_244_and_scales_timeout(sweep):
+    db, gh, _, call, _ = sweep
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    small_call = call.call_args
+    gh.add(8)
+    gh.diff.return_value = (
+        f"diff --git a/{CI_PATH} b/{CI_PATH}\n"
+        f"--- a/{CI_PATH}\n+++ b/{CI_PATH}\n@@ -1,0 +1,1147 @@\n"
+        + ("+" + "x" * 91 + "\n")
+        * 1147
+    )
+    assert 106_000 < len(gh.diff.return_value) < 108_000
+
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    assert _visible_posts(gh)[-1] == (8, HEAD, "APPROVE", "Looks good.")
+    assert json.loads(call.call_args.kwargs["user"])["diff"] == gh.diff.return_value
+    assert 90 <= small_call.kwargs["timeout"] < call.call_args.kwargs["timeout"] < 300
+
+    gh.add(9, body="more context " * 12_000)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert call.call_args.kwargs["timeout"] == 300
+    assert _visible_posts(gh)[-1] == (9, HEAD, "APPROVE", "Looks good.")
+
+
+def test_full_prompt_cap_counts_instructions_and_history_and_rechecks_edits(
+    sweep, monkeypatch
+):
+    db, gh, _, call, _ = sweep
+    gh.post_review(7, NEW, "APPROVE", "x" * 2000)
+    gh.posts.clear()
+    gh.pulls[7]["body"] = "review context " * 2000
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload_length = len(call.call_args.kwargs["user"])
+    assert payload_length > len(DIFF) + len(reviewer.SYSTEM_PROMPT)
+
+    gh.add(8, body=gh.pulls[7]["body"])
+    gh.post_review(8, NEW, "APPROVE", "x" * 2000)
+    gh.posts.clear()
+    monkeypatch.setattr(
+        reviewer.settings, "AGENT_REVIEWER_MAX_PROMPT_CHARS", payload_length
+    )
+    call.reset_mock()
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call.assert_not_called()
+    assert gh.posts == [(8, HEAD, "COMMENT", reviewer.PROMPT_NOTICE)]
+    row = _rows(db)[1]
+    assert row.attempts == row.daily_attempts == 0
+
+    gh.pulls[8]["body"] = "Shortened description."
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert _visible_posts(gh) == [
+        (8, HEAD, "COMMENT", reviewer.PROMPT_NOTICE),
+        (8, HEAD, "APPROVE", "Looks good."),
+    ]
+    assert row.status == "approved"
 
 
 def test_moved_head_discards_model_result_and_reviews_new_head(sweep):
