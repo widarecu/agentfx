@@ -58,7 +58,11 @@ from agentfx.api.workers.market_calendar import market_closure_at
 from agentfx.core.deflated_sharpe import SharpeSample, deflated_sharpe
 from agentfx.core.dsl import StrategySpec
 from agentfx.core.dsl.perturb import PERTURBATION, ParameterVariant, perturbed_variants
-from agentfx.core.gates import GATE_B_THRESHOLDS, evaluate_gate_b
+from agentfx.core.gates import (
+    GATE_B_THRESHOLDS,
+    evaluate_gate_b,
+    format_drawdown_breach,
+)
 from agentfx.core.metrics import daily_equity_from_trade_ledger
 from agentfx.core.regime import RegimeTag
 from agentfx.core.validation import (
@@ -405,7 +409,7 @@ def _fold_floor_failures(
         failures.append(f"CAGR {cagr * 100:+.1f}% is not profitable")
     max_dd = abs(_as_float(metrics.get("max_drawdown"), default=1.0))
     if max_dd > cap:
-        failures.append(f"Max DD {max_dd * 100:.1f}% > cap {cap * 100:.0f}%")
+        failures.append(format_drawdown_breach(max_dd, cap))
     return failures
 
 

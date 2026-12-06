@@ -764,6 +764,15 @@ class TestEveryOosFoldProfitable:
         assert result.oos_evaluations[-1].passed_gate_b is True
         assert result.oos_evaluations[-1].gate_b_failures == []
 
+    def test_fold_drawdown_reason_displays_sub_percent_breach(self) -> None:
+        oos = [{**_passing_metrics(), "max_drawdown": -0.005} for _ in range(4)]
+        oos.append({**_passing_metrics(), "max_drawdown": -0.0086})
+        result = self._validate(oos, gate_b_overrides={"max_drawdown": 0.00666})
+        assert result.oos_evaluations[-1].gate_b_failures == [
+            "Max DD 0.86% > cap 0.67%"
+        ]
+        assert result.validation_failures == ["OOS fold 5/5: Max DD 0.86% > cap 0.67%"]
+
 
 # ─────────────────────────────────────────────────────────────────────────
 # Sealed final holdout (AFX-151)

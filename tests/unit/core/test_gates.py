@@ -69,6 +69,27 @@ class TestEvaluateGateB:
         assert passes is False
         assert any("Max DD" in f for f in failures)
 
+    @pytest.mark.parametrize(
+        ("drawdown", "cap", "message"),
+        [
+            (0.0086, 0.00666, "Max DD 0.86% > cap 0.67%"),
+            (0.006661, 0.00666, "Max DD 0.6661% > cap 0.666%"),
+            (0.1001, 0.1, "Max DD 10.01% > cap 10%"),
+        ],
+    )
+    def test_drawdown_reason_displays_the_breach(self, drawdown, cap, message) -> None:
+        metrics = {
+            "sharpe": 1.5,
+            "max_drawdown": -drawdown,
+            "hit_rate": 0.55,
+            "n_trades": 500,
+            "cagr": 0.20,
+        }
+        assert evaluate_gate_b(metrics, overrides={"max_drawdown": cap}) == (
+            False,
+            [message],
+        )
+
     def test_fails_low_hit_rate(self) -> None:
         metrics = {
             "sharpe": 1.5,
