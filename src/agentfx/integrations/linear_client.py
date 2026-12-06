@@ -49,6 +49,10 @@ _FINGERPRINT_MARKER = "**Fingerprint:**"
 _OPEN_STATES = {"triage", "backlog", "unstarted", "started"}
 _EVIDENCE_MARKER = "**Evidence IDs:**"
 _EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
+_LEGACY_POOL_LEASE = re.compile(
+    r"(?:^|; )(account_id=[^\s;]+ run_id=[^\s;]+ lease_expires_at=[^\s;]+)(?=; |\r?$)",
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -606,9 +610,13 @@ def _read_comments(client: requests.Session, issue_id: str) -> list[dict]:
 
 def _cited_evidence_ids(spec: FindingSpec, history: list[str]) -> set[str]:
     cited = set()
+    pool_items = [item for item in spec.evidence_items if item.id.startswith("pool_")]
     for body in history:
         tokens = set(_EVIDENCE_ID.findall(body))
         cited.update(tokens)
+        if pool_items:
+            leases = set(_LEGACY_POOL_LEASE.findall(body))
+            cited.update(item.id for item in pool_items if item.detail in leases)
         if spec.source_label == "PE agent" and spec.evidence:
             note = " ".join(spec.evidence.split())
             if any(
