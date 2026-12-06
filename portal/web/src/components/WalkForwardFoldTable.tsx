@@ -1,14 +1,9 @@
 /**
  * WalkForwardFoldTable — renders the per-fold metrics for a genome.
  *
- * The OOS fold (is_oos=True) is highlighted because that's the fold the
- * validator's Gate B applies to. Training-fold metrics are recorded for
- * the audit trail but don't gate promotion.
- *
- * Each metric cell is independently colored against the Gate B threshold
- * (green = passes that threshold, red = fails) so a reader can answer at
- * a glance: "why did this fold fail?" — was it Sharpe, max DD, hit rate,
- * or trade count?
+ * OOS folds are highlighted because only they count toward validation.
+ * Metric colors compare values with the default aggregate Gate B thresholds;
+ * the per-fold flag reports the separate profitability and drawdown checks.
  *
  * Gate B thresholds are mirrored from `src/agentfx/core/gates.py`
  * (MVP_CONSTRAINTS). Changing them is a roadmap-level decision; the
@@ -120,7 +115,12 @@ export default function WalkForwardFoldTable({
               >
                 CAGR (≥ {(GATE_B.minCagr * 100).toFixed(0)}%/yr)
               </th>
-              <th className="px-3 py-2 text-center font-medium">Gate B</th>
+              <th
+                className="px-3 py-2 text-center font-medium"
+                title="OOS folds pass if they are profitable after costs and maximum drawdown is within the configured Gate B cap. Training folds are not judged."
+              >
+                Gate B (per fold)
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
@@ -272,7 +272,9 @@ export default function WalkForwardFoldTable({
                     {formatPct(f.cagr)}
                   </td>
                   <td className="px-3 py-2 text-center">
-                    {f.passed_gate_b ? (
+                    {!f.is_oos ? (
+                      <span className="text-slate-500 dark:text-slate-400">n/a</span>
+                    ) : f.passed_gate_b ? (
                       <span className="inline-block px-2 py-0.5 text-xs rounded bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300">
                         pass
                       </span>
@@ -289,12 +291,11 @@ export default function WalkForwardFoldTable({
         </table>
       </div>
       <p className="text-xs text-slate-500 dark:text-slate-400 italic">
-        Each metric cell is colored by whether it passes its Gate B
-        threshold independently. Hover any cell to see the threshold and
-        the delta from it. With multiple OOS folds, the validator's
-        promotion verdict uses the <strong>median</strong> across them
-        for Sharpe / MaxDD / hit-rate / CAGR (sum for trade count) — so
-        one bad slice no longer poisons the whole result.
+        Metric colors compare each value with the default aggregate Gate B
+        thresholds; they do not determine the per-fold flag. The validator
+        checks Gate B on the combined OOS results and separately requires
+        every OOS fold to pass the profitability and drawdown checks.
+        Previously saved flags may still reflect the full Gate B rule.
       </p>
       <OosMedianSummary folds={folds} />
       <ConditionalEdgeBadge folds={folds} />
