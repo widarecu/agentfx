@@ -77,16 +77,17 @@ def _usd_spent_month_to_date(db: Session, *, today: date) -> float:
     return float(total or 0.0)
 
 
-def is_within_daily_budget(db: Session, *, today: date | None = None) -> bool:
+def is_within_daily_budget(
+    db: Session, *, today: date | None = None, max_fraction: float = 1.0
+) -> bool:
     """Return True iff today's cumulative fleet spend is under the cap.
 
-    The cap is `settings.AGENT_FLEET_DAILY_USD_CAP`. When the cap is
-    exceeded, the orchestrator skips the next scheduled run and the
-    caller is responsible for logging + alerting.
+    The cap is `settings.AGENT_FLEET_DAILY_USD_CAP` scaled by `max_fraction`.
+    Callers can use a smaller fraction to leave headroom for other work.
     """
     today = today or datetime.now(UTC).date()
     spent = _usd_spent_on(db, day=today)
-    return spent < settings.AGENT_FLEET_DAILY_USD_CAP
+    return spent < settings.AGENT_FLEET_DAILY_USD_CAP * max_fraction
 
 
 def should_alert_monthly_overspend(db: Session, *, today: date | None = None) -> bool:
@@ -121,11 +122,19 @@ def should_alert_monthly_overspend(db: Session, *, today: date | None = None) ->
 
 
 _fleet_executor: ThreadPoolExecutor | None = None
+_qa_case_sync_executor: ThreadPoolExecutor | None = None
 
 
 async def _run_fleet_tick(tick: Callable[[], None]) -> None:
     assert _fleet_executor is not None
     await asyncio.get_running_loop().run_in_executor(_fleet_executor, tick)
+
+
+async def _run_qa_case_sync_tick() -> None:
+    assert _qa_case_sync_executor is not None
+    await asyncio.get_running_loop().run_in_executor(
+        _qa_case_sync_executor, _qa_case_sync_tick
+    )
 
 
 def _pm_daily_tick() -> None:
@@ -333,15 +342,19 @@ async def _pe_scan_loop() -> None:
 # - Each scan is cheap (DB-only count queries) until it finds a
 #   candidate; too-frequent scans still cost near-nothing.
 _QA_SCAN_SECONDS = 60 * 30
+_QA_CASE_REBUILD_SECONDS = 30
+_QA_CASE_COLD_REBUILD_SECONDS = 300
+_QA_CASE_COLD_MAX_REBUILD = 100
 
 
 def _qa_scan_tick() -> None:
+    from agentfx.agents.fleet.case_files import track_qa_run_changes
     from agentfx.agents.fleet.quant_analyst import (
         scan_and_run_reports,
         scan_for_technical_anomalies,
     )
 
-    with SessionLocal() as db:
+    with track_qa_run_changes(), SessionLocal() as db:
         if not is_within_daily_budget(db):
             logger.warning(
                 "agent_orchestrator: QA scan skipped — daily budget exceeded for %s",
@@ -357,6 +370,23 @@ def _qa_scan_tick() -> None:
             # call is a no-op once the day's report exists.
             if scan_for_technical_anomalies(db=db):
                 logger.info("agent_orchestrator: QA produced tech-health report")
+
+
+def _qa_case_sync_tick() -> None:
+    if not settings.AGENT_LINEAR_ENABLED:
+        return
+    from agentfx.agents.fleet.case_files import case_sync_completed, sync_case_files
+
+    with SessionLocal() as db:
+        if is_within_daily_budget(db):
+            if case_sync_completed(db):
+                sync_case_files(db, rebuild_seconds=_QA_CASE_REBUILD_SECONDS)
+            else:
+                sync_case_files(
+                    db,
+                    rebuild_seconds=_QA_CASE_COLD_REBUILD_SECONDS,
+                    max_rebuild=_QA_CASE_COLD_MAX_REBUILD,
+                )
 
 
 async def _qa_scan_loop() -> None:
@@ -375,6 +405,11 @@ async def _qa_scan_loop() -> None:
         "agent_orchestrator: QA scan loop armed (cadence=%ds)", _QA_SCAN_SECONDS
     )
     while True:
+        try:
+            await _run_qa_case_sync_tick()
+        except Exception:
+            logger.exception("agent_orchestrator: QA case sync iteration failed")
+
         try:
             await _run_fleet_tick(_qa_scan_tick)
         except Exception:
@@ -397,7 +432,7 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
     no-op and returns an empty list (NOT raise — the import must
     stay cheap for every environment, especially tests).
     """
-    global _active_tasks, _fleet_executor
+    global _active_tasks, _fleet_executor, _qa_case_sync_executor
     if not settings.AGENT_FLEET_ENABLED:
         logger.info("agent_orchestrator: AGENT_FLEET_ENABLED=False — fleet is off")
         return []
@@ -416,8 +451,10 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
     get_global_buffer().attach_global_handler()
     logger.info("agent_orchestrator: log capture buffer attached")
 
-    # Keep ticks serialized so budget checks and dispatches cannot overlap.
     _fleet_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fleet")
+    _qa_case_sync_executor = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="qa-case-sync"
+    )
     _active_tasks = [
         asyncio.create_task(_pm_daily_loop(), name="fleet_pm_daily"),
         asyncio.create_task(_evolution_filler_loop(), name="fleet_evolution_filler"),
@@ -434,11 +471,15 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
 
 async def shutdown_lifespan_tasks() -> None:
     """Stop fleet scheduling and wait for any in-flight tick to finish."""
-    global _fleet_executor
+    global _fleet_executor, _qa_case_sync_executor
     for task in _active_tasks:
         task.cancel()
-    executor = _fleet_executor
-    if executor is not None:
+    executors = [
+        executor
+        for executor in (_fleet_executor, _qa_case_sync_executor)
+        if executor is not None
+    ]
+    for executor in executors:
         executor.shutdown(wait=False, cancel_futures=True)
     for task in _active_tasks:
         try:
@@ -450,9 +491,10 @@ async def shutdown_lifespan_tasks() -> None:
                 "agent_orchestrator: task %s raised on shutdown", task.get_name()
             )
     _active_tasks.clear()
-    if executor is not None:
-        await asyncio.to_thread(executor.shutdown)
-        _fleet_executor = None
+    await asyncio.gather(
+        *(asyncio.to_thread(executor.shutdown) for executor in executors)
+    )
+    _fleet_executor = _qa_case_sync_executor = None
 
 
 __all__ = [

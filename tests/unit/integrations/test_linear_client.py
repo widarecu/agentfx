@@ -9,6 +9,7 @@ back to the caller.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -456,6 +457,7 @@ class _FindingLinear:
         self.issues = {}
         self.comments = {}
         self.duplicates = {}
+        self.relations = {}
         self.writes = []
         self.fail_query = None
 
@@ -484,6 +486,26 @@ class _FindingLinear:
             if comments and not variables["after"]:
                 return {"issue": {"comments": _page([], cursor="page-two")}}
             return {"issue": {"comments": _page(comments)}}
+        if "query ExistingRelation" in query:
+            if "inverseRelations(" in query:
+                return {"issue": {"inverseRelations": _page([])}}
+            return {
+                "issue": {
+                    "relations": _page(
+                        [
+                            {"type": "related", "relatedIssue": {"id": target}}
+                            for target in self.relations.get(variables["id"], ())
+                        ]
+                    )
+                }
+            }
+        if "mutation RelateCase" in query:
+            args = variables["input"]
+            self.writes.append(("issueRelationCreate", args))
+            self.relations.setdefault(args["issueId"], set()).add(
+                args["relatedIssueId"]
+            )
+            return {"issueRelationCreate": {"success": True}}
         if "query CountToday" in query:
             return {"issues": {"nodes": []}}
         if "query TriageState" in query:
@@ -519,6 +541,438 @@ class TestEvidenceGates:
             linear_client, "_resolve_team_and_labels", lambda *_, **__: ("team", [])
         )
         return linear
+
+    @pytest.mark.parametrize(
+        "type_,name,timestamp,expected",
+        [
+            ("completed", "Done", None, "skipped:undated_evidence"),
+            ("completed", "Done", "invalid", "skipped:undated_evidence"),
+            ("completed", "Done", "2026-11-20T00:00:00Z", "skipped:explained"),
+            ("completed", "Done", "2026-11-28T06:41:39Z", "skipped:explained"),
+            ("canceled", "Canceled", "2026-11-30T00:00:00Z", "skipped:declined"),
+            ("canceled", "Canceled", None, "skipped:declined"),
+        ],
+    )
+    def test_reviewed_closed_case_only_logs_verified_evidence(
+        self, linear, type_, name, timestamp, expected
+    ):
+        case = linear_client.CaseLink("AFX-115", "AFX-115")
+        linear.issues[case.issue_id] = _issue(
+            case.identifier,
+            type_,
+            name,
+            completedAt="2026-11-28T06:41:39Z",
+            canceledAt="2026-11-28T06:41:39Z",
+        )
+        evidence = linear_client.FindingEvidence("trade_115", timestamp, -3.25)
+        exit_evidence = linear_client.FindingEvidence(
+            "trade_exit_trade_115", timestamp, -3.25
+        )
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(evidence, exit_evidence)), case=case
+        )
+        verdict = (
+            "undated_evidence"
+            if expected == "skipped:undated_evidence"
+            else "explained"
+        )
+        assert (result.action, result.verdict) == (expected, verdict)
+        assert result.case_identifier == result.canonical_case_identifier == "AFX-115"
+        assert result.evidence_items == (evidence, exit_evidence)
+        assert result.cost_pnl == -3.25
+        assert linear.writes == []
+
+    def test_recurrence_uses_new_observed_evidence_omitted_by_model(
+        self, linear, monkeypatch
+    ):
+        from agentfx.agents.fleet import case_recall
+        from agentfx.agents.fleet.case_files import CaseReadiness
+        from agentfx.api.models import QACaseFile
+
+        old = linear_client.FindingEvidence("trade_old", "2026-11-20T00:00:00Z")
+        new = linear_client.FindingEvidence("trade_new", "2026-11-30T00:00:00Z")
+        linear.issues["AFX-115"] = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-28T00:00:00Z"
+        )
+        batch = case_recall.VerdictBatch(
+            verdicts=[
+                case_recall.ObservationVerdict(
+                    observation_index=0,
+                    verdict="explained",
+                    case_identifier="AFX-115",
+                    related_case_identifiers=[],
+                    evidence_items=[
+                        case_recall.EvidenceCitation(
+                            id=old.id, timestamp=old.observed_at, pnl=None
+                        )
+                    ],
+                )
+            ]
+        )
+        monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+        monkeypatch.setattr(
+            case_recall.llm,
+            "structured_call",
+            lambda **_: SimpleNamespace(output=batch),
+        )
+        monkeypatch.setattr(case_recall, "_record_call", MagicMock())
+        case = QACaseFile(issue_id="AFX-115", identifier="AFX-115")
+        observation = case_recall.Observation(0, "The same issue", (old, new), {})
+        filer, reason = case_recall.prepare_case_filer(
+            MagicMock(), CaseReadiness((case,)), [observation], key="qa"
+        )
+        assert not reason
+        result = filer(
+            _spec(
+                body="## Evidence\n\nOriginal observation.\n\n**Evidence IDs:** `trade_old`",
+                evidence="trade_old",
+            ),
+            0,
+        )
+        assert (result.action, result.verdict) == ("created", "came_back")
+        assert result.evidence_items == (old, new)
+        assert linear.relations[result.issue_id] == {"AFX-115"}
+        body = linear.writes[0][1]["description"]
+        assert "trade_new" in body
+        assert "trade_old" not in body
+        assert "Original observation." in body
+        assert [
+            line for line in body.splitlines() if line.startswith("**Evidence IDs:**")
+        ] == ["**Evidence IDs:** `trade_new` (2026-11-30T00:00:00+00:00)"]
+
+    @pytest.mark.parametrize(
+        "state,name,observed,cited,action,verdict",
+        [
+            ("backlog", "Backlog", None, False, "commented", "known_open"),
+            (
+                "backlog",
+                "Backlog",
+                None,
+                True,
+                "skipped:no_new_evidence",
+                "known_no_new_evidence",
+            ),
+            (
+                "completed",
+                "Done",
+                "2026-11-27T00:00:00Z",
+                False,
+                "skipped:explained",
+                "explained",
+            ),
+            (
+                "canceled",
+                "Canceled",
+                "2026-11-30T00:00:00Z",
+                False,
+                "skipped:declined",
+                "explained",
+            ),
+            (
+                "completed",
+                "Done",
+                "2026-11-30T00:00:00Z",
+                False,
+                "created",
+                "came_back",
+            ),
+        ],
+    )
+    def test_new_verdict_checks_fingerprint_before_creating(
+        self, linear, state, name, observed, cited, action, verdict
+    ):
+        evidence = linear_client.FindingEvidence("trade_1", observed)
+        found = _issue("AFX-115", state, name, completedAt="2026-11-28T06:41:39Z")
+        linear.issues[found["id"]] = found
+        if state == "backlog":
+            linear.open_matches.append(found)
+        else:
+            linear.closed_matches.append(found)
+        if cited:
+            linear.comments[found["id"]] = [
+                {"id": "prior", "body": "Evidence: trade_1"}
+            ]
+
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(evidence,)), case=None
+        )
+
+        assert (result.action, result.verdict) == (action, verdict)
+        assert result.case_identifier == result.canonical_case_identifier == "AFX-115"
+        if action == "created":
+            assert linear.relations[result.issue_id] == {"AFX-115"}
+            assert "**Recurrence of:** [AFX-115]" in linear.writes[0][1]["description"]
+        elif action == "commented":
+            assert [name for name, _ in linear.writes] == ["commentCreate"]
+        else:
+            assert not linear.writes
+
+    def test_case_verdict_recurrence_links_from_duplicate_chain_and_is_idempotent(
+        self, linear
+    ):
+        effective = "2026-11-28T06:41:39Z"
+        linear.issues.update(
+            {
+                "AFX-115": _issue(
+                    "AFX-115", "completed", "Done", completedAt=effective
+                ),
+                "AFX-49": _issue("AFX-49", "canceled", "Duplicate"),
+                "AFX-42": _issue("AFX-42", "canceled", "Canceled"),
+                "AFX-52": _issue("AFX-52", "backlog", "Backlog"),
+            }
+        )
+        linear.duplicates.update({"AFX-49": "AFX-42", "AFX-42": "AFX-115"})
+        spec = _spec(
+            evidence_items=(
+                linear_client.FindingEvidence("trade_1", "2026-11-30T00:00:00Z"),
+            )
+        )
+        match = linear_client.CaseLink("AFX-49", "AFX-49")
+        missing = linear_client.CaseLink("missing", "AFX-50")
+        blocked = linear_client.file_case_finding(spec, case=match, related=(missing,))
+        assert "Cannot verify Linear link target AFX-50" in blocked.reason
+        assert linear.writes == []
+        related = (linear_client.CaseLink("AFX-52", "AFX-52"),)
+        first = linear_client.file_case_finding(spec, case=match, related=related)
+        again = linear_client.file_case_finding(
+            spec,
+            case=match,
+            related=(
+                *related,
+                linear_client.CaseLink(first.issue_id, first.identifier),
+            ),
+        )
+        assert (first.action, first.verdict, first.canonical_case_identifier) == (
+            "created",
+            "came_back",
+            "AFX-115",
+        )
+        assert (again.action, again.verdict) == (
+            "skipped:no_new_evidence",
+            "known_no_new_evidence",
+        )
+        assert again.issue_id == first.issue_id
+        assert linear.relations[first.issue_id] == {
+            "AFX-115",
+            "AFX-49",
+            "AFX-42",
+            "AFX-52",
+        }
+        assert [action for action, _ in linear.writes].count("issueCreate") == 1
+        body = linear.writes[0][1]["description"]
+        assert "**Recurrence of:** [AFX-115]" in body
+        assert all(f"[{ident}]" in body for ident in ("AFX-49", "AFX-42", "AFX-52"))
+
+    def test_existing_recurrence_is_commented_only_for_fresh_evidence(self, linear):
+        match = linear_client.CaseLink("AFX-115", "AFX-115")
+        linear.issues[match.issue_id] = _issue(
+            match.identifier, "completed", "Done", completedAt="2026-11-28T06:41:39Z"
+        )
+        old = linear_client.FindingEvidence("trade_initial", "2026-11-29T00:00:00Z")
+        new = linear_client.FindingEvidence("trade_fresh", "2026-11-30T00:00:00Z", -7.0)
+        first = linear_client.file_case_finding(
+            _spec(evidence_items=(old,)), case=match
+        )
+        spec = _spec(evidence_items=(old, new))
+        commented = linear_client.file_case_finding(spec, case=match)
+        repeated = linear_client.file_case_finding(spec, case=match)
+
+        assert (commented.action, commented.verdict) == ("commented", "known_open")
+        assert commented.filed
+        assert commented.issue_id == first.issue_id
+        assert commented.identifier == first.identifier
+        assert (
+            commented.case_identifier
+            == commented.canonical_case_identifier
+            == "AFX-115"
+        )
+        assert commented.cost_pnl == -7.0
+        assert repeated.action == "skipped:no_new_evidence"
+        assert not repeated.filed
+        [(action, payload)] = [
+            write for write in linear.writes if write[0] == "commentCreate"
+        ]
+        assert action == "commentCreate"
+        assert payload["issueId"] == first.issue_id
+        assert new.id in payload["body"] and old.id not in payload["body"]
+        assert [action for action, _ in linear.writes].count("issueCreate") == 1
+
+    def test_reviewed_open_case_ignores_already_cited_evidence(self, linear):
+        genome = "genome_gen_evorun_20261029_7becbeff_013_014"
+        linear.issues["AFX-52"] = _issue("AFX-52", "backlog", "Backlog")
+        linear.comments["AFX-52"] = [{"id": "other", "body": f"Evidence: `{genome}`"}]
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(linear_client.FindingEvidence(genome, None),)),
+            case=linear_client.CaseLink("AFX-52", "AFX-52"),
+        )
+        assert result.verdict == "known_no_new_evidence"
+        assert linear.writes == []
+
+    @pytest.mark.parametrize(
+        "pre_fix_time", [None, "2026-11-27T00:00:00Z", "2026-11-28T06:41:39Z"]
+    )
+    def test_open_recurrence_ignores_uncited_pre_fix_evidence(
+        self, linear, pre_fix_time
+    ):
+        match = linear_client.CaseLink("AFX-115", "AFX-115")
+        linear.issues[match.issue_id] = _issue(
+            match.identifier, "completed", "Done", completedAt="2026-11-28T06:41:39Z"
+        )
+        already_cited = linear_client.FindingEvidence(
+            "trade_cited", "2026-11-29T00:00:00Z"
+        )
+        older = linear_client.FindingEvidence("trade_older", pre_fix_time)
+        initial_old = linear_client.FindingEvidence("trade_initial_old", pre_fix_time)
+        first = linear_client.file_case_finding(
+            _spec(evidence_items=(already_cited, initial_old)), case=match
+        )
+        assert first.action == "created"
+        assert initial_old.id not in linear.issues[first.issue_id]["description"]
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(already_cited, older)), case=match
+        )
+
+        assert result.action == "skipped:no_new_evidence"
+        assert result.verdict == "known_no_new_evidence"
+        assert result.evidence_items == (already_cited, older)
+        assert result.issue_id == first.issue_id
+        assert [action for action, _ in linear.writes] == [
+            "issueCreate",
+            "issueRelationCreate",
+        ]
+
+    @pytest.mark.parametrize("night", ["2026-11-29", "2026-11-30"])
+    def test_historical_evidence_replay(self, linear, monkeypatch, night):
+        from agentfx.agents.fleet import case_recall
+        from agentfx.agents.fleet.case_files import CaseReadiness
+        from agentfx.api.models import QACaseFile
+
+        run = "run_1795119693507_paper_AUD_USD_M30_c0e9f35e28"
+        genome_a = "genome_gen_evorun_20261102_a5ae9ae0_017_008"
+        genome_b = "genome_gen_evorun_20261027_dcef6ac7_028_013"
+        genome_c = "genome_gen_evorun_20261029_7becbeff_013_014"
+        trades = tuple(
+            linear_client.FindingEvidence(f"replay_trade_{index}", entry, pnl)
+            for index, (entry, pnl) in enumerate(
+                (
+                    ("2026-11-20T13:00Z", -124.5873),
+                    ("2026-11-25T03:30Z", -134.2994),
+                    ("2026-11-25T15:00Z", -149.5858),
+                )
+            )
+        )
+        entries = [
+            (
+                "AFX-115",
+                "Evaluate stop/target intrabar (wick) instead of on bar close",
+                trades,
+            ),
+            (
+                "AFX-49",
+                "Fix gate_b aggregation so majority-fail folds block validator_passed",
+                (
+                    linear_client.FindingEvidence(genome_a, "2026-11-02T04:25Z"),
+                    linear_client.FindingEvidence(genome_b, "2026-10-27T02:49Z"),
+                ),
+            ),
+            (
+                "AFX-52",
+                "Raise validator bar for low-fitness genomes reaching paper",
+                (
+                    linear_client.FindingEvidence(genome_c, None),
+                    linear_client.FindingEvidence(genome_a, "2026-11-02T04:25Z"),
+                ),
+            ),
+        ]
+        linear.issues.update(
+            {
+                "AFX-115": _issue(
+                    "AFX-115", "completed", "Done", completedAt="2026-11-28T06:41:39Z"
+                ),
+                "AFX-49": _issue(
+                    "AFX-49", "completed", "Done", completedAt="2026-11-25T12:21:39Z"
+                ),
+                "AFX-52": _issue("AFX-52", "backlog", "Backlog"),
+            }
+        )
+        linear.comments["AFX-52"] = [
+            {
+                "id": "genome_c_comment_excerpt",
+                "body": f"run_1795603262575_paper_GBP_USD_M30_552eb4e7a4, genome {genome_c}, validation_folds array:",
+            },
+            {
+                "id": "genome_a_comment_excerpt",
+                "body": f"Genome {genome_a} was marked validator_passed=true despite failing passed_gate_b on 7/8 folds",
+            },
+        ]
+        cases = tuple(
+            QACaseFile(
+                issue_id=identifier,
+                identifier=identifier,
+                title=title,
+                related_tickets=[],
+                identifiers={},
+                state_name=linear.issues[identifier]["state"]["name"],
+                linked_prs=[{"number": 192}] if identifier == "AFX-49" else [],
+            )
+            for identifier, title, _ in entries
+        )
+        observations = [
+            case_recall.Observation(
+                i, title, evidence, {"run_ids": [run]} if i == 0 else {}
+            )
+            for i, (_, title, evidence) in enumerate(entries)
+        ]
+        # The ticket provides historical evidence and the expected semantic
+        # matches; no original model response or trade IDs were available.
+        replies = case_recall.VerdictBatch(
+            verdicts=[
+                case_recall.ObservationVerdict(
+                    observation_index=i,
+                    verdict="known_open" if i == 2 else "explained",
+                    case_identifier=case_id,
+                    related_case_identifiers=[],
+                    evidence_items=[
+                        case_recall.EvidenceCitation(
+                            id=item.id, timestamp=item.observed_at, pnl=item.pnl
+                        )
+                        for item in evidence
+                    ],
+                )
+                for i, (case_id, _, evidence) in enumerate(entries)
+            ]
+        )
+        model = MagicMock(
+            return_value=SimpleNamespace(
+                output=replies,
+                model="recorded-fixture",
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+                usd_cost=0,
+            )
+        )
+        monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 10)
+        monkeypatch.setattr(case_recall.llm, "structured_call", model)
+        monkeypatch.setattr(case_recall, "record_decision", MagicMock())
+        filer, reason = case_recall.prepare_case_filer(
+            MagicMock(), CaseReadiness(cases), observations, key=night
+        )
+        assert not reason
+        assert all(
+            identifier in model.call_args.kwargs["system"]
+            for identifier, _, _ in entries
+        )
+        results = [
+            filer(_spec(evidence_items=obs.evidence), obs.index) for obs in observations
+        ]
+        assert [result.verdict for result in results] == [
+            "explained",
+            "explained",
+            "known_no_new_evidence",
+        ]
+        assert not any(result.filed for result in results)
+        assert linear.writes == []
 
     @pytest.mark.parametrize("actor", ["qa", "pe"])
     @pytest.mark.parametrize(
@@ -936,8 +1390,8 @@ class TestEvidenceGates:
             "account_id=paper_account run_id=run_1 "
             "lease_expires_at=2026-11-28T00:00:00+00:00"
         )
-        item = linear_client.FindingEvidence("pool_abc", None, lease)
-        other = linear_client.FindingEvidence("pool_def", None, "account_id=C0")
+        item = linear_client.FindingEvidence("pool_abc", None, detail=lease)
+        other = linear_client.FindingEvidence("pool_def", None, detail="account_id=C0")
         spec = _spec(evidence_items=(item, other))
 
         found = linear_client._cited_evidence_ids(spec, [history(lease)])

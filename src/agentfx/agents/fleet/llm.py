@@ -42,6 +42,15 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T", bound=BaseModel)
 
 
+def count_input_tokens(model: str, text: str) -> int:
+    if anthropic is None or not os.environ.get("ANTHROPIC_API_KEY"):
+        raise RuntimeError("Anthropic token counting is unavailable")
+    with anthropic.Anthropic(timeout=20.0, max_retries=2) as client:
+        return client.messages.count_tokens(
+            model=model, messages=[{"role": "user", "content": text}]
+        ).input_tokens
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Model pricing (per the Claude API model table, 2026-10)
 # ─────────────────────────────────────────────────────────────────────
