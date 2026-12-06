@@ -73,7 +73,7 @@ COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 DIFF_NOTICE = "Too large for automated pipeline review. Split the PR or ask Wilson to approve this commit."
 PROMPT_NOTICE = (
     "The full prompt (diff, instructions and review history) exceeds the automated review size limit. "
-    "Split the PR or ask Wilson to approve this commit."
+    "Shorten the PR description if possible, split the PR, or ask Wilson to approve this commit."
 )
 UNREADABLE_DIFF_NOTICE = (
     "PR includes a changed file without a readable diff (binary, mode change, or symlink). "
@@ -86,7 +86,6 @@ COVERAGE_NOTICE = (
 )
 COMMENT_STATUSES = {
     DIFF_NOTICE: "skipped_too_large",
-    PROMPT_NOTICE: "skipped_too_large",
     COST_NOTICE: "skipped_too_large",
     UNREADABLE_DIFF_NOTICE: "skipped_unreadable",
     COVERAGE_NOTICE: "skipped_incomplete",
@@ -815,7 +814,7 @@ def _notify_pause(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
         db.commit()
 
 
-def _post_budget_pause(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -> None:
+def _post_comment_once(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -> None:
     try:
         current = gh.pull(row.pr_number)
         if _sha(current) != row.head_sha or not _eligible(current, reviewer):
@@ -831,7 +830,7 @@ def _post_budget_pause(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -
             gh.post_review(row.pr_number, row.head_sha, "COMMENT", body)
     except (GitHubUnavailable, requests.RequestException):
         logger.warning(
-            "pr_reviewer: could not post budget notice on PR #%d", row.pr_number
+            "pr_reviewer: could not post review notice on PR #%d", row.pr_number
         )
 
 
@@ -1045,7 +1044,7 @@ def _pause(
             db, row, pr, f"Pipeline review for PR #{row.pr_number} is {message}."
         )
     if reason in BUDGET_PAUSE_REASONS:
-        _post_budget_pause(
+        _post_comment_once(
             gh, row, reviewer, f"Automated pipeline review is {message}."
         )
 
@@ -1393,9 +1392,11 @@ def _review_one(
     )
     prompt_chars = len(SYSTEM_PROMPT) + len(user)
     if prompt_chars > settings.AGENT_REVIEWER_MAX_PROMPT_CHARS:
-        row.verdict, row.review_body = "COMMENT", PROMPT_NOTICE
+        # Prompt inputs such as the PR description can change without a new commit.
+        row.attempts -= 1
+        row.status = "pending"
         db.commit()
-        _publish(db, gh, row, pr, reviewer)
+        _post_comment_once(gh, row, reviewer, PROMPT_NOTICE)
         return
     estimate = llm.estimate_max_call_cost(
         model, len(user), MAX_OUTPUT_TOKENS, system_chars=len(SYSTEM_PROMPT)

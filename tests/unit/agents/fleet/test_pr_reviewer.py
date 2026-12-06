@@ -675,7 +675,9 @@ def test_reviews_diff_the_size_of_pr_244_and_scales_timeout(sweep):
     assert _visible_posts(gh)[-1] == (9, HEAD, "APPROVE", "Looks good.")
 
 
-def test_full_prompt_size_cap_counts_instructions_and_history(sweep, monkeypatch):
+def test_full_prompt_cap_counts_instructions_and_history_and_rechecks_edits(
+    sweep, monkeypatch
+):
     db, gh, _, call, _ = sweep
     gh.post_review(7, NEW, "APPROVE", "x" * 2000)
     gh.posts.clear()
@@ -696,7 +698,17 @@ def test_full_prompt_size_cap_counts_instructions_and_history(sweep, monkeypatch
 
     call.assert_not_called()
     assert gh.posts == [(8, HEAD, "COMMENT", reviewer.PROMPT_NOTICE)]
-    assert _rows(db)[1].daily_attempts == 0
+    row = _rows(db)[1]
+    assert row.attempts == row.daily_attempts == 0
+
+    gh.pulls[8]["body"] = "Shortened description."
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert _visible_posts(gh) == [
+        (8, HEAD, "COMMENT", reviewer.PROMPT_NOTICE),
+        (8, HEAD, "APPROVE", "Looks good."),
+    ]
+    assert row.status == "approved"
 
 
 def test_moved_head_discards_model_result_and_reviews_new_head(sweep):
