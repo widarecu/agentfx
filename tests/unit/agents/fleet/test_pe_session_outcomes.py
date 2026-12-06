@@ -804,11 +804,14 @@ class TestBillingPause:
         assert result.reason == "stop-here" and seen["flag"] is False
 
     def test_a_run_closed_on_billing_starts_the_pause_end_to_end(self, db, monkeypatch):
-        _seed(db)
+        now = datetime(2026, 11, 29, 0, 2, tzinfo=UTC)
+        _seed(db, started=now - timedelta(minutes=7))
         _linear(monkeypatch)
         _client(monkeypatch, status="idle", events=[error("billing_error"), idle()])
-        pe_workspace.poll_running_dispatches(db)
-        ok, reason = pe_workspace.check_budget_before_dispatch(db, trigger="webhook")
+        pe_workspace.poll_running_dispatches(db, now=now)
+        ok, reason = pe_workspace.check_budget_before_dispatch(
+            db, now=now, trigger="webhook"
+        )
         assert not ok and reason.startswith("anthropic_billing_paused")
 
 
@@ -819,11 +822,11 @@ class TestRetryGateUnaffected:
 
 
 class TestCompletedNoPrStatus:
-    def _row(self, db, **kw):
+    def _row(self, db, *, now=None):
         return _finished(
             db,
             row_id="c1",
-            ended=datetime.now(UTC),
+            ended=now or datetime.now(UTC),
             status=AgentWorkspaceRunStatus.COMPLETED_NO_PR,
             summary=f"{pe_workspace.OUTCOME_COMPLETED_NO_PR}\nAlready fixed.",
         )
@@ -867,8 +870,8 @@ class TestCompletedNoPrStatus:
         assert pe_workspace._is_repeat_stuck_failure(db, row) is False
 
     def test_it_counts_toward_the_daily_cap(self, db):
-        self._row(db)
-        assert pe_workspace.dispatches_today(db) == 1
+        self._row(db, now=NOON)
+        assert pe_workspace.dispatches_today(db, now=NOON) == 1
 
     def test_status_value_fits_the_column_and_needs_no_migration(self):
         """`agent_workspace_runs.status` was created as VARCHAR(24) (not a
