@@ -25,6 +25,7 @@ HEAD = "1" * 40
 NEW = "2" * 40
 BASE = "3" * 40
 BOT = "agentfx-reviewer[bot]"
+CI_PATH = ".github/workflows/ci.yml"
 DIFF = "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n+test change"
 
 
@@ -97,12 +98,20 @@ def _result(output=None, *, cost=0.2, reason=None):
     return llm.LLMCallResult(output, "", "claude-haiku-4-5", 100, 200, 0, cost, reason)
 
 
-def _review(*, verdict="approve", summary="Looks good.", findings=(), dispositions=()):
+def _review(
+    *,
+    verdict="approve",
+    summary="Looks good.",
+    findings=(),
+    dispositions=(),
+    reviewed_files=(CI_PATH,),
+):
     return reviewer.Review(
         verdict=verdict,
         summary=summary,
         findings=list(findings),
         dispositions=list(dispositions),
+        reviewed_files=list(reviewed_files),
     )
 
 
@@ -228,6 +237,7 @@ def _opus_stream(request):
                                 "summary": "Looks good.",
                                 "findings": [],
                                 "dispositions": [],
+                                "reviewed_files": [CI_PATH],
                             }
                         ),
                     },
@@ -619,6 +629,7 @@ def test_unreviewable_diff_only_gets_comment(sweep, failure):
     else:
         gh.diff.return_value = ""
     reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts == [(7, HEAD, "COMMENT", reviewer.DIFF_NOTICE)]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
     assert gh.posts == [(7, HEAD, "COMMENT", reviewer.DIFF_NOTICE)]
@@ -653,6 +664,97 @@ def test_lost_review_post_response_does_not_double_post(sweep, monkeypatch):
     assert len(gh.posts) == 1
     call.assert_called_once()
     assert _rows(db)[0].status == "approved"
+
+
+def test_legacy_pending_approval_is_not_published_without_reviewed_files(sweep):
+    db, gh, _, call, _ = sweep
+    db.add(
+        PRReviewRun(
+            pr_number=7,
+            head_sha=HEAD,
+            model="claude-haiku-4-5",
+            verdict="APPROVE",
+            review_body="Old result without coverage.",
+            status="running",
+            attempts=1,
+        )
+    )
+    db.commit()
+    call.return_value = _result(_review(reviewed_files=[]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert [post[2] for post in gh.posts] == ["COMMENT"]
+
+
+@pytest.mark.parametrize("severity", [None, "critical"])
+def test_missing_reviewed_file_never_approves_or_hides_a_blocker(
+    sweep, monkeypatch, severity
+):
+    db, gh, _, call, _ = sweep
+    gh.pulls[7]["changed_files"] = 2
+    gh.paths[7].append({"filename": "other.py"})
+    gh.diff.return_value = DIFF + "\ndiff --git a/other.py b/other.py\n+other change"
+    if severity:
+        call.return_value = _result(_review(findings=[_finding(severity=severity)]))
+    post = gh.post_review
+
+    def lost_response(*args):
+        post(*args)
+        raise requests.Timeout()
+
+    monkeypatch.setattr(gh, "post_review", lost_response)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    if severity:
+        ((_, _, event, body),) = gh.posts
+        assert event == "REQUEST_CHANGES"
+        assert "[critical] `ci.yml:10`: Missing check" in body
+        history = reviewer._last_history([{"commit": HEAD, "body": body}])
+        assert history.open_findings[0].blocks
+        assert _rows(db)[0].status == "changes_requested"
+    else:
+        assert _visible_posts(gh) == [(7, HEAD, "COMMENT", reviewer.COVERAGE_NOTICE)]
+        assert _rows(db)[0].status == "skipped_incomplete"
+    call.assert_called_once()
+    assert json.loads(call.call_args.kwargs["user"])["changed_files"] == [
+        CI_PATH,
+        "other.py",
+    ]
+
+
+@pytest.mark.parametrize("covered", [False, True])
+def test_unchanged_medium_finding_blocks_if_file_was_not_previously_reviewed(
+    sweep, covered
+):
+    db, gh, _, call, _ = sweep
+    gh.pulls[7]["changed_files"] = 2
+    gh.paths[7].append({"filename": "other.py"})
+    gh.diff.return_value = DIFF + "\ndiff --git a/other.py b/other.py\n+other change"
+    finding = _finding(file=CI_PATH, severity="high")
+    files = [CI_PATH, "other.py"]
+    call.return_value = _result(
+        _review(findings=[finding], reviewed_files=files if covered else [CI_PATH])
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {CI_PATH: "@@ -10 +10 @@\n-broken\n+fixed"}
+    call.return_value = _result(
+        _review(
+            reviewed_files=files,
+            findings=[_finding(file="other.py")],
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status="fixed",
+                    reason="Check restored.",
+                )
+            ],
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == ("APPROVE" if covered else "REQUEST_CHANGES")
 
 
 def test_mint_failure_does_not_review_and_logs_once(sweep, monkeypatch, caplog):
@@ -903,12 +1005,12 @@ def test_rereview_settles_all_findings_and_suppresses_fixed_and_withdrawn(sweep)
             first_round, ("fixed", "withdrawn", "not_fixed"), strict=True
         )
     ]
-    next_disposition = dispositions[-1].model_copy(update={"status": "fixed"})
+    next_disposition = dispositions[-1].model_copy(update={"status": "withdrawn"})
     repeated = [
         finding.model_copy(
             update={
-                "line": 19,
-                "severity": "critical",
+                "line": 10,
+                "severity": "medium",
                 "problem": finding.problem.upper(),
             }
         )
@@ -917,20 +1019,28 @@ def test_rereview_settles_all_findings_and_suppresses_fixed_and_withdrawn(sweep)
     call.side_effect = [
         _result(_review(findings=first_round)),
         _result(_review(dispositions=dispositions, findings=repeated)),
-        _result(_review(dispositions=[next_disposition], findings=repeated)),
+        _result(
+            _review(
+                dispositions=[next_disposition],
+                findings=[
+                    f.model_copy(update={"verification": "cannot_verify"})
+                    for f in repeated
+                ],
+            )
+        ),
     ]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     # GitHub review bodies alone must preserve dispositions after a database loss.
     db.delete(_rows(db)[0])
     db.commit()
     gh.pulls[7]["head"]["sha"] = NEW
-    gh.changes_since.return_value = {"ci.yml": "@@ -0,0 +1,9 @@\n" + "+added\n" * 9}
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+new"}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     second = reviewer._visible_review(gh.posts[1][3])
-    assert "[fixed] `ci.yml:19`: Problem fixed" in second
-    assert "[withdrawn] `ci.yml:19`: Problem withdrawn" in second
-    assert "[not fixed] `ci.yml:19`: Problem open" in second
-    assert "[critical]" not in second
+    assert "[fixed] `ci.yml:10`: Problem fixed" in second
+    assert "[withdrawn] `ci.yml:10`: Problem withdrawn" in second
+    assert "[not fixed] `ci.yml:10`: Problem open" in second
+    assert "[medium]" not in second
     gh.pulls[7]["head"]["sha"] = "4" * 40
     gh.changes_since.return_value = {}
     reviewer.poll_pipeline_reviews(db, now=NOW)
@@ -1001,6 +1111,7 @@ def test_identical_findings_on_different_lines_keep_separate_ids_across_shifts(s
     [
         ("medium", 11, "APPROVE"),
         ("medium", 12, "REQUEST_CHANGES"),
+        ("medium", None, "REQUEST_CHANGES"),
         ("high", 11, "REQUEST_CHANGES"),
     ],
 )
@@ -1019,6 +1130,159 @@ def test_rereview_uses_current_head_changed_lines(sweep, severity, line, event):
     )
     assert gh.posts[-1][2] == event
     assert ("not on a verified changed line" in gh.posts[-1][3]) == (event == "APPROVE")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Legacy rejection.",
+        "Malformed." + reviewer.HISTORY_PREFIX + "{}" + reviewer.HISTORY_SUFFIX,
+    ],
+)
+def test_rejection_without_readable_history_reviews_as_first_pass(sweep, body):
+    db, gh, _, call, _ = sweep
+    gh.post_review(7, NEW, "REQUEST_CHANGES", body)
+    gh.changes_since.return_value = {"ci.yml": "@@ -11 +11 @@\n-old\n+new"}
+    call.return_value = _result(_review(findings=[_finding()]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    gh.changes_since.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("severity", "line", "status", "changes", "event"),
+    [
+        ("high", 10, "fixed", {"ci.yml": "@@ -10,0 +11 @@\n+guard"}, "APPROVE"),
+        (
+            "high",
+            10,
+            "fixed",
+            {"ci.yml": "@@ -60 +60 @@\n-old\n+new"},
+            "REQUEST_CHANGES",
+        ),
+        (
+            "high",
+            10,
+            "fixed",
+            {"other.py": "@@ -10 +10 @@\n-old\n+new"},
+            "REQUEST_CHANGES",
+        ),
+        ("high", None, "fixed", {"ci.yml": "@@ -60,0 +61 @@\n+guard"}, "APPROVE"),
+        ("high", 10, "fixed", {}, "REQUEST_CHANGES"),
+        ("high", 10, "fixed", None, "REQUEST_CHANGES"),
+        ("critical", 10, "withdrawn", {"ci.yml": None}, "REQUEST_CHANGES"),
+        ("high", 10, "fixed", {"ci.yml": None}, "APPROVE"),
+    ],
+)
+def test_prior_blocker_settlement_requires_evidence(
+    sweep, severity, line, status, changes, event
+):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity=severity, line=line)
+    call.return_value = _result(_review(findings=[finding]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = changes
+    call.return_value = _result(
+        _review(
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status=status,
+                    reason="No defect remains.",
+                )
+            ]
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == event
+
+
+@pytest.mark.parametrize(
+    ("changes", "event"),
+    [
+        ({"ci.yml": "@@ -60 +60 @@\n-old\n+real fix"}, "APPROVE"),
+        ({"other.py": "@@ -10 +10 @@\n-old\n+unrelated"}, "REQUEST_CHANGES"),
+    ],
+)
+def test_open_blocker_does_not_guess_a_new_anchor_after_replacement(
+    sweep, changes, event
+):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity="high")
+    disposition = _disposition(
+        finding_id=reviewer._finding_id(finding),
+        status="not_fixed",
+        reason="Still broken.",
+    )
+    call.side_effect = [
+        _result(_review(findings=[finding])),
+        _result(_review(dispositions=[disposition])),
+        _result(
+            _review(
+                dispositions=[
+                    disposition.model_copy(
+                        update={"status": "fixed", "reason": "This edit fixes it."}
+                    )
+                ]
+            )
+        ),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+still broken"}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    assert history.open_findings[0].line is None
+
+    head = "4" * 40
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = changes
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert next(post[2] for post in gh.posts if post[1] == head) == event
+
+
+@pytest.mark.parametrize(
+    ("changes", "line", "event"),
+    [
+        ({}, 10, "APPROVE"),
+        ({"ci.yml": ""}, 10, "REQUEST_CHANGES"),
+        ({"ci.yml": None}, None, "REQUEST_CHANGES"),
+    ],
+)
+def test_rereview_distinguishes_unchanged_unknown_and_removed_file(
+    sweep, changes, line, event
+):
+    db, gh, _, call, _ = sweep
+    gh.post_review(7, NEW, "APPROVE", "Earlier review.")
+    gh.changes_since.return_value = changes
+    call.return_value = _result(_review(findings=[_finding(line=line)]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == event
+
+
+@pytest.mark.parametrize("severity", ["high", "critical"])
+def test_severe_repeat_of_settled_finding_blocks(sweep, severity):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity="medium")
+    call.return_value = _result(_review(findings=[finding]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    gh.pulls[7]["head"]["sha"] = NEW
+    call.return_value = _result(
+        _review(
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status="withdrawn",
+                    reason="Not a medium defect.",
+                )
+            ],
+            findings=[_finding(severity=severity, verification="cannot_verify")],
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
 
 
 @pytest.mark.parametrize("status", ["fixed", "withdrawn"])
@@ -1041,6 +1305,7 @@ def test_changed_line_regression_gets_fresh_finding_id(sweep, status):
     ]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+fixed"}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     head = "4" * 40
     gh.pulls[7]["head"]["sha"] = head
@@ -1063,7 +1328,7 @@ def test_changed_line_regression_gets_fresh_finding_id(sweep, status):
         ("low", "medium", True, False, "REQUEST_CHANGES"),
         ("low", "medium", False, True, "APPROVE"),
         ("low", "high", False, True, "REQUEST_CHANGES"),
-        ("medium", "low", True, True, "APPROVE"),
+        ("medium", "low", True, True, "REQUEST_CHANGES"),
     ],
 )
 def test_not_fixed_finding_uses_latest_severity(
@@ -1086,15 +1351,16 @@ def test_not_fixed_finding_uses_latest_severity(
     ]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     gh.pulls[7]["head"]["sha"] = NEW
-    if changed:
-        gh.changes_since.return_value = {"ci.yml": "@@ -10 +10 @@\n-old\n+new"}
+    line = 10 if changed else 11
+    gh.changes_since.return_value = {"ci.yml": f"@@ -{line} +{line} @@\n-old\n+new"}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == expected
-    assert f"[not fixed] [{new}]" in gh.posts[-1][3]
+    expected_severity = "medium" if old == "medium" else new
+    assert f"[not fixed] [{expected_severity}]" in gh.posts[-1][3]
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_prior_duplicate_reports_keep_highest_verified_severity(sweep, reverse):
+def test_prior_duplicate_reports_keep_highest_blocking_severity(sweep, reverse):
     db, gh, _, call, _ = sweep
     initial = _finding(severity="low")
     disposition = _disposition(
@@ -1117,7 +1383,7 @@ def test_prior_duplicate_reports_keep_highest_verified_severity(sweep, reverse):
     gh.pulls[7]["head"]["sha"] = NEW
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == "REQUEST_CHANGES"
-    assert "[not fixed] [high]" in gh.posts[-1][3]
+    assert "[not fixed] [critical; cannot verify]" in gh.posts[-1][3]
 
 
 @pytest.mark.parametrize("severity", ["high", "critical"])
@@ -1179,8 +1445,8 @@ def test_replaced_settled_line_suppresses_repeats_without_verified_location(swee
         _result(
             _review(
                 findings=[
-                    _finding(line=None, severity="high"),
-                    _finding(line=11, severity="high", verification="cannot_verify"),
+                    _finding(line=None, severity="medium"),
+                    _finding(line=11, severity="medium", verification="cannot_verify"),
                 ]
             )
         ),
@@ -1199,7 +1465,7 @@ def test_replaced_settled_line_suppresses_repeats_without_verified_location(swee
     gh.changes_since.return_value = {}
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == "APPROVE"
-    assert "[high]" not in reviewer._visible_review(gh.posts[-1][3])
+    assert "[medium]" not in reviewer._visible_review(gh.posts[-1][3])
     assert "[cannot verify]" not in reviewer._visible_review(gh.posts[-1][3])
 
     head = "5" * 40
@@ -1213,10 +1479,13 @@ def test_replaced_settled_line_suppresses_repeats_without_verified_location(swee
     assert history.open_findings[0].finding_id != original
 
 
-def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt(sweep):
+@pytest.mark.parametrize("severity", ["medium", "low"])
+def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt(
+    sweep, severity
+):
     db, gh, _, call, _ = sweep
     question = _finding(
-        severity="critical", problem="Is this on staging?", verification="cannot_verify"
+        severity=severity, problem="Is this on staging?", verification="cannot_verify"
     )
     call.side_effect = [
         _result(_review(verdict="request_changes", findings=[question])),
@@ -1234,28 +1503,55 @@ def test_cannot_verify_is_a_nonblocking_question_and_pr_answer_is_in_next_prompt
     assert payload["prior_findings"] == []
 
 
+@pytest.mark.parametrize("severity", ["high", "critical"])
+def test_severe_cannot_verify_blocks_and_is_kept_for_next_review(sweep, severity):
+    db, gh, _, call, _ = sweep
+    finding = _finding(severity=severity, verification="cannot_verify")
+    call.return_value = _result(_review(findings=[finding]))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    history = reviewer._last_history([{"commit": HEAD, "body": gh.posts[-1][3]}])
+    (recorded,) = history.open_findings
+    assert (recorded.severity, recorded.verification, recorded.blocks) == (
+        severity,
+        "cannot_verify",
+        True,
+    )
+
+
 def test_comparison_ignores_git_hub_merge_base_different_from_reviewed_head(
     monkeypatch,
 ):
     gh = reviewer.GitHub("fake")
-    file = {"filename": "ci.yml", "patch": "@@ -1 +1 @@\n-old\n+new"}
+    file = {
+        "filename": "ci.yml",
+        "patch": "@@ -1 +1 @@\n-old\n+new",
+        "additions": 1,
+        "deletions": 1,
+    }
     data = {"merge_base_commit": {"sha": HEAD}, "files": [file]}
     raw = Mock(side_effect=lambda *args, **kwargs: json.dumps(data))
     monkeypatch.setattr(gh, "_raw", raw)
     assert gh.changes_since(HEAD, NEW, 1000) == {"ci.yml": file["patch"]}
     assert raw.call_args.args[0] == f"/compare/{HEAD}...{NEW}"
     data["merge_base_commit"]["sha"] = BASE
-    assert gh.changes_since(HEAD, NEW, 1000) == {}
+    assert gh.changes_since(HEAD, NEW, 1000) is None
 
 
-def test_unavailable_rereview_comparison_does_not_prove_a_line_changed(sweep):
+@pytest.mark.parametrize(
+    "comparison_error", [None, reviewer.GitHubUnavailable, reviewer.ReviewTooLarge]
+)
+def test_unavailable_rereview_comparison_treats_lines_as_changed(
+    sweep, comparison_error
+):
     db, gh, _, call, _ = sweep
     gh.post_review(7, "a" * 40, "APPROVE", "Legacy review.")
-    gh.changes_since.side_effect = reviewer.GitHubUnavailable("Comparison unavailable")
+    gh.changes_since.return_value = None  # Force-push or rebase.
+    gh.changes_since.side_effect = comparison_error
     call.return_value = _result(_review(findings=[_finding()]))
     reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert gh.posts[-1][2] == "APPROVE"
-    assert "not on a verified changed line" in gh.posts[-1][3]
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    assert "not on a verified changed line" not in gh.posts[-1][3]
 
 
 def test_review_schema_has_no_optional_fields():
@@ -1264,7 +1560,7 @@ def test_review_schema_has_no_optional_fields():
         assert set(node["required"]) == set(node["properties"])
 
 
-def test_replay_three_recorded_pr_237_reviews_only_blocks_on_unresolved_escalation(
+def test_replay_three_recorded_pr_237_reviews_keeps_unresolved_blockers(
     sweep,
 ):
     db, gh, _, call, _ = sweep
@@ -1291,7 +1587,6 @@ def test_replay_three_recorded_pr_237_reviews_only_blocks_on_unresolved_escalati
     repeated = [{}, {0: 0, 4: 5, 6: 4}, {1: 0, 3: 4}]
     questions = [{3}, {2, 3}, {0, 2}]
     previous = None
-    escalation = findings[0][0]
     for i, record in enumerate(records):
         sha = record["commit_id"]
         if i:
@@ -1353,10 +1648,9 @@ def test_replay_three_recorded_pr_237_reviews_only_blocks_on_unresolved_escalati
         assert event == "REQUEST_CHANGES"
         previous = reviewer._last_history([{"commit": sha, "body": body}])
         if i:
-            assert [
+            assert reviewer._finding_id(findings[0][0]) in {
                 item.finding_id for item in previous.open_findings if item.blocks
-            ] == [reviewer._finding_id(escalation)]
-            assert "not on a verified changed line" in body
+            }
             assert "[cannot verify]" in body
 
 
