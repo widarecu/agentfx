@@ -868,6 +868,53 @@ class TestEvidenceGates:
         assert old.id not in fields["body"]
         assert "paper_account_old" not in fields["body"]
 
+    @pytest.mark.parametrize("history_location", ["description", "comment"])
+    def test_pool_lease_documented_before_evidence_ids_is_not_reposted(
+        self, linear, history_location
+    ):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.user_credentials import UserOandaAccount
+
+        legacy_body = (
+            "## Evidence\n\n```\n"
+            "account_id=other run_id=run_0 lease_expires_at=2026-11-27T00:00:00+00:00; "
+            "account_id=paper_account run_id=run_1 lease_expires_at=2026-11-28T00:00:00+00:00\n"
+            "```"
+        )
+        case = _issue("AFX-115", "started", "In Progress")
+        linear.issues[case["id"]] = case
+        linear.open_matches = [case]
+        if history_location == "description":
+            case["description"] = legacy_body
+        else:
+            linear.comments[case["id"]] = [
+                {"id": "legacy-comment", "body": legacy_body}
+            ]
+        expiry = datetime(2026, 11, 28, tzinfo=UTC)
+        account = UserOandaAccount(
+            id="account_1",
+            oanda_account_id="paper_account",
+            current_run_id="run_1",
+            lease_expires_at=expiry,
+        )
+        db = MagicMock()
+        in_use = db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [account]
+
+        def submit(now):
+            anomalies = qa._pool_health_anomalies(db, now=now)
+            return qa._file_tech_anomalies_to_linear(
+                report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+            )[0]
+
+        assert submit(expiry).action == "skipped:no_new_evidence"
+        assert not linear.writes
+        account.lease_expires_at = expiry.replace(day=29)
+        assert submit(account.lease_expires_at).action == "commented"
+        [(kind, fields)] = linear.writes
+        assert kind == "commentCreate"
+        assert "lease_expires_at=2026-11-29T00:00:00+00:00" in fields["body"]
+
     def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
         from agentfx.agents.fleet import quant_analyst as qa
         from agentfx.api.models.run import Run, RunStatus
