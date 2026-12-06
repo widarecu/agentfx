@@ -341,14 +341,14 @@ class TestTechHealthPoolFlags:
         assert "IN_USE past lease" in anomalies[0].headline
 
     def test_pool_incident_citations_use_event_time_not_scan_time(self):
-        from agentfx.agents.fleet.account_pool import PoolHealthFlag
+        from agentfx.agents.fleet.account_pool import PoolHealthEvent, PoolHealthFlag
         from agentfx.integrations.linear_client import FilingResult
 
         expired_at = datetime(2026, 11, 25, tzinfo=UTC)
         flag = PoolHealthFlag(
             kind="in_use_past_lease",
             headline="Account past lease",
-            events={"stored_incident": expired_at},
+            events={"stored_incident": PoolHealthEvent(expired_at, "account_id=first")},
         )
         with (
             patch(
@@ -371,7 +371,11 @@ class TestTechHealthPoolFlags:
             old, repeat = [call.args[0].evidence_items for call in file.call_args_list]
             assert old == repeat
             assert old[0].observed_at == expired_at.isoformat()
-            flag.events = {"second_stored_incident": datetime(2026, 11, 29, tzinfo=UTC)}
+            flag.events = {
+                "second_stored_incident": PoolHealthEvent(
+                    datetime(2026, 11, 29, tzinfo=UTC), "account_id=second"
+                )
+            }
             anomalies = qa._pool_health_anomalies(
                 MagicMock(), now=datetime(2026, 11, 30, tzinfo=UTC)
             )

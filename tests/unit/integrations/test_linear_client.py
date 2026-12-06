@@ -829,6 +829,45 @@ class TestEvidenceGates:
         assert "**Recurrence of:** [AFX-115]" in description
         assert later.id in description
 
+    def test_pool_comment_names_new_account_when_another_expiry_was_cited(self, linear):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.user_credentials import UserOandaAccount
+
+        expiry = datetime(2026, 11, 28, tzinfo=UTC)
+        db = MagicMock()
+        in_use = db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [
+            UserOandaAccount(
+                id=f"pool_row_{suffix}",
+                oanda_account_id=f"paper_account_{suffix}",
+                current_run_id=f"run_{suffix}",
+                lease_expires_at=expiry,
+            )
+            for suffix in ("old", "new")
+        ]
+        anomalies = qa._pool_health_anomalies(db, now=expiry)
+        old, new = anomalies[0]._observed_evidence
+        case = _issue(
+            "AFX-115",
+            "started",
+            "In Progress",
+            description=f"**Evidence IDs:** `{old.id}`",
+        )
+        linear.issues[case["id"]] = case
+        linear.open_matches = [case]
+
+        [result] = qa._file_tech_anomalies_to_linear(
+            report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+        )
+
+        assert result.action == "commented"
+        [(kind, fields)] = linear.writes
+        assert kind == "commentCreate"
+        assert new.id in fields["body"]
+        assert "paper_account_new" in fields["body"]
+        assert old.id not in fields["body"]
+        assert "paper_account_old" not in fields["body"]
+
     def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
         from agentfx.agents.fleet import quant_analyst as qa
         from agentfx.api.models.run import Run, RunStatus
