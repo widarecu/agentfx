@@ -401,7 +401,9 @@ def check_docker_downgrade(args: list[str], is_compose: bool) -> str | None:
         "--env",
         "-e",
         "--env-file",
+        "--env-from-file",
         "--detach-keys",
+        "--pull",
         "--user",
         "-u",
         "--workdir",
@@ -431,7 +433,7 @@ def check_docker_downgrade(args: list[str], is_compose: bool) -> str | None:
                 i += 1
         elif arg.startswith("-e") and not arg.startswith("--"):
             option, value = "-e", arg[2:]
-        if option == "--env-file":
+        if option in ("--env-file", "--env-from-file"):
             has_env_file = True
         elif option in ("--env", "-e"):
             name, _, assignment = value.partition("=")

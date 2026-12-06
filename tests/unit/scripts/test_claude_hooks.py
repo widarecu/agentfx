@@ -134,6 +134,18 @@ def run_hook(hook, root, payload=None, **environment):
             "docker compose --profile uat run --rm backend-uat alembic downgrade -1",
             "test backend with ENVIRONMENT=test",
         ),
+        (
+            "docker compose --profile uat run --pull always backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --env-from-file .env.uat backend-uat alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile test run --env-from-file=.env.uat backend-test alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
     ],
 )
 def test_bash_guard_refuses(command, reason):
