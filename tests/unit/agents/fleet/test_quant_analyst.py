@@ -129,7 +129,7 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     run = Run(id="r1", strategy_genome_id="genome_1")
     genome = StrategyGenome(id="genome_1")
     db.get.side_effect = lambda model, _id: {Run: run, StrategyGenome: genome}[model]
-    trade = Trade(id="trade_1", entry_timestamp=entered, exit_timestamp=exited)
+    trade = Trade(id="trade_1", entry_timestamp=entered, exit_timestamp=exited, pnl=-7)
     fold = ValidationFold(genome_id="genome_1", created_at=validated)
     queries = {
         model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
@@ -155,7 +155,7 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
     exit_id = snapshot["trades_recent"][0]["exit_evidence_id"]
     assert qa.observe(0, "Exit", [exit_id], snapshot).evidence == (
-        qa.FindingEvidence(exit_id, exited.isoformat()),
+        qa.FindingEvidence(exit_id, exited.isoformat(), -7),
     )
 
 

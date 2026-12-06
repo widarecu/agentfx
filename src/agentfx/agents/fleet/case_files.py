@@ -460,8 +460,9 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
                 if evidence_pnl:
                     seen = counted_evidence[identifier]
                     for evidence_id, pnl in evidence_pnl:
-                        if evidence_id not in seen:
-                            seen.add(evidence_id)
+                        key = linear_client.evidence_pnl_key(evidence_id)
+                        if key not in seen:
+                            seen.add(key)
                             case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + pnl
                 elif (cost_pnl := finding.get("cost_pnl")) is not None:
                     case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + cost_pnl

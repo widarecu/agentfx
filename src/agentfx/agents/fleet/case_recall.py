@@ -133,8 +133,9 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
     activity = snapshot.get("last_activity_at")
     captured = snapshot.get("snapshot_at")
     for trade in snapshot.get("trades_recent", ()):
+        pnl = trade.get("pnl")
+        pnl = pnl if isinstance(pnl, (float, int)) and math.isfinite(pnl) else None
         if trade.get("id"):
-            pnl = trade.get("pnl")
             inventory[trade["id"]] = FindingEvidence(
                 trade["id"],
                 first_evidence_time(
@@ -144,11 +145,11 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
                     activity,
                     captured,
                 ),
-                pnl if isinstance(pnl, (float, int)) and math.isfinite(pnl) else None,
+                pnl,
             )
         if exit_id := trade.get("exit_evidence_id"):
             inventory[exit_id] = FindingEvidence(
-                exit_id, first_evidence_time(trade.get("exit_time"))
+                exit_id, first_evidence_time(trade.get("exit_time")), pnl
             )
     silence = snapshot.get("run_silence") or {}
     if silence_id := silence.get("id"):
@@ -250,13 +251,12 @@ def prepare_case_filer(
     ) -> tuple[CaseFiler, str]:
         def file_nothing(spec: FindingSpec, index: int) -> FilingResult:
             items = by_index[index].evidence
-            pnls = [item.pnl for item in items if item.pnl is not None]
             return FilingResult(
                 filed=False,
                 action="skipped:case_unavailable",
                 reason=reason,
                 evidence_items=items,
-                cost_pnl=sum(pnls) if pnls else None,
+                cost_pnl=linear_client.total_evidence_pnl(items),
                 verdict="unverified",
                 case_identifier=case_identifier,
             )

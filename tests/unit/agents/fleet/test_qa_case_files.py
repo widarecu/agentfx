@@ -643,6 +643,7 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
     first, second = case(), case(116)
     first.effective_at = second.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
     trade = {"id": "trade_1", "pnl": -7}
+    exit_trade = {"id": "trade_exit_trade_1", "pnl": -7}
     db = MagicMock()
     db.query.return_value.filter.return_value.order_by.return_value = [
         SimpleNamespace(
@@ -655,7 +656,7 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
                 [
                     {
                         "case_identifier": first.identifier,
-                        "evidence_items": [trade],
+                        "evidence_items": [exit_trade],
                         "cost_pnl": -7,
                     }
                 ],
@@ -666,7 +667,11 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
                     {
                         "case_identifier": first.identifier,
                         "canonical_case_identifier": second.identifier,
-                        "evidence_items": [trade, {"id": "trade_2", "pnl": -2}],
+                        "evidence_items": [
+                            trade,
+                            exit_trade,
+                            {"id": "trade_2", "pnl": -2},
+                        ],
                         "cost_pnl": -9,
                     },
                     {"case_identifier": first.identifier, "cost_pnl": -3},
@@ -716,7 +721,11 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
     if report_type == "divergence":
         reply.output = qa.QADivergenceReport(
             headline="Observed",
-            work_orders=[qa.QAWorkOrder(title="Check trade", evidence_ids=["trade_1"])],
+            work_orders=[
+                qa.QAWorkOrder(
+                    title="Check trade", evidence_ids=["trade_1", "trade_exit_trade_1"]
+                )
+            ],
         )
         analysis = Mock(return_value=reply)
         monkeypatch.setattr(qa, "_call_sonnet", analysis)
@@ -725,7 +734,13 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
             "_snapshot_run",
             lambda *_, **__: {
                 "trades_recent": [
-                    {"id": "trade_1", "entry_time": "2026-11-29T00:00:00Z", "pnl": -5.0}
+                    {
+                        "id": "trade_1",
+                        "entry_time": "2026-11-29T00:00:00Z",
+                        "exit_evidence_id": "trade_exit_trade_1",
+                        "exit_time": "2026-11-30T00:00:00Z",
+                        "pnl": -5.0,
+                    }
                 ],
             },
         )

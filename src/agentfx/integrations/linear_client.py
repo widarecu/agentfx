@@ -49,6 +49,7 @@ _FINGERPRINT_MARKER = "**Fingerprint:**"
 _OPEN_STATES = {"triage", "backlog", "unstarted", "started"}
 _EVIDENCE_MARKER = "**Evidence IDs:**"
 _EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
+TRADE_EXIT_EVIDENCE_PREFIX = "trade_exit_"
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,18 @@ class FindingEvidence:
     id: str
     observed_at: str | None
     pnl: float | None = None
+
+
+def evidence_pnl_key(evidence_id: str) -> str:
+    return evidence_id.removeprefix(TRADE_EXIT_EVIDENCE_PREFIX)
+
+
+def total_evidence_pnl(items: tuple[FindingEvidence, ...]) -> float | None:
+    pnls: dict[str, float] = {}
+    for item in items:
+        if item.pnl is not None:
+            pnls.setdefault(evidence_pnl_key(item.id), item.pnl)
+    return sum(pnls.values()) if pnls else None
 
 
 @dataclass(frozen=True)
@@ -136,7 +149,6 @@ def file_case_finding(
     case_id = case.identifier if case else None
     stale_case_reasons = stale_case_reasons or {}
     evidence = spec.evidence_items if observed_evidence is None else observed_evidence
-    pnls = [item.pnl for item in evidence if item.pnl is not None]
 
     def result(
         action: str, *, reason: str = "", issue: dict | None = None, filed: bool = False
@@ -148,7 +160,7 @@ def file_case_finding(
             canonical_case_identifier=canonical,
             verdict=verdict,
             evidence_items=evidence,
-            cost_pnl=sum(pnls) if pnls else None,
+            cost_pnl=total_evidence_pnl(evidence),
         )
 
     try:

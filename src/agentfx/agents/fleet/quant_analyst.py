@@ -63,7 +63,11 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
-from agentfx.integrations.linear_client import FindingEvidence, LegacyTradeCitation
+from agentfx.integrations.linear_client import (
+    TRADE_EXIT_EVIDENCE_PREFIX,
+    FindingEvidence,
+    LegacyTradeCitation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -478,7 +482,9 @@ def _snapshot_run(
             "id": t.id,
             "entry_time": _db_evidence_time(t.entry_timestamp),
             "created_at": _db_evidence_time(getattr(t, "created_at", None)),
-            "exit_evidence_id": f"trade_exit_{t.id}" if t.exit_timestamp else None,
+            "exit_evidence_id": (
+                f"{TRADE_EXIT_EVIDENCE_PREFIX}{t.id}" if t.exit_timestamp else None
+            ),
             "exit_time": _db_evidence_time(t.exit_timestamp),
             "side": getattr(t, "side", None),
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,

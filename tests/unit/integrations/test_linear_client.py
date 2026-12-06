@@ -565,8 +565,11 @@ class TestEvidenceGates:
             canceledAt="2026-11-28T06:41:39Z",
         )
         evidence = linear_client.FindingEvidence("trade_115", timestamp, -3.25)
+        exit_evidence = linear_client.FindingEvidence(
+            "trade_exit_trade_115", timestamp, -3.25
+        )
         result = linear_client.file_case_finding(
-            _spec(evidence_items=(evidence,)), case=case
+            _spec(evidence_items=(evidence, exit_evidence)), case=case
         )
         verdict = (
             "undated_evidence"
@@ -575,7 +578,7 @@ class TestEvidenceGates:
         )
         assert (result.action, result.verdict) == (expected, verdict)
         assert result.case_identifier == result.canonical_case_identifier == "AFX-115"
-        assert result.evidence_items == (evidence,)
+        assert result.evidence_items == (evidence, exit_evidence)
         assert result.cost_pnl == -3.25
         assert linear.writes == []
 
