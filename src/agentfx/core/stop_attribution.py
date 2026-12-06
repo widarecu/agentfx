@@ -54,21 +54,21 @@ def attribute_stop(
         return StopAttribution(
             "unknown", "The deployed minimum hold or stop mode is unavailable."
         )
-    if bars_held is None or bars_held < 0:
-        return StopAttribution("unknown", "The completed candle count is unavailable.")
     if exit_distance_pips is None or not isfinite(exit_distance_pips):
         return StopAttribution("unknown", "The adverse exit distance is unavailable.")
     if exit_distance_pips <= 0:
         return StopAttribution(
             "unknown", "The recorded stop exit was not against the trade."
         )
-    at_hold_end = min_hold_bars > 0 and bars_held == min_hold_bars
-    if at_hold_end and stop_mode == "wick" and hold_end_market_close:
+    if min_hold_bars > 0 and stop_mode == "wick" and hold_end_market_close:
         return StopAttribution(
             "strategy_at_hold_end",
-            f"The runner logged a market close at the {min_hold_bars}-bar hold end, "
+            "The runner logged a market close as it ended the minimum hold, "
             f"with the exit {exit_distance_pips:g} pips against entry.",
         )
+    if bars_held is None or bars_held < 0:
+        return StopAttribution("unknown", "The completed candle count is unavailable.")
+    at_hold_end = min_hold_bars > 0 and bars_held == min_hold_bars
     if (
         broker_stop_pips is None
         or not isfinite(broker_stop_pips)

@@ -516,7 +516,6 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             and exit_rules
             and exit_rules.eval_mode == "wick"
             and exit_rules.min_hold_bars > 0
-            and bars_held == exit_rules.min_hold_bars
             else None
         )
         if hold_log:

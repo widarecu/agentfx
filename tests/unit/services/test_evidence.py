@@ -75,8 +75,10 @@ def _runner_log(log_id, run_id, action="USER_ORDER_PLACED", **outputs):
     )
 
 
+@pytest.mark.parametrize("bars_held", [8, 9, 10])
 def test_trade_attribution_uses_deployed_strategy_completed_bars_and_scoped_logs(
     evidence_db,
+    bars_held,
 ):
     db = evidence_db
     run = _run(stop_pips=9, min_hold_bars=10, max_hold_bars=20, eval_mode="wick")
@@ -118,7 +120,7 @@ def test_trade_attribution_uses_deployed_strategy_completed_bars_and_scoped_logs
             ),
         ]
     )
-    for index in range(12):
+    for index in range(bars_held + 2):
         offset = index if index <= 5 else index - 1
         candle_time = NOW + timedelta(minutes=30 * offset)
         if index == 6:
@@ -145,7 +147,7 @@ def test_trade_attribution_uses_deployed_strategy_completed_bars_and_scoped_logs
         item.min_hold_bars,
         item.stop_mode,
         item.bars_held,
-    ) == (9, 10, "wick", 10)
+    ) == (9, 10, "wick", bars_held)
     assert (item.broker_stop_kind, item.broker_stop_pips, item.exit_distance_pips) == (
         "catastrophic",
         110,
