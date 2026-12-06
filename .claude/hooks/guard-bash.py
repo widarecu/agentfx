@@ -50,14 +50,16 @@ def read_heredoc(
     raise ValueError("unterminated here-document")
 
 
-def split_segments(command: str) -> list[Segment]:
-    """Tokenise simple shell commands, skipping comments and here-document data."""
+def _parse_segments(
+    command: str, start: int = 0, stop_on_rparen: bool = False
+) -> tuple[list[Segment], int]:
     segments: list[Segment] = []
     current = Segment()
     heredocs: list[tuple[str, bool, Segment]] = []
     word: list[str] | None = None
     quote = ""
     heredoc_operator = ""
+    paren_depth = 0
 
     def finish_word() -> None:
         nonlocal word, heredoc_operator
@@ -71,7 +73,7 @@ def split_segments(command: str) -> list[Segment]:
             current.words.append(value)
         word = None
 
-    i = 0
+    i = start
     while i < len(command):
         char = command[i]
         i += 1
@@ -88,6 +90,15 @@ def split_segments(command: str) -> list[Segment]:
             if word is None:
                 word = []
             word.append(char)
+        elif char == "$" and quote != "'" and command[i : i + 1] == "(":
+            sub_start = i - 1
+            nested_segments, i = _parse_segments(
+                command, start=i + 1, stop_on_rparen=True
+            )
+            segments.extend(nested_segments)
+            if word is None:
+                word = []
+            word.append(command[sub_start:i])
         elif quote:
             if char == quote:
                 quote = ""
@@ -104,6 +115,17 @@ def split_segments(command: str) -> list[Segment]:
         elif char in " \t\r":
             finish_word()
         elif char in ";&|()\n":
+            if stop_on_rparen and char == "(":
+                paren_depth += 1
+            elif stop_on_rparen and char == ")":
+                if paren_depth == 0:
+                    finish_word()
+                    if heredocs or heredoc_operator:
+                        raise ValueError("unterminated here-document")
+                    if current.words:
+                        segments.append(current)
+                    return segments, i
+                paren_depth -= 1
             finish_word()
             if heredoc_operator:
                 raise ValueError("missing here-document delimiter")
@@ -133,6 +155,8 @@ def split_segments(command: str) -> list[Segment]:
                 word = []
             word.append(char)
 
+    if stop_on_rparen:
+        raise ValueError("unterminated command substitution")
     if quote:
         raise ValueError("unterminated quote")
     finish_word()
@@ -140,6 +164,12 @@ def split_segments(command: str) -> list[Segment]:
         raise ValueError("unterminated here-document")
     if current.words:
         segments.append(current)
+    return segments, i
+
+
+def split_segments(command: str) -> list[Segment]:
+    """Tokenise simple shell commands, skipping comments and here-document data."""
+    segments, _ = _parse_segments(command)
     return segments
 
 
