@@ -100,6 +100,7 @@ class TestCreateRun:
         assert run.instrument == "EUR_USD"
         assert run.granularity == "M1"
         assert run.config_json["population_size"] == 30  # default
+        assert run.config_json["leverage"] == 30
         assert run.stop_conditions_json["max_generations"] == 30  # default
 
     def test_create_persists_data_years_and_budget(self, db: Session) -> None:
@@ -646,11 +647,18 @@ class TestSqlAlchemyPersisterUpdateRun:
 
 
 class TestSqlAlchemyPersisterSaveGeneration:
-    def test_paper_leverage_snapshot_follows_source_evolution_run(self, db: Session):
+    @pytest.mark.parametrize(
+        ("stored_leverage", "effective_leverage"), [(20, 20), (50, 30)]
+    )
+    def test_paper_leverage_snapshot_follows_source_evolution_run(
+        self, db: Session, stored_leverage: int, effective_leverage: int
+    ):
         run = evolution_service.create_run(
             db,
-            schemas.EvolutionRunCreate(instrument="EUR_USD", config={"leverage": 50}),
+            schemas.EvolutionRunCreate(instrument="EUR_USD"),
         )
+        run.config_json = {**run.config_json, "leverage": stored_leverage}
+        db.commit()
         genome = _make_genome(MA_CROSSOVER_SEED, 1.5)
         SqlAlchemyPersister(db).save_generation(
             run.id,
@@ -665,11 +673,14 @@ class TestSqlAlchemyPersisterSaveGeneration:
         )
 
         _snapshot_validated_leverage(db, paper)
-        assert paper.parameters == {"instrument": "EUR_USD", "leverage": 50}
+        assert paper.parameters == {
+            "instrument": "EUR_USD",
+            "leverage": effective_leverage,
+        }
 
         paper.strategy_genome_id = None
         _snapshot_validated_leverage(db, paper)
-        assert paper.parameters["leverage"] == 50
+        assert paper.parameters["leverage"] == effective_leverage
         _snapshot_validated_leverage(db, legacy := models.Run(parameters={}))
         assert legacy.parameters["leverage"] == 30
 
@@ -1172,6 +1183,27 @@ class TestFindPriorWinners:
         run.stop_reason = stop_reason
         run.best_genome_id = best_genome_id
         db.commit()
+
+    def test_prior_winners_prefer_same_leverage_with_legacy_fallback(
+        self, db: Session
+    ) -> None:
+        current = self._make_completed_run(db)
+        legacy = self._make_completed_run(db)
+        legacy.config_json = {**legacy.config_json, "leverage": 50}
+        db.commit()
+        current_genome = self._seed_genome(db, run=current, fitness=0.5, idx=0)
+        legacy_genome = self._seed_genome(
+            db, run=legacy, fitness=2.0, validator_passed=True, idx=1
+        )
+
+        candidates = SqlAlchemyPersister(db).find_prior_winners(
+            instrument="EUR_USD", granularity="M1", leverage=30, limit=2
+        )
+
+        assert [row["id"] for row in candidates] == [
+            current_genome.id,
+            legacy_genome.id,
+        ]
 
     def test_all_negative_run_returns_empty_after_tier3_removal(
         self, db: Session

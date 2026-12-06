@@ -79,6 +79,9 @@ test.describe('Evolution Runs Page', () => {
     await expect(page.getByText('Instrument')).toBeVisible();
     await expect(page.getByText('Granularity')).toBeVisible();
     await expect(page.getByText(/LLM budget/i)).toBeVisible();
+    const leverage = page.getByRole('textbox', { name: /Leverage/ });
+    await expect(leverage).toHaveValue('30:1');
+    await expect(leverage).not.toBeEditable();
   });
 
   test('TRADER can create a new evolution run and is navigated to detail', async ({

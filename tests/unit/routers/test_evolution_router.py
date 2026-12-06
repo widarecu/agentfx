@@ -1,23 +1,90 @@
 """Unit tests for the evolution router.
 
-Focused on the pure-logic helpers extracted from the router (currently
-`_resolve_backtest_slice`). HTTP-level coverage of `GET …/backtest` lives
-in the integration suite where a real backtest engine + DB are
-available; the slice-selection logic itself is exercised here without
-that overhead.
+Covers request validation and backtest routing with dependencies mocked.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
+from agentfx.api import models
+from agentfx.api.core.database import get_db
 from agentfx.api.routers.evolution import (
     _resolve_backtest_slice,
     _resolve_pinned_spread_pips,
+    get_genome_backtest,
+    router,
 )
+from agentfx.api.services.user import get_current_active_user
 from agentfx.core.validation import make_walk_forward_folds
+
+
+@pytest.mark.parametrize("leverage", [31, 50])
+def test_create_evolution_rejects_leverage_above_30(leverage, monkeypatch):
+    app = FastAPI()
+    app.include_router(router, prefix="/api/v1")
+    app.dependency_overrides[get_db] = lambda: Mock()
+    app.dependency_overrides[get_current_active_user] = lambda: models.User(
+        role=models.UserRole.TRADER
+    )
+    create_run = Mock()
+    monkeypatch.setattr("agentfx.api.services.evolution.create_run", create_run)
+
+    response = TestClient(app).post(
+        "/api/v1/evolution-runs",
+        json={"instrument": "EUR_USD", "config": {"leverage": leverage}},
+    )
+
+    assert response.status_code == 422
+    (error,) = response.json()["detail"]
+    assert error["loc"] == ["body", "config", "leverage"]
+    assert error["msg"] == "Input should be less than or equal to 30"
+    create_run.assert_not_called()
+
+
+def test_genome_replay_caps_legacy_leverage(monkeypatch):
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    end = datetime(2025, 1, 1, tzinfo=UTC)
+    run = models.EvolutionRun(
+        id="legacy-run",
+        instrument="EUR_USD",
+        granularity="M1",
+        config_json={
+            "leverage": 50,
+            "effective_data_window_start": start.isoformat(),
+            "effective_data_window_end": end.isoformat(),
+        },
+        created_by=1,
+    )
+    monkeypatch.setattr(
+        "agentfx.api.services.evolution.get_run", Mock(return_value=run)
+    )
+    monkeypatch.setattr(
+        "agentfx.api.services.evolution.get_genome_with_lineage",
+        Mock(return_value={"dsl_json": {}}),
+    )
+    monkeypatch.setattr(
+        "agentfx.api.workers.evolution_runner._clamp_window_to_data",
+        Mock(return_value=(start, end)),
+    )
+    backtest = Mock(return_value={})
+    monkeypatch.setattr("agentfx.services.backtest.run_backtest_from_db", backtest)
+
+    get_genome_backtest(
+        run_id=run.id,
+        genome_id="legacy-genome",
+        window="full",
+        db=Mock(),
+        current_user=models.User(id=1, role=models.UserRole.TRADER),
+    )
+
+    assert backtest.call_args.kwargs["leverage"] == 30
+    assert run.config_json["leverage"] == 50
 
 
 @pytest.fixture

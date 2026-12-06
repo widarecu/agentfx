@@ -4,7 +4,7 @@
  * The orchestrator only persists each genome's fitness + fold summary; we
  * re-execute the backtest on demand from the genome's DSL spec + the run's
  * data window via `GET /evolution-runs/{id}/genomes/{id}/backtest`. The
- * result is deterministic (same DSL + same candles = same trades), so
+ * result is deterministic for the same backtest inputs, so
  * the user effectively gets the same drill-in experience as for an
  * optimisation trial without bloating the DB with per-genome trade rows.
  *
@@ -57,6 +57,7 @@ import {
   formatPips,
   formatSharpe,
 } from '../types/optimization';
+import { selectGenomeOverfitComparison } from './genomeOverfitView';
 
 // authHeaders lived here for the local fetchCandles — that helper
 // moved to ../utils/candles. Keep this file focused on the backtest
@@ -432,6 +433,12 @@ export default function GenomeBacktest() {
     );
   }
 
+  const overfitComparison = selectGenomeOverfitComparison(
+    run?.config_json.leverage,
+    trainingBacktest?.sizing?.leverage,
+    oosFold !== null,
+  );
+
   return (
     <div className="container mx-auto px-4 py-8 space-y-5">
       <Link
@@ -467,6 +474,11 @@ export default function GenomeBacktest() {
                 {backtest.data_range_end.slice(0, 10)}
               </span>
             </p>
+            {overfitComparison.kind === 'different-leverage' && (
+              <p className="text-xs text-amber-700 dark:text-amber-300 mt-1">
+                {overfitComparison.message}
+              </p>
+            )}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <WindowBadge window={backtest.window} />
               {backtest.sizing && (
@@ -585,9 +597,11 @@ export default function GenomeBacktest() {
           onChange={setActiveWindow}
           disabled={loading}
         />
-        <span className="text-xs text-slate-500 dark:text-slate-400 italic">
-          Side-by-side comparison appears below the tiles.
-        </span>
+        {overfitComparison.tabHint && (
+          <span className="text-xs text-slate-500 dark:text-slate-400 italic">
+            {overfitComparison.tabHint}
+          </span>
+        )}
       </div>
 
       {/* Section header for the metric tiles — describes the slice the
@@ -745,7 +759,7 @@ export default function GenomeBacktest() {
       </section>
 
       {/* ── Training vs OOS side-by-side ── */}
-      {oosFold && (
+      {oosFold && overfitComparison.showComparison && (
         <section className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4">
           <div className="flex items-start justify-between gap-3 mb-3 flex-wrap">
             <div>
@@ -946,9 +960,7 @@ export default function GenomeBacktest() {
                 <strong>
                   {WINDOW_STYLE[backtest.window].label.toLowerCase()}
                 </strong>{' '}
-                slice currently selected. Gate B's authoritative verdict
-                is the OOS row in the comparison table — switch to the
-                OOS tab to see the trades behind it.
+                slice currently selected. {overfitComparison.gateBHint}
               </p>
             </div>
           </div>

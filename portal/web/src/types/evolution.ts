@@ -39,7 +39,7 @@ export interface OrchestratorConfig {
   account_balance: number;
   position_size: number;
   spread_pips: number | null;
-  /** OANDA retail leverage on majors: 30:1 default, 50:1 opt-in. */
+  /** New runs are capped at 30:1; historical configs may record more. */
   leverage: number;
   /** Gen-0 seeding controls — see backend OrchestratorConfig. */
   use_prior_winners?: boolean;

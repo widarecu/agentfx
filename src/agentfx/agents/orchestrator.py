@@ -139,7 +139,7 @@ class OrchestratorConfig:
     account_balance: float = 10000.0
     position_size: int = 10000
     spread_pips: float | None = None  # None = use default
-    leverage: int = DEFAULT_LEVERAGE  # 30:1 retail default, 50:1 opt-in
+    leverage: int = DEFAULT_LEVERAGE
 
     # Gen-0 seeding strategy. The canonical SEED_SPECS are always
     # included; these flags layer additional starting points on top.
@@ -294,13 +294,14 @@ class EvolutionStatePersister(Protocol):
         data_window_start: datetime | None = None,
         data_window_end: datetime | None = None,
         min_cagr_pct: float | None = None,
+        leverage: int | None = None,
     ) -> list[dict]:
         """Return top-K genomes from completed runs matching the pair/timeframe.
 
         The `data_window_*` and `min_cagr_pct` args narrow the candidate
         pool to runs that scored fitness under the SAME evaluation
-        rubric — without them, cross-config fitness numbers are not
-        comparable and the picker chases ghosts (staging 2026-06-17).
+        rubric. When `leverage` is set, prefer candidates scored at that
+        leverage and fill unused slots from other eligible runs.
 
         Each dict has keys: `id`, `dsl_json`, `fitness`,
         `source_run_id`. Returns an empty list if no prior winners
@@ -611,6 +612,7 @@ class OrchestratorAgent(BaseAgent):
                     data_window_start=self.data_window[0],
                     data_window_end=self.data_window[1],
                     min_cagr_pct=self.config.min_cagr_pct,
+                    leverage=self.config.leverage,
                 )
             except Exception as e:
                 logger.warning(

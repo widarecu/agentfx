@@ -61,7 +61,7 @@ def test_all_modal_exposed_knobs_round_trip():
         "account_balance": 25_000.0,
         "position_size": 50_000,
         "spread_pips": 0.8,
-        "leverage": 50,
+        "leverage": 20,
         "use_prior_winners": False,
         "n_prior_winners": 5,
         "llm_seed_gen0": False,
@@ -90,12 +90,19 @@ def test_all_modal_exposed_knobs_round_trip():
     assert cfg.account_balance == 25_000.0
     assert cfg.position_size == 50_000
     assert cfg.spread_pips == 0.8
-    assert cfg.leverage == 50
+    assert cfg.leverage == 20
     assert cfg.use_prior_winners is False
     assert cfg.n_prior_winners == 5
     assert cfg.llm_seed_gen0 is False
     assert cfg.n_llm_gen0_proposals == 8
     assert cfg.min_cagr_pct == 0.08
+
+
+def test_legacy_leverage_is_capped_for_evolution():
+    cfg = _build_orchestrator_config(
+        {"leverage": 50}, instrument="EUR_USD", granularity="M1"
+    )
+    assert cfg.leverage == 30
 
 
 def test_empty_config_dict_falls_back_to_dataclass_defaults():

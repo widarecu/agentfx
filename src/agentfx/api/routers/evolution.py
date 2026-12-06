@@ -477,8 +477,8 @@ def get_genome_backtest(
     "drill into a trial" experience users have for optimisation jobs, we
     re-execute the backtest on demand from the genome's DSL spec + the
     requested slice of the run's data window. Result is deterministic
-    (same DSL + same candles = same trades), so re-running is safe and
-    idempotent.
+    for the same inputs. Replays use the current leverage cap; a replay
+    of a run configured above that cap may differ from its stored metrics.
 
     The `window` query param picks the slice — see the schema docstring
     for the three options. Defaults to `training` so existing callers

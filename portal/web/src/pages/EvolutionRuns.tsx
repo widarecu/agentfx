@@ -661,7 +661,6 @@ interface CreateRunBody {
      * generates a fresh 32-bit random seed at run-start and persists it
      * onto config_json so the run can be reproduced later. */
     rng_seed?: number;
-    leverage?: number;
     min_cagr_pct?: number;
     spread_pips?: number | null;
     /** v0.4.0: when true, the orchestrator aborts the run before gen 0
@@ -766,20 +765,6 @@ function CreateRunModal({
   // (clear → type, no leading-zero stickiness, no jump-back-to-min). They
   // are parsed and validated at submit time.
   //
-  // Defaults are pinned to staging's "canonical config" — 2-year EUR_USD
-  // window with 15% CAGR floor, leverage 50, spread 0.8. This is the
-  // rubric every recent run has used; defaulting the form to it means
-  // the new run's evaluation rubric matches prior runs' rubrics, so
-  // `find_prior_winners` (config-match filter) actually finds warm-start
-  // candidates instead of falling back to canonical seeds because no
-  // prior run had a matching `effective_data_window_*` + `min_cagr_pct`.
-  //
-  // Background: 2026-06-17 the picker was fixed to filter prior winners
-  // by matching evaluation rubric (cross-config fitness comparison was
-  // invalid). The filter only helps if the user doesn't fiddle with the
-  // form's window/CAGR/leverage/spread fields per run; these defaults
-  // codify that — pick "Start new run" with no changes and you're
-  // guaranteed to inherit prior winners. Override to explore variants.
   const [populationSizeStr, setPopulationSizeStr] = useState('30');
   const [maxGenerationsStr, setMaxGenerationsStr] = useState('30');
   const [targetFitnessStr, setTargetFitnessStr] = useState('1.5');
@@ -789,10 +774,6 @@ function CreateRunModal({
   // saves 30 generations of compute on doomed runs.
   const [autoStopOnRegimeMismatch, setAutoStopOnRegimeMismatch] = useState(false);
   const [llmBudgetUsdStr, setLlmBudgetUsdStr] = useState('5.0');
-  // Default 50 (form-only override of the schema's 30) to match the
-  // canonical config. OANDA retail allows 30:1 majors / 50:1 some
-  // jurisdictions; 50 is what the staging exploration runs use.
-  const [leverage, setLeverage] = useState<30 | 50>(50);
   const [minCagrPctStr, setMinCagrPctStr] = useState('15'); // % per year — Gate B floor
   // Pin to 0.8 pips (the OANDA EUR_USD typical-spread baseline) so
   // every run's cost model is identical and reproducible across
@@ -867,7 +848,6 @@ function CreateRunModal({
                 Number.isFinite(Number(rngSeedStr))
                   ? { rng_seed: Number(rngSeedStr) }
                   : {}),
-                leverage,
                 min_cagr_pct: minCagrPct / 100,
                 // Only forward when the user explicitly pinned a value;
                 // otherwise let the orchestrator resolve the live DB
@@ -1001,20 +981,13 @@ function CreateRunModal({
                 className="form-input w-full px-3 py-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 disabled:opacity-50 disabled:cursor-not-allowed"
               />
             </Field>
-            <Field
-              label="Leverage"
-              hint="OANDA retail cap (30 or 50)"
-            >
-              <select
-                value={leverage}
-                onChange={(e) =>
-                  setLeverage(Number(e.target.value) as 30 | 50)
-                }
-                className="form-select w-full px-3 py-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
-              >
-                <option value={30}>30:1</option>
-                <option value={50}>50:1</option>
-              </select>
+            <Field label="Leverage" hint="Maximum for evolution and paper">
+              <input
+                type="text"
+                value="30:1"
+                readOnly
+                className="form-input w-full px-3 py-2 rounded-md border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900"
+              />
             </Field>
           </div>
 
