@@ -142,6 +142,7 @@ class TradeEvidence(EvidenceItem):
     stop_applied: StopApplied
     explanation: str
     evidence_ids: list[str]
+    log_timestamps: dict[str, datetime]
 
 
 class OrderEvidence(EvidenceItem):
@@ -419,7 +420,9 @@ def _is_hold_close(outputs: dict) -> bool:
     )
 
 
-def _hold_close_log(db: Session, trade: Trade, exit_time: datetime) -> str | None:
+def _hold_close_log(
+    db: Session, trade: Trade, exit_time: datetime
+) -> DecisionLog | None:
     # The market-close event has no trade ID; only use a unique single-trade
     # close in the runner's synchronous exit window, never a nearest-log guess.
     end = exit_time + _CLOSE_LOG_WINDOW
@@ -445,7 +448,7 @@ def _hold_close_log(db: Session, trade: Trade, exit_time: datetime) -> str | Non
         .limit(2)
     ).all()
     if len(matches) == 1 and _is_hold_close(_mapping(matches[0].outputs_json)):
-        return matches[0].id
+        return matches[0]
     return None
 
 
@@ -507,15 +510,12 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             if side and run.pair and entry_price is not None and exit_price is not None
             else None
         )
-        evidence_ids = [trade.id]
         entry_log = entry_logs.get(trade.broker_trade_id)
         broker_pips, broker_kind = (
             _broker_stop(_mapping(entry_log.outputs_json))
             if entry_log
             else (None, None)
         )
-        if entry_log:
-            evidence_ids.append(entry_log.id)
         hold_log = (
             _hold_close_log(db, trade, exit_time)
             if exit_time
@@ -525,8 +525,6 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             and exit_rules.min_hold_bars > 0
             else None
         )
-        if hold_log:
-            evidence_ids.append(hold_log)
         replacement = None
         if (
             not hold_log
@@ -544,8 +542,7 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
                 ),
                 None,
             )
-        if replacement is not None:
-            evidence_ids.append(replacement.id)
+        logs = [log for log in (entry_log, hold_log, replacement) if log is not None]
         facts = dict(
             configured_stop_pips=exit_rules.stop_pips if exit_rules else None,
             min_hold_bars=exit_rules.min_hold_bars if exit_rules else None,
@@ -577,7 +574,10 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
                 else None,
                 stop_applied=attribution.stop_applied,
                 explanation=attribution.explanation,
-                evidence_ids=evidence_ids,
+                evidence_ids=[trade.id, *(log.id for log in logs)],
+                log_timestamps={
+                    log.id: _utc(log.created_at) for log in logs if log.created_at
+                },
                 **facts,
             )
         )

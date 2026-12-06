@@ -426,6 +426,9 @@ def _snapshot_trade(trade: TradeEvidence) -> dict[str, Any]:
         "entry_time": _iso(trade.entry_time),
         "exit_time": _iso(trade.exit_time),
         "exit_evidence_id": f"trade_exit_{trade.trade_id}" if trade.exit_time else None,
+        "log_timestamps": {
+            log_id: _iso(observed) for log_id, observed in trade.log_timestamps.items()
+        },
     }
 
 
@@ -1019,6 +1022,7 @@ def _file_work_orders_to_linear(
     for trade in trades:
         for evidence_id in trade.get("evidence_ids", ()):
             evidence_index.setdefault(evidence_id, None)
+        evidence_index.update(trade.get("log_timestamps", {}))
     evidence_index.update(
         {
             trade["exit_evidence_id"]: trade["exit_time"]
