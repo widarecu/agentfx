@@ -34,7 +34,7 @@ import logging
 import re
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,15 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from sqlalchemy.orm import Session
 
+from agentfx.agents.fleet.case_files import load_case_readiness
+from agentfx.agents.fleet.case_recall import (
+    CaseFiler,
+    Observation,
+    first_evidence_time,
+    observe,
+    prepare_case_filer,
+    snapshot_evidence,
+)
 from agentfx.agents.fleet.llm import (
     LLMCallResult,
     structured_call_with_backoff,
@@ -54,7 +63,11 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
-from agentfx.integrations.linear_client import FindingEvidence, LegacyTradeCitation
+from agentfx.integrations.linear_client import (
+    TRADE_EXIT_EVIDENCE_PREFIX,
+    FindingEvidence,
+    LegacyTradeCitation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,13 +297,39 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
         logger.exception("qa_agent: candidate scan failed")
         return 0
 
-    produced = 0
+    batch: list[tuple[_DivergenceAnalysis, int]] = []
+    observations: list[Observation] = []
     for run_id in candidates:
         try:
-            _write_divergence_report(db=db, run_id=run_id, today=today)
+            analysis = _analyze_divergence_report(db, run_id, today)
+            offset = len(observations)
+            observations.extend(_divergence_observations(analysis, offset))
+            batch.append((analysis, offset))
+        except Exception:
+            logger.exception("qa_agent: analysis failed for run_id=%s", run_id)
+    if not batch:
+        return 0
+
+    case_filer, reason = prepare_case_filer(
+        db,
+        load_case_readiness(db),
+        observations,
+        key=f"qa_divergence_batch_{today.isoformat()}",
+    )
+    produced = 0
+    for analysis, offset in batch:
+        try:
+            _publish_divergence_report(
+                db,
+                analysis,
+                today,
+                case_filer=case_filer,
+                filing_disabled_reason=reason,
+                observation_offset=offset,
+            )
             produced += 1
         except Exception:
-            logger.exception("qa_agent: report failed for run_id=%s", run_id)
+            logger.exception("qa_agent: report failed for run_id=%s", analysis.run_id)
     return produced
 
 
@@ -404,6 +443,16 @@ def _run_has_meaningful_activity(
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _db_evidence_time(value: datetime | None) -> str | None:
+    if not isinstance(value, datetime):
+        return None
+    return (
+        (value if value.tzinfo else value.replace(tzinfo=UTC))
+        .astimezone(UTC)
+        .isoformat()
+    )
+
+
 def _snapshot_run(
     db: Session, *, run_id: str, now: datetime | None = None
 ) -> dict[str, Any]:
@@ -431,9 +480,12 @@ def _snapshot_run(
     trade_payload = [
         {
             "id": t.id,
-            "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
-            "exit_evidence_id": f"trade_exit_{t.id}" if t.exit_timestamp else None,
-            "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
+            "entry_time": _db_evidence_time(t.entry_timestamp),
+            "created_at": _db_evidence_time(getattr(t, "created_at", None)),
+            "exit_evidence_id": (
+                f"{TRADE_EXIT_EVIDENCE_PREFIX}{t.id}" if t.exit_timestamp else None
+            ),
+            "exit_time": _db_evidence_time(t.exit_timestamp),
             "side": getattr(t, "side", None),
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,
             "exit_price": float(t.exit_price) if t.exit_price is not None else None,
@@ -452,7 +504,7 @@ def _snapshot_run(
     )
     equity_payload = [
         {
-            "timestamp": e.timestamp.isoformat() if e.timestamp else None,
+            "timestamp": _db_evidence_time(e.timestamp),
             "balance": float(e.balance) if e.balance is not None else None,
             "unrealized_pnl": (
                 float(e.unrealized_pnl) if e.unrealized_pnl is not None else None
@@ -469,6 +521,7 @@ def _snapshot_run(
         if genome is not None:
             genome_payload = {
                 "id": genome.id,
+                "created_at": _db_evidence_time(getattr(genome, "created_at", None)),
                 "fitness": (
                     float(genome.fitness) if genome.fitness is not None else None
                 ),
@@ -485,9 +538,7 @@ def _snapshot_run(
                 (f.created_at for f in folds if f.created_at is not None),
                 default=None,
             )
-            genome_payload["validation_time"] = (
-                validation_time.isoformat() if validation_time else None
-            )
+            genome_payload["validation_time"] = _db_evidence_time(validation_time)
             folds_payload = [
                 {
                     "fold_index": getattr(f, "fold_index", None),
@@ -533,6 +584,16 @@ def _snapshot_run(
         key = hashlib.sha256(run_id.encode()).hexdigest()
         silence = {"id": f"run_silence_{key}", "observed_at": deadline.isoformat()}
 
+    activity_times = [
+        _db_evidence_time(created_at_aware),
+        _db_evidence_time(getattr(run, "updated_at", None)),
+        *(
+            t[key]
+            for t in trade_payload
+            for key in ("entry_time", "created_at", "exit_time")
+        ),
+        *(e["timestamp"] for e in equity_payload),
+    ]
     return {
         "run_id": run_id,
         "run_status": run.status.value if run.status else None,
@@ -540,6 +601,8 @@ def _snapshot_run(
         "pair": getattr(run, "pair", None),
         "granularity": granularity,
         "created_at": created_at_aware.isoformat() if created_at_aware else None,
+        "last_activity_at": max((ts for ts in activity_times if ts), default=None),
+        "snapshot_at": now.isoformat(),
         "run_age_hours": round(run_age_hours, 1) if run_age_hours is not None else None,
         "stop_reason": getattr(run, "stop_reason", None),
         "initial_balance": (
@@ -731,8 +794,17 @@ def _render_markdown(
     return "\n".join(lines)
 
 
-def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
-    """Build + file + persist + email a QA report for one paper run."""
+@dataclass(frozen=True)
+class _DivergenceAnalysis:
+    run_id: str
+    snapshot: dict[str, Any]
+    report: QADivergenceReport
+    decision: DecisionRecord
+
+
+def _analyze_divergence_report(
+    db: Session, run_id: str, today: date
+) -> _DivergenceAnalysis:
     snapshot = _snapshot_run(db, run_id=run_id)
 
     llm = _call_sonnet(snapshot)
@@ -756,15 +828,86 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
         output_tokens = llm.output_tokens
         cache_read = llm.cache_read_tokens
 
-    # 1. File work orders to Linear first (AFX-11, AFX-149) so the saved
-    #    report file and email both carry the ticket link / status for
-    #    every finding. Never raises — email and decision log still run
-    #    on a Linear outage.
-    filing_results = _file_work_orders_to_linear(
-        report=report, run_id=run_id, today=today, snapshot=snapshot
+    return _DivergenceAnalysis(
+        run_id,
+        snapshot,
+        report,
+        DecisionRecord(
+            agent_role=AgentRole.QA,
+            action="divergence_report",
+            decision_key=_report_key_for(run_id, today),
+            inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
+            reasoning=reasoning,
+            model=model_used,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read,
+            usd_cost=usd,
+        ),
     )
 
-    body_md = _render_markdown(report, run_id, today, filing_results=filing_results)
+
+def _divergence_observations(
+    analysis: _DivergenceAnalysis, offset: int = 0
+) -> list[Observation]:
+    return [
+        observe(
+            i,
+            wo.model_dump_json(),
+            wo.evidence_ids,
+            analysis.snapshot,
+            target_file=_verified_target_file(wo.target_file) or "",
+        )
+        for i, wo in enumerate(analysis.report.work_orders, start=offset)
+    ]
+
+
+def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
+    """Build + file + persist + email a standalone QA report for one paper run."""
+    analysis = _analyze_divergence_report(db, run_id, today)
+    case_filer, filing_disabled_reason = prepare_case_filer(
+        db,
+        load_case_readiness(db),
+        _divergence_observations(analysis),
+        key=_report_key_for(run_id, today),
+    )
+    _publish_divergence_report(
+        db,
+        analysis,
+        today,
+        case_filer=case_filer,
+        filing_disabled_reason=filing_disabled_reason,
+    )
+
+
+def _publish_divergence_report(
+    db: Session,
+    analysis: _DivergenceAnalysis,
+    today: date,
+    *,
+    case_filer: CaseFiler | None,
+    filing_disabled_reason: str,
+    observation_offset: int = 0,
+) -> None:
+    run_id, report = analysis.run_id, analysis.report
+
+    def file_observation(spec, index):
+        return case_filer(spec, observation_offset + index)
+
+    filing_results = _file_work_orders_to_linear(
+        report=report,
+        run_id=run_id,
+        today=today,
+        snapshot=analysis.snapshot,
+        case_filer=file_observation if case_filer is not None else None,
+    )
+
+    body_md = _render_markdown(
+        report,
+        run_id,
+        today,
+        filing_results=filing_results,
+    )
 
     # 2. Markdown on disk — one per (run, date). Previous days'
     #    reports stay available for Reflexion / audit.
@@ -773,21 +916,13 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
     # 3. Decision log.
     record_decision(
         db,
-        DecisionRecord(
-            agent_role=AgentRole.QA,
-            action="divergence_report",
-            decision_key=_report_key_for(run_id, today),
-            inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
+        replace(
+            analysis.decision,
             outputs={
                 "report": report.model_dump(),
                 "findings": _filing_decisions(filing_results),
+                "filing_disabled_reason": filing_disabled_reason,
             },
-            reasoning=reasoning,
-            model=model_used,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read,
-            usd_cost=usd,
         ),
     )
     db.commit()
@@ -820,7 +955,11 @@ def _email_report(
             f"Divergence report — run {run_id[:16]} — {today.isoformat()}: "
             f"{report.headline}"
         )
-        html = render_qa_divergence_html(report, body, filing_results=filing_results)
+        html = render_qa_divergence_html(
+            report,
+            body,
+            filing_results=filing_results,
+        )
         send_agent_message(
             agent_role="QA",
             subject=subject,
@@ -914,19 +1053,21 @@ def _without_unverified_target(wo: QAWorkOrder, target: str) -> QAWorkOrder:
 
 
 def _filing_decisions(results: list[Any]) -> list[dict[str, Any]]:
-    return [
-        asdict(result) if result is not None else {"action": "skipped:error"}
-        for result in results
-    ]
+    decisions = []
+    for result in results:
+        data = asdict(result) if result is not None else {"action": "skipped:error"}
+        for item in data.get("evidence_items", ()):
+            if item.get("pnl") is None:
+                item.pop("pnl", None)
+        decisions.append(data)
+    return decisions
 
 
 def _cited_evidence(
-    ids: Sequence[str], evidence_index: dict[str, str | None]
+    ids: Sequence[str], evidence_index: dict[str, FindingEvidence]
 ) -> tuple[FindingEvidence, ...]:
     return tuple(
-        FindingEvidence(id=item, observed_at=evidence_index[item])
-        for item in dict.fromkeys(ids)
-        if item in evidence_index
+        evidence_index[item] for item in dict.fromkeys(ids) if item in evidence_index
     )
 
 
@@ -975,6 +1116,7 @@ def _file_work_orders_to_linear(
     run_id: str,
     today: date,
     snapshot: dict[str, Any] | None = None,
+    case_filer: CaseFiler | None = None,
 ) -> list[Any]:
     """File each QA work order as a Linear Triage issue (AFX-11, AFX-149).
 
@@ -997,25 +1139,10 @@ def _file_work_orders_to_linear(
     snapshot = snapshot or {}
     trades = snapshot.get("trades_recent", ())
     legacy_citations = _legacy_trade_citations(run_id, trades)
-    evidence_index = {
-        trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
-    }
-    evidence_index.update(
-        {
-            trade["exit_evidence_id"]: trade["exit_time"]
-            for trade in trades
-            if trade.get("exit_evidence_id") and trade.get("exit_time")
-        }
-    )
-    genome = snapshot.get("genome") or {}
-    if genome.get("id"):
-        evidence_index[genome["id"]] = genome.get("validation_time")
-    silence = snapshot.get("run_silence") or {}
-    if silence.get("id"):
-        evidence_index[silence["id"]] = silence.get("observed_at")
+    evidence_index = snapshot_evidence(snapshot)
 
     results: list[FilingResult] = []
-    for wo in report.work_orders:
+    for index, wo in enumerate(report.work_orders):
         items = _cited_evidence(wo.evidence_ids, evidence_index)
         try:
             area = _area_label_for(wo.target_file)
@@ -1049,7 +1176,11 @@ def _file_work_orders_to_linear(
                     if item.id in legacy_citations
                 },
             )
-            result = file_finding(spec)
+            result = (
+                case_filer(spec, index)
+                if case_filer is not None
+                else file_finding(spec)
+            )
             if result.action.startswith("skipped:"):
                 logger.info(
                     "qa_agent: linear filing skipped for %r — %s",
@@ -1284,13 +1415,17 @@ def _snapshot_logs(*, hours_back: int = 24) -> dict[str, Any]:
     """Pull the recent log window into a prompt-shaped dict."""
     buffer = get_global_buffer()
     records = buffer.snapshot_recent(minutes=hours_back * 60, limit=200)
+    window_end = datetime.now(UTC).isoformat()
     payload = [r.to_prompt_dict() for r in records]
     for entry in payload:
         key = json.dumps(entry, sort_keys=True).encode()
         entry["id"] = "log_" + hashlib.sha256(key).hexdigest()
+        entry["ts"] = first_evidence_time(
+            entry.get("ts"), entry.get("created_at"), window_end
+        )
     return {
         "window_hours": hours_back,
-        "window_end_utc": datetime.now(UTC).isoformat(),
+        "window_end_utc": window_end,
         "record_count": len(records),
         "records": payload,
     }
@@ -1542,6 +1677,17 @@ def _resolve_root_anomaly_index(idx: int, anomalies: Sequence[TechnicalAnomaly])
         current = parent
 
 
+def _anomaly_groups(anomalies: Sequence[TechnicalAnomaly]) -> dict[int, list[int]]:
+    groups: dict[int, list[int]] = {}
+    for index, anomaly in enumerate(anomalies):
+        if not _is_benign_anomaly(anomaly):
+            root = _resolve_root_anomaly_index(index, anomalies)
+            symptoms = groups.setdefault(root, [])
+            if index != root:
+                symptoms.append(index)
+    return groups
+
+
 def _render_tech_finding_body(
     anomaly: TechnicalAnomaly,
     *,
@@ -1614,7 +1760,10 @@ def _render_tech_finding_body(
 
 
 def _file_tech_anomalies_to_linear(
-    *, report: TechnicalHealthReport, snapshot: dict[str, Any]
+    *,
+    report: TechnicalHealthReport,
+    snapshot: dict[str, Any],
+    case_filer: CaseFiler | None = None,
 ) -> list[Any]:
     """File critical/degraded technical-health anomalies to Linear Triage
     (AFX-149). Benign anomalies ('noted' or 'noise') are skipped. Linked
@@ -1633,11 +1782,7 @@ def _file_tech_anomalies_to_linear(
 
     anomalies = report.anomalies
     results: list[FilingResult | None] = [None] * len(anomalies)
-    evidence_index = {
-        record["id"]: record.get("ts")
-        for record in snapshot.get("records", ())
-        if record.get("id")
-    }
+    evidence_index = snapshot_evidence(snapshot)
     citations = [
         (
             *anomaly._observed_evidence,
@@ -1646,25 +1791,16 @@ def _file_tech_anomalies_to_linear(
         for anomaly in anomalies
     ]
 
-    # Partition benign anomalies and group non-benign symptoms under their root.
-    root_to_symptoms: dict[int, list[int]] = {}
-    root_order: list[int] = []
     for idx, anomaly in enumerate(anomalies):
         if _is_benign_anomaly(anomaly):
             results[idx] = FilingResult(
-                filed=False, action="benign", evidence_items=citations[idx]
+                filed=False,
+                action="benign",
+                evidence_items=citations[idx],
+                verdict="not_actionable",
             )
-            continue
-        root_idx = _resolve_root_anomaly_index(idx, anomalies)
-        if root_idx not in root_to_symptoms:
-            root_to_symptoms[root_idx] = []
-            root_order.append(root_idx)
-        if idx != root_idx:
-            root_to_symptoms[root_idx].append(idx)
-
-    for root_idx in root_order:
+    for root_idx, symptom_indices in _anomaly_groups(anomalies).items():
         root = anomalies[root_idx]
-        symptom_indices = root_to_symptoms[root_idx]
         symptoms = [anomalies[i] for i in symptom_indices]
         try:
             component = _extract_tech_component(root)
@@ -1698,7 +1834,11 @@ def _file_tech_anomalies_to_linear(
                     )
                 ),
             )
-            result = file_finding(spec)
+            result = (
+                case_filer(spec, root_idx)
+                if case_filer is not None
+                else file_finding(spec)
+            )
             if result.action.startswith("skipped:"):
                 logger.info(
                     "qa_agent: tech-health linear filing skipped for %r — %s",
@@ -1713,7 +1853,19 @@ def _file_tech_anomalies_to_linear(
             result = FilingResult(filed=False, action="skipped:error")
 
         for idx in (root_idx, *symptom_indices):
-            results[idx] = replace(result, evidence_items=citations[idx])
+            if case_filer is None:
+                results[idx] = replace(result, evidence_items=citations[idx])
+            elif idx == root_idx:
+                results[idx] = result
+            else:
+                supported = {item.id for item in result.evidence_items}
+                results[idx] = replace(
+                    result,
+                    evidence_items=tuple(
+                        item for item in citations[idx] if item.id in supported
+                    ),
+                    grouped_under_index=root_idx,
+                )
 
     return results
 
@@ -1726,6 +1878,7 @@ def _write_tech_report(
     pool_anomalies: list[TechnicalAnomaly] | None = None,
 ) -> None:
     pool_anomalies = pool_anomalies or []
+    readiness = load_case_readiness(db)
     model_used: str | None = None
     usd = 0.0
     input_tokens = output_tokens = cache_read = 0
@@ -1782,10 +1935,42 @@ def _write_tech_report(
     # 1. File critical/degraded anomalies to Linear Triage first (AFX-149)
     #    so the saved report file and email show every finding's ticket.
     #    Never raises — decision log and email still run on Linear outage.
-    filing_results = _file_tech_anomalies_to_linear(report=report, snapshot=snapshot)
+    case_filer, filing_disabled_reason = prepare_case_filer(
+        db,
+        readiness,
+        [
+            observe(
+                root,
+                json.dumps(
+                    [report.anomalies[i].model_dump() for i in (root, *symptoms)]
+                ),
+                [
+                    item
+                    for i in (root, *symptoms)
+                    for item in report.anomalies[i].evidence_ids
+                ],
+                snapshot,
+                observed_evidence=tuple(
+                    item
+                    for i in (root, *symptoms)
+                    for item in report.anomalies[i]._observed_evidence
+                ),
+            )
+            for root, symptoms in _anomaly_groups(report.anomalies).items()
+        ],
+        key=_tech_health_key_for(today),
+    )
+    filing_results = _file_tech_anomalies_to_linear(
+        report=report,
+        snapshot=snapshot,
+        case_filer=case_filer,
+    )
 
     body_md = _render_tech_markdown(
-        report, today, snapshot["record_count"], filing_results=filing_results
+        report,
+        today,
+        snapshot["record_count"],
+        filing_results=filing_results,
     )
 
     # 2. Markdown on disk — append-only history of tech-health scans.
@@ -1806,6 +1991,7 @@ def _write_tech_report(
             outputs={
                 "report": report.model_dump(),
                 "findings": _filing_decisions(filing_results),
+                "filing_disabled_reason": filing_disabled_reason,
             },
             reasoning=reasoning,
             model=model_used,
@@ -1843,7 +2029,11 @@ def _email_tech_report(
         )
 
         subject = f"Technical health — {today.isoformat()}: {report.headline}"
-        html = render_qa_tech_health_html(report, body, filing_results=filing_results)
+        html = render_qa_tech_health_html(
+            report,
+            body,
+            filing_results=filing_results,
+        )
         send_agent_message(
             agent_role="QA",
             subject=subject,
