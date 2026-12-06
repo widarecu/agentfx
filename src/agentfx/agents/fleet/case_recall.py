@@ -146,6 +146,15 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
                 ),
                 pnl if isinstance(pnl, (float, int)) and math.isfinite(pnl) else None,
             )
+        if exit_id := trade.get("exit_evidence_id"):
+            inventory[exit_id] = FindingEvidence(
+                exit_id, first_evidence_time(trade.get("exit_time"))
+            )
+    silence = snapshot.get("run_silence") or {}
+    if silence_id := silence.get("id"):
+        inventory[silence_id] = FindingEvidence(
+            silence_id, first_evidence_time(silence.get("observed_at"))
+        )
     genome = snapshot.get("genome") or {}
     if genome.get("id"):
         inventory[genome["id"]] = FindingEvidence(
@@ -171,9 +180,16 @@ def snapshot_evidence(snapshot: dict) -> dict[str, FindingEvidence]:
 
 
 def observe(
-    index: int, text: str, ids: list[str], snapshot: dict, *, target_file: str = ""
+    index: int,
+    text: str,
+    ids: list[str],
+    snapshot: dict,
+    *,
+    target_file: str = "",
+    observed_evidence: tuple[FindingEvidence, ...] = (),
 ) -> Observation:
     inventory = snapshot_evidence(snapshot)
+    inventory.update((item.id, item) for item in observed_evidence)
     genome = snapshot.get("genome") or {}
     records = {
         record["id"]: record
@@ -181,7 +197,9 @@ def observe(
         if record.get("id")
     }
     evidence = tuple(
-        inventory[item] for item in dict.fromkeys(ids) if item in inventory
+        inventory[item]
+        for item in dict.fromkeys([*ids, *(item.id for item in observed_evidence)])
+        if item in inventory
     )
     identifiers = extract_identifiers(
         [

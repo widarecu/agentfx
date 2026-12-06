@@ -116,6 +116,19 @@ class TestPricing:
         # Opus 5 input = $5/M
         assert fleet_llm._price_call("claude-mystery-99", usage) == pytest.approx(5.0)
 
+    @pytest.mark.parametrize("model", ["claude-opus-5", "claude-sonnet-5"])
+    def test_review_reserve_within_twice_representative_usage_cost(self, model):
+        usage = SimpleNamespace(
+            input_tokens=31_000,
+            cache_creation_input_tokens=1_100,
+            output_tokens=4_200,
+        )
+        actual = fleet_llm._price_call(model, usage)
+        reserve = fleet_llm.estimate_max_call_cost(
+            model, 107_000, 8192, system_chars=3800
+        )
+        assert actual <= reserve <= 2 * actual
+
 
 class TestSkippedResult:
     def test_no_api_key_returns_skipped_result(self, monkeypatch):

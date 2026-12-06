@@ -16,6 +16,7 @@ Canonical flow: `planning/runbooks/delivery-pipeline.md`. Use the Linear MCP too
    git checkout -b agent/AFX-<n>-<slug> origin/main
    ```
 5. **Build to the issue's "Done when"**, nothing more. Don't change approved scope; propose changes as a comment or a new Triage issue. If a product decision blocks you, first check the ticket's description and comments: Wilson may have answered. If not: `python3 scripts/afx.py block AFX-<n> "<question, with options and a recommendation>"` (Blocked + `needs-wilson` + the question), and stop. Never open an empty PR to ask; if you have finished work you cannot push, put the patch in a ticket comment.
+   Keep each PR within the automated reviewer's size limit (180,000 diff characters by default, measured with `git diff origin/main...HEAD | wc -m`). For larger work, plan ordered PRs: this ticket's PR delivers the first self-contained part that meets its "Done when"; use `file-issue` to file each remaining part as a separate Triage ticket and note the order on this ticket.
 6. **Before the PR**, run the `pr-preflight` skill.
 7. **Open one PR into `main`.** Its title and branch name exactly one AFX ticket: this one. Only mention another ticket in the body if needed, and never after "Fixes", "Closes", "Resolves", "Part of", "Related to" or "Refs": Linear acts on those.
    - In Claude Code, pass your ticket branch explicitly: `gh pr create --base main --head agent/AFX-<n>-<slug>`.

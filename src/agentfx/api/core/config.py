@@ -617,7 +617,10 @@ class Settings(BaseSettings):
         default=3, ge=1, validation_alias="AGENT_REVIEWER_MAX_ATTEMPTS"
     )
     AGENT_REVIEWER_MAX_DIFF_CHARS: int = Field(
-        default=80_000, ge=1, validation_alias="AGENT_REVIEWER_MAX_DIFF_CHARS"
+        default=180_000, ge=1, validation_alias="AGENT_REVIEWER_MAX_DIFF_CHARS"
+    )
+    AGENT_REVIEWER_MAX_PROMPT_CHARS: int = Field(
+        default=360_000, ge=1, validation_alias="AGENT_REVIEWER_MAX_PROMPT_CHARS"
     )
 
     AGENT_PE_GITHUB_APP_CLIENT_ID: str = Field(
