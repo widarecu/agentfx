@@ -279,6 +279,28 @@ def test_unknown_linear_reference_does_not_block_completeness(caplog):
     assert "Linear ticket AFX-9999 does not exist in the team inventory" in caplog.text
 
 
+@pytest.mark.parametrize("merged_at", [None, "2026-11-30T10:00:00Z"])
+def test_retitle_detaches_pr_from_case_on_next_sync(case_sync, merged_at):
+    listed = pull(merged_at)
+    case_sync.inventory["AFX-115"] = [listed]
+    case_sync.gh.pull.return_value = listed
+    case_sync.gh.case_files.return_value = [{"filename": FILE}]
+    case_sync.gh.reviews.return_value = []
+    case_sync.gh.case_review_comments.return_value = []
+    assert case_files.sync_case_files(case_sync.db).ready
+    row = case_sync.stored["115"]
+    assert row.linked_prs[0]["number"] == listed["number"]
+
+    case_sync.gh.pull.return_value = dict(listed, title="Fix the issue")
+    case_sync.inventory.clear()
+    reason = "PR #192 no longer names AFX-115 but is still attached"
+    assert case_files.load_case_readiness(case_sync.db).reason == reason
+
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert row.linked_prs == []
+    assert case_files.load_case_readiness(case_sync.db).ready
+
+
 def test_pr_that_changes_mid_sync_is_skipped_then_retried(case_sync, caplog):
     case_sync.sources.append(issue(116))
     listed = pull("2026-11-30T10:00:00Z")

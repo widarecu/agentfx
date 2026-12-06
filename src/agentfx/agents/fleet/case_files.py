@@ -452,12 +452,20 @@ def check_completeness(
 ) -> None:
     by_id = {case.issue_id: case for case in cases}
     issue_ids = {issue["identifier"]: issue["id"] for issue in issues}
+    skipped_pulls = skipped_pulls or set()
     for issue in issues:
         case = by_id.get(issue["id"])
         if case is None or case.linear_updated_at != _updated_at(issue):
             raise CaseUnavailable(
                 f"Linear ticket {issue['identifier']} has no current case file"
             )
+        listed_numbers = {pr["number"] for pr in pulls.get(case.identifier, ())}
+        for pr in case.linked_prs:
+            number = pr["number"]
+            if number not in listed_numbers and number not in skipped_pulls:
+                raise CaseUnavailable(
+                    f"PR #{number} no longer names {case.identifier} but is still attached"
+                )
     for identifier, prs in pulls.items():
         if identifier not in issue_ids:
             for pr in prs:
@@ -474,7 +482,7 @@ def check_completeness(
         for pr in prs:
             if (
                 pr.get("merged_at")
-                and (skipped_pulls is None or pr["number"] not in skipped_pulls)
+                and pr["number"] not in skipped_pulls
                 and _pull_signature(pr) not in attached
             ):
                 if pull_metadata and _pull_signature(
