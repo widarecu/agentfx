@@ -379,11 +379,12 @@ class GitHub:
                 return out
             page += 1
 
-    def main_moved_at(self) -> str | None:
-        """When `main`'s latest commit landed (its committer date)."""
+    def main_tip(self) -> tuple[str | None, str | None]:
+        """The SHA and committer date of the same main commit."""
         body = self._call("GET", f"/branches/{TARGET_BRANCH}")
-        commit = ((body or {}).get("commit") or {}).get("commit") or {}
-        return (commit.get("committer") or {}).get("date")
+        tip = (body or {}).get("commit") or {}
+        commit = tip.get("commit") or {}
+        return tip.get("sha"), (commit.get("committer") or {}).get("date")
 
     def policy_status(self, sha: str) -> dict | None:
         """The latest `pr-policy` status on `sha`, if any."""
@@ -431,8 +432,8 @@ class GitHub:
             if p.get("state") == "open" and (p.get("head") or {}).get("sha") == sha
         ]
 
-    def migration_branch_current(self, sha: str) -> bool:
-        """Compare the pinned head to live main, not cached PR mergeability."""
+    def migration_base_if_current(self, sha: str) -> str | None:
+        """Return the exact main SHA compared, or None if the PR is behind it."""
         ref = urllib.parse.quote(sha, safe="")
         body = self._call("GET", f"/compare/{TARGET_BRANCH}...{ref}?per_page=1")
         if isinstance(body, dict):
@@ -440,9 +441,16 @@ class GitHub:
             behind = body.get("behind_by")
             if type(behind) is int:
                 if status in ("ahead", "identical") and behind == 0:
-                    return True
+                    base_commit = body.get("base_commit")
+                    base = (
+                        base_commit.get("sha")
+                        if isinstance(base_commit, dict)
+                        else None
+                    )
+                    if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base):
+                        return base
                 if status in ("behind", "diverged") and behind > 0:
-                    return False
+                    return None
         raise GitHubError(f"could not verify migration branch against {TARGET_BRANCH}")
 
     def ci_passed(self, sha: str) -> bool:
@@ -482,27 +490,32 @@ def _has_review_after(github: GitHub, number: int, written: datetime | None) -> 
     return any(_after(r.get("submitted_at"), written) for r in github.reviews(number))
 
 
-def needs_recheck(github: GitHub, pr: dict, main_moved_at: str | None) -> bool:
+def needs_recheck(
+    github: GitHub, pr: dict, main_sha: str | None, main_moved_at: str | None
+) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
-    its conflict or pipeline-review state: never checked; says conflicted
+    its migration base, conflict or pipeline-review state: never checked; says conflicted
     but no longer is; clean with a pending or rejected pipeline-review
     status and a review submitted since (missed relay); conflicted, the
     status doesn't say so and `main` moved since it was written; or
     conflicted and reviewed since (the relay never ran). Each re-check
     writes a newer status, so none of these repeats by itself."""
     mergeable = pr.get("mergeable")
+    status = github.policy_status(pr["head"]["sha"])
+    description = (status or {}).get("description") or ""
+    if MIGRATIONS_CURRENT_PHRASE in description and (
+        not main_sha
+        or not description.endswith(f"{MIGRATIONS_CURRENT_PHRASE} {main_sha}")
+    ):
+        return True
     if mergeable is None:
         return False  # GitHub hasn't decided yet; the next sweep looks again
-    status = github.policy_status(pr["head"]["sha"])
     if status is None:
         return True
-    description = status.get("description") or ""
     says_conflict = dr.PR_CONFLICT_PHRASE in description
     written = _when(status.get("updated_at") or status.get("created_at"))
     if mergeable is True:
         if says_conflict:
-            return True
-        if MIGRATIONS_CURRENT_PHRASE in description and _after(main_moved_at, written):
             return True
         if description.startswith((REVIEW_PENDING_PHRASE, REVIEW_CHANGES_PHRASE)):
             return _has_review_after(github, pr["number"], written)
@@ -519,13 +532,13 @@ def sweep(github: GitHub) -> tuple[list[int], int]:
     again), so a sweep right after a push to `main` stays short; one
     unreadable PR is logged and the rest are still swept."""
     numbers = github.open_pulls()
-    main_moved_at = github.main_moved_at() if numbers else None
+    main_sha, main_moved_at = github.main_tip() if numbers else (None, None)
     due: list[int] = []
     failed = 0
     for number in numbers:
         try:
             pr = github.pull(number)
-            if _in_scope(pr) and needs_recheck(github, pr, main_moved_at):
+            if _in_scope(pr) and needs_recheck(github, pr, main_sha, main_moved_at):
                 due.append(number)
         except GitHubError as err:
             failed += 1
@@ -560,7 +573,8 @@ def check(
             if decision.ok:
                 files = github.files(number)
                 migrations = touches_migrations(files, pr.get("changed_files"))
-                if migrations and not github.migration_branch_current(sha):
+                main_sha = github.migration_base_if_current(sha) if migrations else None
+                if migrations and main_sha is None:
                     decision = replace(
                         decision,
                         ok=False,
@@ -574,7 +588,7 @@ def check(
                     if migrations and decision.ok:
                         decision = replace(
                             decision,
-                            reason=f"{decision.reason}; {MIGRATIONS_CURRENT_PHRASE}",
+                            reason=f"{decision.reason}; {MIGRATIONS_CURRENT_PHRASE} {main_sha}",
                         )
         ci_passed = decision.ok and github.ci_passed(sha)
     except (ld.LinearError, GitHubError) as err:
@@ -633,7 +647,7 @@ def main(
             raise GitHubError("--repo or GITHUB_REPOSITORY is required")
         github = github or GitHub(os.environ.get("GH_TOKEN", "").strip(), args.repo)
         if args.migration_head:
-            if not github.migration_branch_current(args.migration_head):
+            if github.migration_base_if_current(args.migration_head) is None:
                 print("Migration PR is behind main: merge main into your branch.")
                 return EXIT_FAILED
             return EXIT_OK

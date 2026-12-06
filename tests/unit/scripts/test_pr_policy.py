@@ -51,6 +51,7 @@ class FakeGitHub:
         # Timestamps for reviews and statuses; tests move it forward.
         self.now = "2026-11-25T12:37:48Z"
         self.main_at = "2026-11-25T09:00:00Z"  # `main`'s latest commit
+        self.main_sha = "a" * 40
         # GETs of a PR that still read `mergeable: null` (GitHub computing).
         self.unsettled: dict[int, int] = {}
         self.slept: list[float] = []
@@ -130,9 +131,21 @@ class FakeGitHub:
                 self.unsettled[int(m[1])] -= 1
                 body = {**body, "mergeable": None, "mergeable_state": "unknown"}
         elif path == "/branches/main":
-            body = {"commit": {"commit": {"committer": {"date": self.main_at}}}}
+            body = {
+                "commit": {
+                    "sha": self.main_sha,
+                    "commit": {"committer": {"date": self.main_at}},
+                }
+            }
         elif m := re.fullmatch(r"/compare/main\.\.\.([^/]+)\?per_page=1", path):
-            body = self.comparisons.get(m[1], {"status": "ahead", "behind_by": 0})
+            body = self.comparisons.get(
+                m[1],
+                {
+                    "status": "ahead",
+                    "behind_by": 0,
+                    "base_commit": {"sha": self.main_sha},
+                },
+            )
         elif m := re.fullmatch(r"/commits/([^/]+)/status\?per_page=100", path):
             latest = [b for sha, b in reversed(self.statuses) if sha == m[1]][:1]
             body = {"statuses": latest}
@@ -948,12 +961,33 @@ class TestMigrationBranches:
         gh.set_files(7, [{"filename": "migrations/versions/new.py"}])
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
         assert _run(gh, lin, "--migration-head", HEAD) == pp.EXIT_OK
+        gh.main_sha = "b" * 40
         gh.main_at = "2026-11-25T12:38:00Z"
         gh.now = "2026-11-25T12:39:00Z"
         gh.comparisons[HEAD] = {"status": "diverged", "behind_by": 1}
         assert _run(gh, lin, "--migration-head", HEAD) == pp.EXIT_FAILED
         assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
         assert "merge main" in gh.last["description"]
+
+    def test_sweep_finds_stale_success_written_after_main_advanced(self, gh, lin):
+        gh.set_files(7, [{"filename": "migrations/versions/new.py"}])
+        gh.comparisons[HEAD] = {
+            "status": "ahead",
+            "behind_by": 0,
+            "base_commit": {"sha": gh.main_sha},
+        }
+        gh.main_sha = "b" * 40
+        gh.main_at = (
+            "2026-11-25T12:37:00Z"  # Older than the status about to be written.
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+        assert gh.last["state"] == "success"
+
+        gh.comparisons[HEAD] = {"status": "diverged", "behind_by": 1}
+        assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
+        assert gh.last["state"] == "failure"
+        assert "merge main" in gh.last["description"]
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK  # The failing status is current.
 
 
 class TestSharedHead:
