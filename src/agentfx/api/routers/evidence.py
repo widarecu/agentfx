@@ -1,0 +1,155 @@
+"""Read-only HTTP access to the shared paper-run evidence queries."""
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Annotated, Literal, cast
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+
+from agentfx.api.core.agent_auth import authenticate_evidence_agent
+from agentfx.api.core.database import engine
+from agentfx.api.models import RunStatus
+from agentfx.api.services import evidence
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+class EvidenceRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handle = super().get_route_handler()
+        endpoint = cast(evidence.Endpoint, self.name)
+
+        async def get_evidence(request: Request) -> Response:
+            try:
+                agent = await authenticate_evidence_agent(request)
+            except HTTPException as exc:
+                await run_in_threadpool(evidence.record_refusal, engine, endpoint)
+                exc.headers = (exc.headers or {}) | _NO_STORE
+                raise
+            request.state.evidence = evidence.EvidenceQueries(engine, agent=agent)
+            try:
+                response = await handle(request)
+            except RequestValidationError:
+                await run_in_threadpool(
+                    evidence.record_refusal, engine, endpoint, agent=agent
+                )
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid evidence request.",
+                    headers=_NO_STORE,
+                ) from None
+            except evidence.InvalidEvidenceQuery as exc:
+                raise HTTPException(
+                    status_code=422, detail=str(exc), headers=_NO_STORE
+                ) from None
+            response.headers.update(_NO_STORE)
+            return response
+
+        return get_evidence
+
+
+router = APIRouter(prefix="/evidence", tags=["evidence"], route_class=EvidenceRoute)
+
+
+def _queries(request: Request) -> evidence.EvidenceQueries:
+    return request.state.evidence
+
+
+Queries = Annotated[evidence.EvidenceQueries, Depends(_queries)]
+
+
+@dataclass
+class Pagination:
+    limit: Annotated[int, Query(ge=1, le=200)] = 50
+    cursor: Annotated[str | None, Query(max_length=2048)] = None
+
+
+Page = Annotated[Pagination, Depends()]
+DateFrom = Annotated[datetime | None, Query(alias="from")]
+DateTo = Annotated[datetime | None, Query(alias="to")]
+
+
+@router.get("/whoami")
+def whoami(queries: Queries) -> evidence.EvidenceAnswer[evidence.Identity]:
+    return queries.whoami()
+
+
+@router.get("/runs")
+def runs(
+    queries: Queries,
+    page: Page,
+    status: RunStatus | None = None,
+    pair: str | None = None,
+) -> evidence.EvidenceAnswer[evidence.RunSummary]:
+    return queries.runs(status=status, pair=pair, limit=page.limit, cursor=page.cursor)
+
+
+@router.get("/runs/{run_id}")
+def run(run_id: str, queries: Queries) -> evidence.EvidenceAnswer[evidence.RunDetail]:
+    return queries.run(run_id)
+
+
+@router.get("/runs/{run_id}/trades")
+def trades(
+    run_id: str,
+    queries: Queries,
+    page: Page,
+    exit_reason: evidence.ExitReason | None = None,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+) -> evidence.EvidenceAnswer[evidence.TradeEvidence]:
+    return queries.trades(
+        run_id,
+        exit_reason=exit_reason,
+        date_from=date_from,
+        date_to=date_to,
+        limit=page.limit,
+        cursor=page.cursor,
+    )
+
+
+@router.get("/trades/{trade_id}")
+def trade(
+    trade_id: str, queries: Queries
+) -> evidence.EvidenceAnswer[evidence.TradeEvidence]:
+    return queries.trade(trade_id)
+
+
+@router.get("/runs/{run_id}/orders")
+def orders(
+    run_id: str, queries: Queries, page: Page
+) -> evidence.EvidenceAnswer[evidence.OrderEvidence]:
+    return queries.orders(run_id, limit=page.limit, cursor=page.cursor)
+
+
+@router.get("/runs/{run_id}/equity")
+def equity(
+    run_id: str,
+    queries: Queries,
+    page: Page,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+) -> evidence.EvidenceAnswer[evidence.EquityEvidence]:
+    return queries.equity(
+        run_id,
+        date_from=date_from,
+        date_to=date_to,
+        limit=page.limit,
+        cursor=page.cursor,
+    )
+
+
+@router.get("/runs/{run_id}/decisions")
+def decisions(
+    run_id: str, queries: Queries, page: Page, source: Literal["runner", "agents"]
+) -> (
+    evidence.EvidenceAnswer[evidence.RunnerDecision]
+    | evidence.EvidenceAnswer[evidence.AgentDecisionEvidence]
+):
+    return queries.decisions(
+        run_id, source=source, limit=page.limit, cursor=page.cursor
+    )

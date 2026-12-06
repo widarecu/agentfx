@@ -54,7 +54,7 @@ The backend's own setting for each key is empty by default, and an empty setting
 
 The service address is not a secret. The command defaults to the staging backend URL and reads `AFX_EVIDENCE_URL` if set, so no address has to be configured by hand.
 
-To check during build ticket 2: the hosted PE session can reach the staging backend over the network. If the Managed Agents environment blocks it, the PE falls back to reading logs until its network setting allows that host.
+Hosted PE reachability is not yet verified. Staging's public health endpoint returned `200` from the Devin VM, which does not check the Managed Agents network. From the hosted PE environment, run `curl --fail --silent --show-error --max-time 15 https://agentfx-staging.up.railway.app/health` without a key. If the Managed Agents environment blocks that host, the PE falls back to reading logs until its network setting allows it.
 
 To rotate a key: generate a new one, update the Railway setting and the agent's copy, then run step 8 for that agent. Rotate at once if a key ever appears in a log, ticket or chat.
 

@@ -381,11 +381,13 @@ def _audit(
         )
 
 
-def record_refusal(engine: Engine, endpoint: Endpoint) -> None:
-    """Record a request rejected before authentication, without caller data."""
+def record_refusal(
+    engine: Engine, endpoint: Endpoint, *, agent: Agent | Literal["unknown"] = "unknown"
+) -> None:
+    """Record a refused request without retaining unvalidated caller data."""
     _audit(
         engine,
-        agent="unknown",
+        agent=agent,
         endpoint=endpoint,
         filters={},
         run_id=None,
@@ -800,16 +802,7 @@ class EvidenceQueries:
             with _read_session(self._engine) as db:
                 result = query(db, **options)
         except InvalidEvidenceQuery:
-            _audit(
-                self._engine,
-                agent=self._agent,
-                endpoint=endpoint,
-                filters={},
-                run_id=None,
-                count=0,
-                evidence_ids=[],
-                result="refused",
-            )
+            record_refusal(self._engine, endpoint, agent=self._agent)
             raise
         items, next_cursor = result if result is not None else ([], None)
         ids = list(
