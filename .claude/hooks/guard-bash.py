@@ -50,6 +50,31 @@ def read_heredoc(
     raise ValueError("unterminated here-document")
 
 
+def _skip_arithmetic(command: str, start: int) -> tuple[list[Segment], int]:
+    segments: list[Segment] = []
+    depth = 0
+    i = start
+    while i < len(command):
+        if command[i : i + 3] == "$((":
+            nested, i = _skip_arithmetic(command, i + 3)
+            segments.extend(nested)
+        elif command[i : i + 2] == "$(":
+            nested, i = _parse_segments(command, start=i + 2, stop_on_rparen=True)
+            segments.extend(nested)
+        elif command[i] == "(":
+            depth += 1
+            i += 1
+        elif command[i] == ")":
+            if depth == 0 and command[i : i + 2] == "))":
+                return segments, i + 2
+            if depth > 0:
+                depth -= 1
+            i += 1
+        else:
+            i += 1
+    raise ValueError("unterminated arithmetic expansion")
+
+
 def _parse_segments(
     command: str, start: int = 0, stop_on_rparen: bool = False
 ) -> tuple[list[Segment], int]:
@@ -90,6 +115,13 @@ def _parse_segments(
             if word is None:
                 word = []
             word.append(char)
+        elif char == "$" and quote != "'" and command[i : i + 2] == "((":
+            sub_start = i - 1
+            nested_segments, i = _skip_arithmetic(command, i + 2)
+            segments.extend(nested_segments)
+            if word is None:
+                word = []
+            word.append(command[sub_start:i])
         elif char == "$" and quote != "'" and command[i : i + 1] == "(":
             sub_start = i - 1
             nested_segments, i = _parse_segments(
