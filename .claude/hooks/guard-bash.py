@@ -50,29 +50,39 @@ def read_heredoc(
     raise ValueError("unterminated here-document")
 
 
-def _skip_arithmetic(command: str, start: int) -> tuple[list[Segment], int]:
+def _skip_arithmetic(command: str, start: int) -> tuple[list[Segment], int] | None:
     segments: list[Segment] = []
     depth = 0
     i = start
     while i < len(command):
         if command[i : i + 3] == "$((":
-            nested, i = _skip_arithmetic(command, i + 3)
-            segments.extend(nested)
+            nested = _skip_arithmetic(command, i + 3)
+            if nested is not None:
+                nested_segments, i = nested
+                segments.extend(nested_segments)
+                continue
+            nested_segments, i = _parse_segments(
+                command, start=i + 2, stop_on_rparen=True
+            )
+            segments.extend(nested_segments)
         elif command[i : i + 2] == "$(":
-            nested, i = _parse_segments(command, start=i + 2, stop_on_rparen=True)
-            segments.extend(nested)
+            nested_segments, i = _parse_segments(
+                command, start=i + 2, stop_on_rparen=True
+            )
+            segments.extend(nested_segments)
         elif command[i] == "(":
             depth += 1
             i += 1
         elif command[i] == ")":
-            if depth == 0 and command[i : i + 2] == "))":
-                return segments, i + 2
-            if depth > 0:
-                depth -= 1
+            if depth == 0:
+                if command[i : i + 2] == "))":
+                    return segments, i + 2
+                return None
+            depth -= 1
             i += 1
         else:
             i += 1
-    raise ValueError("unterminated arithmetic expansion")
+    return None
 
 
 def _parse_segments(
@@ -115,18 +125,17 @@ def _parse_segments(
             if word is None:
                 word = []
             word.append(char)
-        elif char == "$" and quote != "'" and command[i : i + 2] == "((":
-            sub_start = i - 1
-            nested_segments, i = _skip_arithmetic(command, i + 2)
-            segments.extend(nested_segments)
-            if word is None:
-                word = []
-            word.append(command[sub_start:i])
         elif char == "$" and quote != "'" and command[i : i + 1] == "(":
             sub_start = i - 1
-            nested_segments, i = _parse_segments(
-                command, start=i + 1, stop_on_rparen=True
+            arithmetic = (
+                _skip_arithmetic(command, i + 2) if command[i : i + 2] == "((" else None
             )
+            if arithmetic is not None:
+                nested_segments, i = arithmetic
+            else:
+                nested_segments, i = _parse_segments(
+                    command, start=i + 1, stop_on_rparen=True
+                )
             segments.extend(nested_segments)
             if word is None:
                 word = []
