@@ -9,6 +9,10 @@ from sqlalchemy.orm import Session
 from agentfx.agents.fleet import case_files, case_recall
 from agentfx.agents.fleet import quant_analyst as qa
 from agentfx.agents.fleet.case_files import CaseReadiness
+from agentfx.agents.fleet.qa_memory_summary import (
+    build_qa_memory_summary,
+    read_weekly_qa_closures,
+)
 from agentfx.api.models import AgentDecision, QACaseFile
 from agentfx.integrations import linear_client
 from agentfx.services import agent_orchestrator
@@ -685,6 +689,125 @@ def test_repeated_trade_evidence_contributes_pnl_once_per_case():
     assert first.seen_since_closed_count == 3
     assert first.seen_cost_pnl == -12
     assert second.seen_cost_pnl == -9
+
+
+@pytest.mark.parametrize("tech", [False, True])
+@pytest.mark.parametrize("has_sightings", [False, True])
+def test_analyst_email_shows_known_issues_only_after_logged_sightings(
+    monkeypatch, tech, has_sightings
+):
+    fixed, declined, by_design = case(38), case(52), case(91)
+    by_design.outcome = declined.outcome = "declined"
+    by_design.wilson_comments = [{"body": "**This is by design.**"}]
+    closed = datetime(2026, 11, 28, tzinfo=UTC)
+    for row in (fixed, declined, by_design):
+        row.effective_at = closed
+    first = {"id": "trade_1", "pnl": -12, "observed_at": "2026-11-29T00:00:00Z"}
+    latest = {"id": "trade_2", "pnl": 2.5, "observed_at": NOW.isoformat()}
+    report = {"work_orders": [{"title": "Order was <delayed>"}]}
+    db = MagicMock()
+    db.query.return_value.filter.return_value.order_by.return_value = [
+        SimpleNamespace(
+            created_at=when,
+            outputs_json={"report": report, "findings": findings},
+        )
+        for when, findings in (
+            (closed, [{"case_identifier": "AFX-52", "cost_pnl": -999}]),
+            (
+                datetime(2026, 11, 29, tzinfo=UTC),
+                [{"case_identifier": "AFX-52", "evidence_items": [first]}],
+            ),
+            (
+                NOW,
+                [
+                    {"case_identifier": "AFX-52", "evidence_items": [first, latest]},
+                    {"case_identifier": "AFX-38", "evidence_items": [first]},
+                    {"case_identifier": "AFX-91"},
+                ],
+            ),
+        )
+        if has_sightings or when == closed
+    ]
+    memory_summary = build_qa_memory_summary(
+        db, CaseReadiness((fixed, declined, by_design)), (2, 3)
+    )
+    send = Mock()
+    monkeypatch.setattr("agentfx.notifications.email.send_agent_message", send)
+    args = {"today": NOW.date(), "body": "Report", "memory_summary": memory_summary}
+    if tech:
+        qa._email_tech_report(report=qa.TechnicalHealthReport(), **args)
+    else:
+        qa._email_report(run_id=RUN, report=qa.QADivergenceReport(), **args)
+    send.assert_called_once()
+    for key in ("body", "html_body"):
+        body = send.call_args.kwargs[key]
+        assert "2 of 3 QA-filed tickets closed as Duplicate or Canceled (67%)" in body
+        assert ("Known issues seen again" in body) == has_sightings
+        if has_sightings:
+            assert body.index("AFX-52") < body.index("AFX-38")
+            pnl = "P&amp;L" if key == "html_body" else "P&L"
+            assert (
+                f"declined on 2026-11-28 · 2 seen since · cost (trade {pnl}): -9.50"
+                in body
+            )
+            assert "latest example: 2026-12-01: Order was " in body
+            assert "trade_2" in body
+            assert "by design on 2026-11-28" in body
+    if has_sightings:
+        assert "Order was &lt;delayed&gt;" in send.call_args.kwargs["html_body"]
+        assert (
+            'href="https://linear.app/agentfx/issue/AFX-52"'
+            in send.call_args.kwargs["html_body"]
+        )
+
+
+def test_weekly_qa_closures_use_closure_dates_and_both_filing_labels(monkeypatch):
+    def row(issue_id, state, when, labels=("agent-filed", "QA agent")):
+        return {
+            "id": issue_id,
+            "completedAt": when if state == "Done" else None,
+            "canceledAt": when if state in {"Duplicate", "Canceled"} else None,
+            "state": {
+                "name": state,
+                "type": "completed" if state == "Done" else state.lower(),
+            },
+            "labels": {"nodes": [{"name": label} for label in labels]},
+        }
+
+    since = "2026-11-24T00:00:00+00:00"
+    recent = "2026-11-29T12:00:00Z"
+    gql = Mock(
+        side_effect=[
+            {
+                "issues": {
+                    "nodes": [
+                        row("fixed", "Done", since),
+                        row("dupe", "Duplicate", recent),
+                    ],
+                    "pageInfo": {"hasNextPage": True, "endCursor": "page-2"},
+                }
+            },
+            {
+                "issues": {
+                    "nodes": [
+                        row("declined", "Canceled", recent),
+                        row("old", "Canceled", "2026-11-23T23:59:59Z"),
+                        row("future", "Canceled", "2026-12-02T00:00:00Z"),
+                        row("pe", "Canceled", recent, ("agent-filed", "PE agent")),
+                        row("human", "Canceled", recent, ("QA agent",)),
+                        row("open", "Ready", recent),
+                    ],
+                    "pageInfo": {"hasNextPage": False},
+                }
+            },
+        ]
+    )
+    monkeypatch.setattr(linear_client, "_gql", gql)
+    monkeypatch.setattr(linear_client, "qa_read_client", Mock())
+    monkeypatch.setattr(linear_client.settings, "AGENT_LINEAR_ENABLED", True)
+    assert read_weekly_qa_closures(NOW) == (2, 3)
+    assert [call.args[2]["after"] for call in gql.call_args_list] == [None, "page-2"]
+    assert all(call.args[2]["since"] == since for call in gql.call_args_list)
 
 
 @pytest.mark.parametrize("report_type", ["divergence", "tech"])

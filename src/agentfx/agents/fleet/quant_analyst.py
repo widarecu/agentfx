@@ -42,7 +42,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from sqlalchemy.orm import Session
 
-from agentfx.agents.fleet.case_files import load_case_readiness
+from agentfx.agents.fleet.case_files import CaseReadiness, load_case_readiness
 from agentfx.agents.fleet.case_recall import (
     CaseFiler,
     Observation,
@@ -60,6 +60,11 @@ from agentfx.agents.fleet.memory import (
     DecisionRecord,
     record_decision,
     write_memory_file,
+)
+from agentfx.agents.fleet.qa_memory_summary import (
+    QAMemorySummary,
+    build_qa_memory_summary,
+    read_weekly_qa_closures,
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
@@ -310,12 +315,14 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
     if not batch:
         return 0
 
+    readiness = load_case_readiness(db)
     case_filer, reason = prepare_case_filer(
         db,
-        load_case_readiness(db),
+        readiness,
         observations,
         key=f"qa_divergence_batch_{today.isoformat()}",
     )
+    weekly_closures = read_weekly_qa_closures(now)
     produced = 0
     for analysis, offset in batch:
         try:
@@ -325,6 +332,8 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
                 today,
                 case_filer=case_filer,
                 filing_disabled_reason=reason,
+                readiness=readiness,
+                weekly_closures=weekly_closures,
                 observation_offset=offset,
             )
             produced += 1
@@ -865,9 +874,10 @@ def _divergence_observations(
 def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
     """Build + file + persist + email a standalone QA report for one paper run."""
     analysis = _analyze_divergence_report(db, run_id, today)
+    readiness = load_case_readiness(db)
     case_filer, filing_disabled_reason = prepare_case_filer(
         db,
-        load_case_readiness(db),
+        readiness,
         _divergence_observations(analysis),
         key=_report_key_for(run_id, today),
     )
@@ -877,6 +887,8 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
         today,
         case_filer=case_filer,
         filing_disabled_reason=filing_disabled_reason,
+        readiness=readiness,
+        weekly_closures=read_weekly_qa_closures(datetime.now(UTC)),
     )
 
 
@@ -887,6 +899,8 @@ def _publish_divergence_report(
     *,
     case_filer: CaseFiler | None,
     filing_disabled_reason: str,
+    readiness: CaseReadiness,
+    weekly_closures: tuple[int, int] | None,
     observation_offset: int = 0,
 ) -> None:
     run_id, report = analysis.run_id, analysis.report
@@ -934,6 +948,7 @@ def _publish_divergence_report(
         body=body_md,
         report=report,
         filing_results=filing_results,
+        memory_summary=build_qa_memory_summary(db, readiness, weekly_closures),
     )
 
 
@@ -943,11 +958,13 @@ def _email_report(
     today: date,
     body: str,
     report: QADivergenceReport,
+    memory_summary: QAMemorySummary,
     filing_results: Sequence[Any] | None = None,
 ) -> None:
     try:
         from agentfx.notifications.email import (
             render_qa_divergence_html,
+            render_qa_memory_text,
             send_agent_message,
         )
 
@@ -955,10 +972,12 @@ def _email_report(
             f"Divergence report — run {run_id[:16]} — {today.isoformat()}: "
             f"{report.headline}"
         )
+        body = render_qa_memory_text(body, memory_summary)
         html = render_qa_divergence_html(
             report,
             body,
             filing_results=filing_results,
+            memory_summary=memory_summary,
         )
         send_agent_message(
             agent_role="QA",
@@ -1530,7 +1549,11 @@ def scan_for_technical_anomalies(*, db: Session, now: datetime | None = None) ->
 
     try:
         _write_tech_report(
-            db=db, today=today, snapshot=snapshot, pool_anomalies=pool_anomalies
+            db=db,
+            today=today,
+            snapshot=snapshot,
+            pool_anomalies=pool_anomalies,
+            now=now,
         )
         return True
     except Exception:
@@ -1876,6 +1899,7 @@ def _write_tech_report(
     today: date,
     snapshot: dict[str, Any],
     pool_anomalies: list[TechnicalAnomaly] | None = None,
+    now: datetime | None = None,
 ) -> None:
     pool_anomalies = pool_anomalies or []
     readiness = load_case_readiness(db)
@@ -2012,6 +2036,9 @@ def _write_tech_report(
             body=body_md,
             report=report,
             filing_results=filing_results,
+            memory_summary=build_qa_memory_summary(
+                db, readiness, read_weekly_qa_closures(now or datetime.now(UTC))
+            ),
         )
 
 
@@ -2020,19 +2047,23 @@ def _email_tech_report(
     today: date,
     body: str,
     report: TechnicalHealthReport,
+    memory_summary: QAMemorySummary,
     filing_results: Sequence[Any] | None = None,
 ) -> None:
     try:
         from agentfx.notifications.email import (
             render_qa_tech_health_html,
+            render_qa_memory_text,
             send_agent_message,
         )
 
         subject = f"Technical health — {today.isoformat()}: {report.headline}"
+        body = render_qa_memory_text(body, memory_summary)
         html = render_qa_tech_health_html(
             report,
             body,
             filing_results=filing_results,
+            memory_summary=memory_summary,
         )
         send_agent_message(
             agent_role="QA",

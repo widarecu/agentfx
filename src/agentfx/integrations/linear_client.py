@@ -690,6 +690,48 @@ def read_team_issues(client: requests.Session, team_key: str) -> list[dict]:
     )
 
 
+def count_qa_closures(
+    client: requests.Session, team_key: str, *, since: datetime, through: datetime
+) -> tuple[int, int]:
+    """Return (Duplicate or Canceled, total closed) for QA-filed issues."""
+    query = """
+    query QAClosures($teamKey: String!, $since: DateTimeOrDuration!, $after: String) {
+      issues(first: 50, after: $after, includeArchived: true,
+             filter: { team: { key: { eq: $teamKey } }, updatedAt: { gte: $since },
+                       labels: { name: { in: ["agent-filed", "QA agent"] } } }) {
+        nodes { id completedAt canceledAt state { name type } labels { nodes { name } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+    """
+    issues = _paginated_nodes(
+        lambda after: _gql(
+            client,
+            query,
+            {"teamKey": team_key, "since": since.isoformat(), "after": after},
+        )["issues"]
+    )
+    closed: dict[str, str] = {}
+    for issue in issues:
+        labels = {label["name"] for label in issue["labels"]["nodes"]}
+        if not {"agent-filed", "QA agent"} <= labels:
+            continue
+        state = _issue_state(issue, allow_archived=True)
+        if state == "done":
+            closed_at = _parse_timestamp(issue.get("completedAt"))
+        elif state in {"canceled", "duplicate"}:
+            closed_at = _parse_timestamp(issue.get("canceledAt"))
+            if closed_at is None and state == "duplicate":
+                closed_at = _parse_timestamp(issue.get("completedAt"))
+        else:
+            continue
+        if closed_at is not None and since <= closed_at <= through:
+            closed[issue["id"]] = state
+    return sum(state in {"duplicate", "canceled"} for state in closed.values()), len(
+        closed
+    )
+
+
 _CASE_CONNECTIONS = {
     "labels": "id name",
     "comments": "id body createdAt updatedAt user { id name email }",

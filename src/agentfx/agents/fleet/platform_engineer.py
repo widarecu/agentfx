@@ -512,7 +512,10 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
     lines.append(
         f"1. Create branch `agent/{_slugify(issue.identifier)}-"
         f"{_slugify(issue.title)}` off `main`.\n"
-        "2. Read the relevant code; form a hypothesis.\n"
+        "2. Read the relevant code; form a hypothesis. If nothing needs changing, "
+        f'run `python3 scripts/afx.py block {issue.identifier} "<evidence and '
+        'recommendation to close>"` and stop without opening a PR. '
+        "Wilson decides whether to close the ticket.\n"
         "3. Write a reproducing test FIRST (it should fail against current code).\n"
         "4. Apply the fix.\n"
         "5. Run `make test-unit` — iterate until green.\n"
