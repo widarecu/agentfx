@@ -1,4 +1,4 @@
-export function selectGenomeOverfitComparison(
+function compareLeverage(
   savedLeverage: unknown,
   replayLeverage: number | undefined,
 ) {
@@ -19,4 +19,21 @@ export function selectGenomeOverfitComparison(
     } as const;
   }
   return { kind: 'comparable' } as const;
+}
+
+export function selectGenomeOverfitComparison(
+  savedLeverage: unknown,
+  replayLeverage: number | undefined,
+  hasSavedOosFold: boolean,
+) {
+  const comparison = compareLeverage(savedLeverage, replayLeverage);
+  const showComparison = hasSavedOosFold && comparison.kind === 'comparable';
+  return {
+    ...comparison,
+    showComparison,
+    tabHint: showComparison ? 'Side-by-side comparison appears below the tiles.' : null,
+    gateBHint: showComparison
+      ? "Gate B's authoritative verdict is the OOS row in the comparison table — switch to the OOS tab to see the trades behind it."
+      : "These are replay results. See the genome's saved validation for the original Gate B verdict.",
+  };
 }

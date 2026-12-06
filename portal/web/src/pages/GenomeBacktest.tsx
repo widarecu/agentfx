@@ -436,6 +436,7 @@ export default function GenomeBacktest() {
   const overfitComparison = selectGenomeOverfitComparison(
     run?.config_json.leverage,
     trainingBacktest?.sizing?.leverage,
+    oosFold !== null,
   );
 
   return (
@@ -596,9 +597,11 @@ export default function GenomeBacktest() {
           onChange={setActiveWindow}
           disabled={loading}
         />
-        <span className="text-xs text-slate-500 dark:text-slate-400 italic">
-          Side-by-side comparison appears below the tiles.
-        </span>
+        {overfitComparison.tabHint && (
+          <span className="text-xs text-slate-500 dark:text-slate-400 italic">
+            {overfitComparison.tabHint}
+          </span>
+        )}
       </div>
 
       {/* Section header for the metric tiles — describes the slice the
@@ -756,7 +759,7 @@ export default function GenomeBacktest() {
       </section>
 
       {/* ── Training vs OOS side-by-side ── */}
-      {oosFold && overfitComparison.kind === 'comparable' && (
+      {oosFold && overfitComparison.showComparison && (
         <section className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4">
           <div className="flex items-start justify-between gap-3 mb-3 flex-wrap">
             <div>
@@ -957,9 +960,7 @@ export default function GenomeBacktest() {
                 <strong>
                   {WINDOW_STYLE[backtest.window].label.toLowerCase()}
                 </strong>{' '}
-                slice currently selected. Gate B's authoritative verdict
-                is the OOS row in the comparison table — switch to the
-                OOS tab to see the trades behind it.
+                slice currently selected. {overfitComparison.gateBHint}
               </p>
             </div>
           </div>
