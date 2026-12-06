@@ -57,6 +57,7 @@ import {
   formatPips,
   formatSharpe,
 } from '../types/optimization';
+import { selectGenomeOverfitComparison } from './genomeOverfitView';
 
 // authHeaders lived here for the local fetchCandles — that helper
 // moved to ../utils/candles. Keep this file focused on the backtest
@@ -432,8 +433,10 @@ export default function GenomeBacktest() {
     );
   }
 
-  const originalLeverage = run?.config_json.leverage;
-  const replayLeverage = backtest.sizing?.leverage;
+  const overfitComparison = selectGenomeOverfitComparison(
+    run?.config_json.leverage,
+    trainingBacktest?.sizing?.leverage,
+  );
 
   return (
     <div className="container mx-auto px-4 py-8 space-y-5">
@@ -470,14 +473,11 @@ export default function GenomeBacktest() {
                 {backtest.data_range_end.slice(0, 10)}
               </span>
             </p>
-            {typeof originalLeverage === 'number' &&
-              replayLeverage != null &&
-              originalLeverage > replayLeverage && (
-                <p className="text-xs text-amber-700 dark:text-amber-300 mt-1">
-                  This backtest uses {replayLeverage}:1 leverage. The original run
-                  specified {originalLeverage}:1, so its saved results may differ.
-                </p>
-              )}
+            {overfitComparison.kind === 'different-leverage' && (
+              <p className="text-xs text-amber-700 dark:text-amber-300 mt-1">
+                {overfitComparison.message}
+              </p>
+            )}
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
               <WindowBadge window={backtest.window} />
               {backtest.sizing && (
@@ -756,7 +756,7 @@ export default function GenomeBacktest() {
       </section>
 
       {/* ── Training vs OOS side-by-side ── */}
-      {oosFold && (
+      {oosFold && overfitComparison.kind === 'comparable' && (
         <section className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-4">
           <div className="flex items-start justify-between gap-3 mb-3 flex-wrap">
             <div>
