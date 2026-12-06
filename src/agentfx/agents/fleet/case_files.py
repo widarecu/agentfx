@@ -27,6 +27,7 @@ from agentfx.integrations.delivery_reconcile import DEFAULT_WILSON_USER_ID
 
 logger = logging.getLogger(__name__)
 
+_CASE_SUMMARY_BUDGET_FRACTION = 0.5
 _TICKET = re.compile(r"\bAFX-\d+\b", re.IGNORECASE)
 _FUNCTION = re.compile(r"\b(?:def|function|fn)\s+([A-Za-z_]\w*)\s*\(")
 _PATTERNS = {
@@ -316,9 +317,9 @@ def _rebuild(
     if row.summary_source_hash != source_hash:
         from agentfx.services.agent_orchestrator import is_within_daily_budget
 
-        if not is_within_daily_budget(db):
+        if not is_within_daily_budget(db, max_fraction=_CASE_SUMMARY_BUDGET_FRACTION):
             raise CaseUnavailable(
-                f"Daily fleet budget reached before syncing {issue['identifier']}"
+                f"Daily QA case summary budget reached before syncing {issue['identifier']}"
             )
         summary = _case_summary(
             db,

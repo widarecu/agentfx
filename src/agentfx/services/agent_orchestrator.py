@@ -77,16 +77,17 @@ def _usd_spent_month_to_date(db: Session, *, today: date) -> float:
     return float(total or 0.0)
 
 
-def is_within_daily_budget(db: Session, *, today: date | None = None) -> bool:
+def is_within_daily_budget(
+    db: Session, *, today: date | None = None, max_fraction: float = 1.0
+) -> bool:
     """Return True iff today's cumulative fleet spend is under the cap.
 
-    The cap is `settings.AGENT_FLEET_DAILY_USD_CAP`. When the cap is
-    exceeded, the orchestrator skips the next scheduled run and the
-    caller is responsible for logging + alerting.
+    The cap is `settings.AGENT_FLEET_DAILY_USD_CAP` scaled by `max_fraction`.
+    Callers can use a smaller fraction to leave headroom for other work.
     """
     today = today or datetime.now(UTC).date()
     spent = _usd_spent_on(db, day=today)
-    return spent < settings.AGENT_FLEET_DAILY_USD_CAP
+    return spent < settings.AGENT_FLEET_DAILY_USD_CAP * max_fraction
 
 
 def should_alert_monthly_overspend(db: Session, *, today: date | None = None) -> bool:

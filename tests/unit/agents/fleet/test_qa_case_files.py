@@ -11,6 +11,7 @@ from agentfx.agents.fleet import quant_analyst as qa
 from agentfx.agents.fleet.case_files import CaseReadiness
 from agentfx.api.models import AgentDecision, QACaseFile
 from agentfx.integrations import linear_client
+from agentfx.services import agent_orchestrator
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 RUN = "run_1795119693507_paper_AUD_USD_M30_c0e9f35e28"
@@ -87,7 +88,7 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     monkeypatch.setattr(linear_client, "read_case_details", lambda *_: details)
     monkeypatch.setattr(case_files, "_github_inventory", lambda: (gh, inventory))
     monkeypatch.setattr(
-        "agentfx.services.agent_orchestrator.is_within_daily_budget", lambda _: True
+        "agentfx.services.agent_orchestrator._usd_spent_on", lambda db, *, day: 0.0
     )
     summarize_original = case_files._case_summary
 
@@ -170,7 +171,7 @@ def case_sync(monkeypatch):
     monkeypatch.setattr(linear_client, "read_case_details", lambda *_: details)
     monkeypatch.setattr(case_files, "_github_inventory", lambda: (gh, inventory))
     monkeypatch.setattr(
-        "agentfx.services.agent_orchestrator.is_within_daily_budget", lambda _: True
+        "agentfx.services.agent_orchestrator._usd_spent_on", lambda db, *, day: 0.0
     )
     summary = Mock(wraps=case_files._case_summary)
     monkeypatch.setattr(case_files, "_case_summary", summary)
@@ -231,6 +232,30 @@ def test_case_sync_with_time_slice_finishes_current_case_but_defers_the_rest(
 
     assert result.reason == "Linear ticket AFX-116 has no current case file"
     assert set(case_sync.stored) == {"115"}
+
+
+def test_case_sync_leaves_daily_budget_for_qa_reports(case_sync, monkeypatch):
+    case_sync.sources.append(issue(116))
+    for source in case_sync.sources:
+        source["description"] = "The paper runner stopped."
+    monkeypatch.setattr(case_files.settings, "AGENT_FLEET_DAILY_USD_CAP", 2.0)
+    case_files.llm.structured_call.return_value.usd_cost = 0.25
+
+    def total_spend(db, *, day):
+        return 0.75 + sum(
+            call.args[1].usd_cost for call in case_files.record_decision.call_args_list
+        )
+
+    monkeypatch.setattr(agent_orchestrator, "_usd_spent_on", total_spend)
+
+    result = case_files.sync_case_files(case_sync.db)
+
+    assert (
+        result.reason == "Daily QA case summary budget reached before syncing AFX-116"
+    )
+    assert case_sync.summary.call_count == 1
+    assert set(case_sync.stored) == {"115"}
+    assert agent_orchestrator.is_within_daily_budget(case_sync.db)
 
 
 def test_qa_only_changes_refresh_comments_and_identifiers_without_summary(case_sync):
