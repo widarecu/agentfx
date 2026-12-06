@@ -90,6 +90,7 @@ class RunSummary(EvidenceItem):
 
 class DeployedStrategy(EvidenceItem):
     genome_id: str | None
+    genome_created_at: datetime | None
     fitness: float | None
     validator_passed: bool | None
     validation_time: datetime | None
@@ -116,6 +117,7 @@ class FoldEvidence(EvidenceItem):
 
 class RunDetail(RunSummary):
     name: str | None
+    updated_at: datetime | None
     initial_balance: float | None
     current_balance: float | None
     strategy: DeployedStrategy
@@ -628,9 +630,11 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
     genome_id = run.strategy_genome_id
     genome = (
         db.execute(
-            select(StrategyGenome.fitness, StrategyGenome.validator_passed).where(
-                StrategyGenome.id == genome_id
-            )
+            select(
+                StrategyGenome.fitness,
+                StrategyGenome.validator_passed,
+                StrategyGenome.created_at,
+            ).where(StrategyGenome.id == genome_id)
         ).one_or_none()
         if genome_id
         else None
@@ -646,6 +650,7 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
     )
     strategy = DeployedStrategy(
         genome_id=genome_id,
+        genome_created_at=_utc(genome.created_at) if genome else None,
         fitness=_number(genome.fitness) if genome else None,
         validator_passed=genome.validator_passed if genome else None,
         validation_time=max(
@@ -661,6 +666,7 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
     return RunDetail(
         **_summary(run, total, closed).model_dump(),
         name=name if isinstance(name, str) else None,
+        updated_at=_utc(run.updated_at),
         initial_balance=_number(run.initial_balance),
         current_balance=_number(run.current_balance),
         strategy=strategy,

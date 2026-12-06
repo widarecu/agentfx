@@ -43,6 +43,7 @@ from .agent_workspace_run import AgentWorkspaceRun, AgentWorkspaceRunStatus
 from .evidence_call import EvidenceCall
 from .linear_webhook_delivery import LinearWebhookDelivery
 from .pr_review_run import PRReviewRun
+from .qa_case_file import QACaseFile
 from .verified_gap import VerifiedEmptyGap
 
 # Make models available at the package level
@@ -92,6 +93,7 @@ __all__ = [
     "AgentWorkspaceRun",
     "AgentWorkspaceRunStatus",
     "PRReviewRun",
+    "QACaseFile",
     # Linear Agent webhook deliveries (AFX-66 Phase 1)
     "LinearWebhookDelivery",
 ]

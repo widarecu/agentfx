@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 
@@ -46,11 +46,17 @@ class TestNeverRaises:
         with patch.object(qa, "_candidate_runs", return_value=["r1", "r2", "r3"]):
             with patch.object(
                 qa,
-                "_write_divergence_report",
-                side_effect=[RuntimeError("fail1"), None, RuntimeError("fail3")],
+                "_snapshot_run",
+                side_effect=[RuntimeError("fail1"), {}, RuntimeError("fail3")],
             ):
                 # Must not raise; one of the three succeeded.
-                produced = qa.scan_and_run_reports(db=db)
+                with (
+                    patch.object(qa, "_call_sonnet", return_value=Mock(output=None)),
+                    patch.object(qa, "load_case_readiness"),
+                    patch.object(qa, "prepare_case_filer", return_value=(None, "")),
+                    patch.object(qa, "_publish_divergence_report"),
+                ):
+                    produced = qa.scan_and_run_reports(db=db)
         # The one in the middle completed without raising; the other
         # two were caught per-run.
         assert produced == 1
@@ -69,6 +75,54 @@ class TestFallbackReport:
         # Fallback never fabricates classifications or work orders.
         assert report.classifications == []
         assert report.work_orders == []
+
+
+def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
+    from agentfx.agents.fleet.case_files import CaseReadiness
+    from agentfx.integrations.linear_client import FilingResult
+
+    db = MagicMock()
+    readiness = Mock(return_value=CaseReadiness())
+    filer = Mock(
+        return_value=FilingResult(filed=False, action="skipped:no_new_evidence")
+    )
+    prepare = Mock(return_value=(filer, ""))
+    monkeypatch.setattr(qa, "_candidate_runs", Mock(return_value=["r1", "r2"]))
+    monkeypatch.setattr(qa, "_snapshot_run", lambda _db, *, run_id: {"run_id": run_id})
+    monkeypatch.setattr(
+        qa,
+        "_call_sonnet",
+        lambda snapshot: Mock(
+            spec=qa.LLMCallResult,
+            output=qa.QADivergenceReport(
+                headline="QA",
+                work_orders=[qa.QAWorkOrder(title=f"Finding for {snapshot['run_id']}")],
+            ),
+            reasoning="",
+            model="",
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            usd_cost=0,
+        ),
+    )
+    monkeypatch.setattr(qa, "load_case_readiness", readiness)
+    monkeypatch.setattr(qa, "prepare_case_filer", prepare)
+    for name in ("write_memory_file", "record_decision", "_email_report"):
+        monkeypatch.setattr(qa, name, Mock())
+
+    assert qa.scan_and_run_reports(db=db) == 2
+    readiness.assert_called_once_with(db)
+    prepare.assert_called_once()
+    observations = prepare.call_args.args[2]
+    assert [(obs.index, obs.identifiers["run_ids"]) for obs in observations] == [
+        (0, ["r1"]),
+        (1, ["r2"]),
+    ]
+    assert [(c.args[0].title, c.args[1]) for c in filer.call_args_list] == [
+        ("Finding for r1", 0),
+        ("Finding for r2", 1),
+    ]
 
 
 def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db):
@@ -100,6 +154,7 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
                 side="buy",
                 entry_price=0.66,
                 quantity=100,
+                pnl=-7,
             ),
             ValidationFold(
                 id="fold_1",
@@ -135,6 +190,82 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
         for call in calls
     )
     assert calls[1].evidence_ids == ["trade_1"]
+    exit_id = snapshot["trades_recent"][0]["exit_evidence_id"]
+    assert qa.observe(0, "Exit", [exit_id], snapshot).evidence == (
+        qa.FindingEvidence(exit_id, exited.isoformat(), -7),
+    )
+
+
+def test_evidence_timestamp_fallbacks_from_run_and_log_capture(
+    monkeypatch, evidence_db
+):
+    from agentfx.api.models import Run, RunEnvironment, StrategyGenome
+    from agentfx.api.models.evolution import GenomeOrigin
+
+    created = datetime(2026, 11, 20, tzinfo=UTC)
+    exited = datetime(2026, 11, 21, tzinfo=UTC)
+    activity = datetime(2026, 11, 22, tzinfo=UTC)
+    evidence_db.add_all(
+        [
+            Run(
+                id="r1",
+                strategy_genome_id="g1",
+                pair="AUD_USD",
+                environment=RunEnvironment.PAPER,
+                parameters={"granularity": "M30"},
+                created_at=created,
+                updated_at=activity,
+            ),
+            StrategyGenome(
+                id="g1",
+                created_at=created,
+                generation_id="gen1",
+                origin=GenomeOrigin.SEED,
+                dsl_json={},
+            ),
+        ]
+    )
+    evidence_db.commit()
+    snapshot = qa._snapshot_run(evidence_db, run_id="r1")
+    # Older or incomplete snapshot payloads may lack trade entry timestamps.
+    snapshot["trades_recent"] = [
+        {
+            "id": "created",
+            "created_at": created.isoformat(),
+            "exit_time": exited.isoformat(),
+        },
+        {"id": "exited", "exit_time": exited.isoformat()},
+        {"id": "activity"},
+    ]
+    ids = ["created", "exited", "activity", "g1"]
+    items = qa._cited_evidence(ids, qa.snapshot_evidence(snapshot))
+    assert [item.observed_at for item in items] == [
+        created.isoformat(),
+        exited.isoformat(),
+        activity.isoformat(),
+        created.isoformat(),
+    ]
+    snapshot["genome"]["created_at"] = None
+    assert (
+        qa.observe(0, "Finding", ["g1"], snapshot).evidence[0].observed_at
+        == activity.isoformat()
+    )
+
+    buffer = MagicMock()
+    buffer.snapshot_recent.return_value = [
+        MagicMock(
+            to_prompt_dict=lambda: {"ts": "invalid", "created_at": created.isoformat()}
+        ),
+        MagicMock(to_prompt_dict=lambda: {}),
+    ]
+    monkeypatch.setattr(qa, "get_global_buffer", lambda: buffer)
+    snapshot = qa._snapshot_logs()
+    ids = [record["id"] for record in snapshot["records"]]
+    seen = qa.observe(0, "Finding", ids, snapshot)
+    assert [item.observed_at for item in seen.evidence] == [
+        created.isoformat(),
+        snapshot["window_end_utc"],
+    ]
 
 
 def test_trade_free_run_cites_when_silence_threshold_was_crossed(evidence_db):
@@ -162,6 +293,9 @@ def test_trade_free_run_cites_when_silence_threshold_was_crossed(evidence_db):
     assert first["run_silence"]["observed_at"] == deadline.isoformat()
 
     evidence_id = first["run_silence"]["id"]
+    assert qa.observe(0, "Silence", [evidence_id], later).evidence == (
+        qa.FindingEvidence(evidence_id, deadline.isoformat()),
+    )
     report = qa.QADivergenceReport(
         work_orders=[
             qa.QAWorkOrder(title="Check zero trades", evidence_ids=[evidence_id])
@@ -516,10 +650,20 @@ class TestTechHealthPoolFlags:
             assert qa._pool_health_anomalies(MagicMock(), now=datetime.now()) == []
 
     def test_pool_flags_only_skip_llm_and_reach_email(self, tmp_path, monkeypatch):
+        from agentfx.integrations.linear_client import FilingResult
+
         monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
         snapshot = {"window_hours": 24, "record_count": 0, "records": []}
+        anomaly = _pool_anomaly()
+        item = qa.FindingEvidence("pool_lease", "2026-11-10T00:00:00+00:00")
+        anomaly._observed_evidence = (item,)
         with (
             patch.object(qa, "_call_sonnet_tech") as llm,
+            patch.object(
+                qa,
+                "prepare_case_filer",
+                return_value=(MagicMock(return_value=FilingResult(filed=False)), ""),
+            ) as prepare,
             patch.object(qa, "record_decision"),
             patch.object(qa, "_email_tech_report") as emailer,
         ):
@@ -527,9 +671,10 @@ class TestTechHealthPoolFlags:
                 db=MagicMock(),
                 today=date(2026, 11, 11),
                 snapshot=snapshot,
-                pool_anomalies=[_pool_anomaly()],
+                pool_anomalies=[anomaly],
             )
         llm.assert_not_called()
+        assert prepare.call_args.args[2][0].evidence == (item,)
         emailer.assert_called_once()
         report = emailer.call_args.kwargs["report"]
         body = emailer.call_args.kwargs["body"]
@@ -1124,6 +1269,7 @@ class TestDivergenceReportTicketWiring:
                 qa, "_snapshot_run", return_value=snapshot or {"run_id": "run_1"}
             ),
             patch.object(qa, "_call_sonnet", return_value=llm_result),
+            patch.object(qa, "prepare_case_filer", return_value=(None, "")),
             patch.object(qa, "record_decision") as rec_dec,
             patch("agentfx.integrations.linear_client.file_finding", **file_kwargs),
             patch("agentfx.notifications.email.send_agent_message") as send_msg,
@@ -1356,6 +1502,7 @@ class TestTechHealthLinearFiling:
         )
         with (
             patch.object(qa, "_call_sonnet_tech", return_value=llm_result),
+            patch.object(qa, "prepare_case_filer", return_value=(None, "")),
             patch.object(qa, "record_decision") as rec_dec,
             patch(
                 "agentfx.integrations.linear_client.file_finding", **file_kwargs

@@ -1,14 +1,14 @@
 """Record evidence reads separately from fleet decisions (AFX-217).
 
 Revision ID: ca82f25d117e
-Revises: b7f26ec8190d
+Revises: f0a5c79a4219
 """
 
 import sqlalchemy as sa
 from alembic import op
 
 revision = "ca82f25d117e"
-down_revision = "b7f26ec8190d"
+down_revision = "f0a5c79a4219"
 branch_labels = None
 depends_on = None
 
