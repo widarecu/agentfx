@@ -333,6 +333,7 @@ async def _pe_scan_loop() -> None:
 # - Each scan is cheap (DB-only count queries) until it finds a
 #   candidate; too-frequent scans still cost near-nothing.
 _QA_SCAN_SECONDS = 60 * 30
+_QA_CASE_REBUILD_SECONDS = 30
 
 
 def _qa_scan_tick() -> None:
@@ -359,6 +360,16 @@ def _qa_scan_tick() -> None:
                 logger.info("agent_orchestrator: QA produced tech-health report")
 
 
+def _qa_case_sync_tick() -> None:
+    if not settings.AGENT_LINEAR_ENABLED:
+        return
+    from agentfx.agents.fleet.case_files import sync_case_files
+
+    with SessionLocal() as db:
+        if is_within_daily_budget(db):
+            sync_case_files(db, rebuild_seconds=_QA_CASE_REBUILD_SECONDS)
+
+
 async def _qa_scan_loop() -> None:
     """Scan paper runs for QA divergence reports every 30 minutes,
     AND fire the daily technical-health scan once per day.
@@ -379,6 +390,11 @@ async def _qa_scan_loop() -> None:
             await _run_fleet_tick(_qa_scan_tick)
         except Exception:
             logger.exception("agent_orchestrator: QA scan iteration failed")
+
+        try:
+            await _run_fleet_tick(_qa_case_sync_tick)
+        except Exception:
+            logger.exception("agent_orchestrator: QA case sync iteration failed")
 
         await asyncio.sleep(_QA_SCAN_SECONDS)
 

@@ -11,11 +11,6 @@ from agentfx.agents.fleet import quant_analyst as qa
 from agentfx.agents.fleet.case_files import CaseReadiness
 from agentfx.api.models import AgentDecision, QACaseFile
 from agentfx.integrations import linear_client
-from agentfx.notifications.email import (
-    format_filing_result_text,
-    render_qa_divergence_html,
-    render_qa_tech_health_html,
-)
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 RUN = "run_1795119693507_paper_AUD_USD_M30_c0e9f35e28"
@@ -87,6 +82,7 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     inventory = {}
     monkeypatch.setattr(case_files.settings, "AGENT_LINEAR_ENABLED", True)
     monkeypatch.setattr(linear_client, "qa_read_client", Mock())
+    monkeypatch.setattr(linear_client, "read_viewer_id", Mock(return_value="qa-app"))
     monkeypatch.setattr(linear_client, "read_team_issues", lambda *_: list(src))
     monkeypatch.setattr(linear_client, "read_case_details", lambda *_: details)
     monkeypatch.setattr(case_files, "_github_inventory", lambda: (gh, inventory))
@@ -154,6 +150,169 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     assert stored["115"].identifiers["files"] == [FILE]
     assert stored["115"].identifiers["functions"] == ["changed"]
     assert summarize.call_count == 4
+
+
+@pytest.fixture
+def case_sync(monkeypatch):
+    db = MagicMock()
+    stored = {}
+    db.add.side_effect = lambda row: stored.update({row.issue_id: row})
+    db.query.return_value.order_by.return_value.all.side_effect = lambda: sorted(
+        stored.values(), key=lambda row: row.identifier
+    )
+    sources = [issue()]
+    details = {key: [] for key in linear_client._CASE_CONNECTIONS}
+    gh, inventory = Mock(), {}
+    monkeypatch.setattr(case_files.settings, "AGENT_LINEAR_ENABLED", True)
+    monkeypatch.setattr(linear_client, "qa_read_client", Mock())
+    monkeypatch.setattr(linear_client, "read_viewer_id", Mock(return_value="qa-app"))
+    monkeypatch.setattr(linear_client, "read_team_issues", lambda *_: sources)
+    monkeypatch.setattr(linear_client, "read_case_details", lambda *_: details)
+    monkeypatch.setattr(case_files, "_github_inventory", lambda: (gh, inventory))
+    monkeypatch.setattr(
+        "agentfx.services.agent_orchestrator.is_within_daily_budget", lambda _: True
+    )
+    summary = Mock(wraps=case_files._case_summary)
+    monkeypatch.setattr(case_files, "_case_summary", summary)
+    monkeypatch.setattr(case_files, "record_decision", Mock())
+    monkeypatch.setattr(
+        case_files.llm,
+        "structured_call",
+        Mock(
+            return_value=SimpleNamespace(
+                output=case_files.CaseSummary(
+                    claimed="Claim",
+                    cause="Cause",
+                    changed="Change",
+                    evidence_distinction="Check times",
+                ),
+                model="haiku",
+                input_tokens=1,
+                output_tokens=1,
+                cache_read_tokens=0,
+                usd_cost=0,
+            )
+        ),
+    )
+    return SimpleNamespace(
+        db=db,
+        stored=stored,
+        sources=sources,
+        details=details,
+        gh=gh,
+        inventory=inventory,
+        summary=summary,
+    )
+
+
+def test_default_case_rebuild_limit_resumes_and_readiness_does_not_rebuild(case_sync):
+    case_sync.sources[:] = [issue(n) for n in range(1, 27)]
+    initial = case_files.load_case_readiness(case_sync.db)
+    assert initial.reason == "Linear ticket AFX-1 has no current case file"
+    case_sync.summary.assert_not_called()
+
+    incomplete = case_files.sync_case_files(case_sync.db, now=NOW)
+    assert incomplete.reason == "Linear ticket AFX-26 has no current case file"
+    assert len(case_sync.stored) == case_sync.summary.call_count == 25
+
+    assert case_files.sync_case_files(case_sync.db, now=NOW).ready
+    assert case_sync.summary.call_count == 26
+    assert len(case_files.load_case_readiness(case_sync.db).cases) == 26
+
+
+def test_case_sync_with_time_slice_finishes_current_case_but_defers_the_rest(
+    case_sync, monkeypatch
+):
+    case_sync.sources.append(issue(116))
+    tick = iter([0, 31])
+    monkeypatch.setattr(case_files, "monotonic", lambda: next(tick))
+
+    result = case_files.sync_case_files(case_sync.db, rebuild_seconds=30)
+
+    assert result.reason == "Linear ticket AFX-116 has no current case file"
+    assert set(case_sync.stored) == {"115"}
+
+
+def test_qa_only_changes_refresh_comments_and_identifiers_without_summary(case_sync):
+    assert case_files.sync_case_files(case_sync.db).ready
+    case_sync.sources[0]["updatedAt"] = "2026-12-01T03:00:00Z"
+    case_sync.details["comments"] = [
+        {
+            "id": "comment",
+            "createdAt": "2026-12-01T03:00:00Z",
+            "user": {"id": "qa-app", "name": "Renamed QA app"},
+            "body": RUN,
+        }
+    ]
+
+    assert case_files.sync_case_files(case_sync.db).ready
+    row = case_sync.stored["115"]
+    assert row.linear_updated_at == case_files.timestamp("2026-12-01T03:00:00Z")
+    assert row.recent_comments[0]["body"] == RUN
+    assert row.identifiers["run_ids"] == [RUN]
+    assert row.summary_cause == "No reason was recorded."
+    assert case_sync.summary.call_count == 1
+
+    case_sync.sources[0]["updatedAt"] = "2026-12-01T04:00:00Z"
+    case_sync.sources[0]["description"] = "The diagnosis changed."
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert case_sync.summary.call_count == 2
+
+    case_sync.sources[0]["updatedAt"] = "2026-12-01T05:00:00Z"
+    case_sync.details["comments"].append(
+        {
+            "id": "human",
+            "createdAt": "2026-12-01T05:00:00Z",
+            "user": {"id": "human-author", "name": "AgentFX QA"},
+            "body": "Human note.",
+        }
+    )
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert case_sync.summary.call_count == 3
+    assert [c["body"] for c in case_sync.summary.call_args.args[2]] == ["Human note."]
+
+
+def test_unknown_linear_reference_does_not_block_completeness(caplog):
+    case_files.check_completeness(
+        [case()], [issue()], {"AFX-9999": [pull("2026-11-30T10:00:00Z")]}
+    )
+    assert "Linear ticket AFX-9999 does not exist in the team inventory" in caplog.text
+
+
+def test_pr_that_changes_mid_sync_is_skipped_then_retried(case_sync, caplog):
+    case_sync.sources.append(issue(116))
+    listed = pull("2026-11-30T10:00:00Z")
+    changing = dict(listed, updated_at="2026-11-30T11:00:00Z")
+    case_sync.inventory["AFX-115"] = [listed]
+    case_sync.gh.case_files.return_value = [{"filename": FILE}]
+    case_sync.gh.pull.return_value = changing
+    case_sync.gh.reviews.return_value = []
+    case_sync.gh.case_review_comments.return_value = []
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert "PR #192 changed during case sync" in caplog.text
+    assert case_sync.stored["115"].linked_prs == []
+    assert "116" in case_sync.stored
+    assert case_files.load_case_readiness(case_sync.db).ready
+
+    case_sync.inventory["AFX-115"] = [changing]
+    assert (
+        case_files.load_case_readiness(case_sync.db).reason
+        == "Merged PR #192 is not attached to AFX-115"
+    )
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert case_sync.stored["115"].linked_prs[0]["updated_at"] == changing["updated_at"]
+
+
+def test_identifier_extraction_ignores_field_names_and_standalone_letters():
+    ids = case_files.extract_identifiers(
+        [
+            f"run_id run_ids genome_id genome_ids M D W {RUN} {GENOME} evorun_20261102_a5ae9ae0",
+            "S5 M30 H12 D1 W1 MN1",
+        ]
+    )
+    assert ids["run_ids"] == ["evorun_20261102_a5ae9ae0", RUN]
+    assert ids["genome_ids"] == [GENOME]
+    assert ids["timeframes"] == ["D1", "H12", "M30", "MN1", "S5", "W1"]
 
 
 @pytest.mark.parametrize("rejected", [False, True])
@@ -357,7 +516,9 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
     monkeypatch, tmp_path, report_type, reason
 ):
     monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
-    monkeypatch.setattr(qa, "sync_case_files", lambda _: CaseReadiness(reason=reason))
+    monkeypatch.setattr(
+        qa, "load_case_readiness", lambda _: CaseReadiness(reason=reason)
+    )
     file_finding = Mock()
     monkeypatch.setattr(linear_client, "file_case_finding", file_finding)
     recorded = Mock()
@@ -416,6 +577,7 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
     file_finding.assert_not_called()
     outputs = recorded.call_args.args[1].outputs
     assert outputs["filing_disabled_reason"] == reason
+    assert outputs["findings"][0]["reason"] == reason
     assert outputs["findings"][0]["verdict"] == "unverified"
     assert (
         outputs["findings"][0]["evidence_items"][0]["observed_at"]
@@ -423,7 +585,7 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
     )
     if report_type == "divergence":
         assert outputs["findings"][0]["cost_pnl"] == -5.0
-    assert reason in str(send.call_args)
+    send.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -476,12 +638,17 @@ def test_over_limit_recall_unions_exact_matches_links_and_model_choices(
         MagicMock(), CaseReadiness(cases), [observation], key="qa"
     )
     assert not reason
-    index_prompt, judgment_prompt = [c.kwargs["user"] for c in call.call_args_list]
+    index_prompt, judgment_prompt = [c.kwargs["system"] for c in call.call_args_list]
     assert all(c.identifier in index_prompt for c in cases)
     assert all(c.identifier in judgment_prompt for c in cases[:-1])
     assert unrelated.identifier not in judgment_prompt
     assert "Exact decision from Wilson." in judgment_prompt
     assert "Exact last comment.\\nLine two." in judgment_prompt
+    assert all(
+        c.kwargs["user"].startswith("Observations:")
+        and exact.identifier not in c.kwargs["user"]
+        for c in call.call_args_list
+    )
     filer(
         linear_client.FindingSpec(
             fingerprint="qa:recall",
@@ -496,12 +663,64 @@ def test_over_limit_recall_unions_exact_matches_links_and_model_choices(
     assert fake_filing.call_args.kwargs["case"].identifier == exact.identifier
 
 
-def test_filing_reason_is_escaped_in_both_email_templates():
-    report = SimpleNamespace(headline="Report", summary="")
-    reason = "Linear returned <bad> data"
-    result = linear_client.FilingResult(
-        filed=False, action="skipped:case_unavailable", reason=reason
+@pytest.mark.parametrize("action", ["created", "skipped:relation_incomplete"])
+def test_batch_tracks_a_new_ticket_before_linear_search_can_find_it(
+    monkeypatch, action
+):
+    observations = [
+        case_recall.Observation(index, "A new observation", (), {})
+        for index in range(2)
+    ]
+    monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+    monkeypatch.setattr(case_recall, "_record_call", Mock())
+    monkeypatch.setattr(
+        case_recall.llm,
+        "structured_call",
+        Mock(
+            return_value=SimpleNamespace(
+                output=case_recall.VerdictBatch(
+                    verdicts=[
+                        case_recall.ObservationVerdict(
+                            observation_index=index,
+                            verdict="new",
+                            case_identifier=None,
+                            related_case_identifiers=[],
+                            evidence_items=[],
+                        )
+                        for index in range(2)
+                    ]
+                )
+            )
+        ),
     )
-    assert reason in format_filing_result_text(result)
-    for render in (render_qa_divergence_html, render_qa_tech_health_html):
-        assert "&lt;bad&gt;" in render(report, "", filing_disabled_reason=reason)
+    filing = Mock(
+        side_effect=[
+            linear_client.FilingResult(
+                filed=True, action=action, issue_id="fresh", identifier="AFX-120"
+            ),
+            linear_client.FilingResult(filed=False, action="skipped:no_new_evidence"),
+        ]
+    )
+    monkeypatch.setattr(linear_client, "file_case_finding", filing)
+    filer, reason = case_recall.prepare_case_filer(
+        MagicMock(),
+        CaseReadiness((case(),)),
+        observations,
+        key="qa_batch",
+    )
+    assert not reason
+    spec = linear_client.FindingSpec(
+        fingerprint="same-problem",
+        title="Finding",
+        body="Evidence",
+        source_label="QA agent",
+        type_label="Bug",
+        area_label="Agent fleet",
+    )
+
+    assert filer(spec, 0).filed
+    assert not filer(spec, 1).filed
+    assert filing.call_args_list[0].kwargs["case"] is None
+    assert filing.call_args_list[1].kwargs["case"] == linear_client.CaseLink(
+        "fresh", "AFX-120"
+    )

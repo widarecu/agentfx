@@ -23,6 +23,7 @@ class QACaseFile(Base):
     duplicate_of_issue_id: Mapped[str | None]
     effective_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     linear_updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    summary_source_hash: Mapped[str]
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     labels: Mapped[list[str]] = mapped_column(JSON)
     linked_prs: Mapped[list[dict[str, Any]]] = mapped_column(JSON)

@@ -6,9 +6,14 @@ import json
 import logging
 import re
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
+from hashlib import sha256
+from time import monotonic
 
+import requests
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -25,13 +30,13 @@ logger = logging.getLogger(__name__)
 _TICKET = re.compile(r"\bAFX-\d+\b", re.IGNORECASE)
 _FUNCTION = re.compile(r"\b(?:def|function|fn)\s+([A-Za-z_]\w*)\s*\(")
 _PATTERNS = {
-    "run_ids": re.compile(r"\brun_[A-Za-z0-9_:-]+[A-Za-z0-9_]\b"),
-    "genome_ids": re.compile(r"\bgenome_[A-Za-z0-9_:-]+[A-Za-z0-9_]\b"),
+    "run_ids": re.compile(r"\b(?:run|evorun)_\d(?:[A-Za-z0-9_:-]*[A-Za-z0-9_])?\b"),
+    "genome_ids": re.compile(r"\bgenome_gen_[A-Za-z0-9_:-]+[A-Za-z0-9_]\b"),
     "pairs": re.compile(
         r"\b[A-Z]{3}[_/][A-Z]{3}\b|\b(?:AUD|CAD|CHF|EUR|GBP|JPY|NZD|USD){2}\b"
     ),
     "timeframes": re.compile(
-        r"\b(?:S(?:5|10|15|30)|M(?:1|2|4|5|10|15|30)|H(?:1|2|3|4|6|8|12)|D|W|M)\b"
+        r"\b(?:S(?:5|10|15|30)|M(?:1|2|4|5|10|15|30)|H(?:1|2|3|4|6|8|12)|D1|W1|MN1)\b"
     ),
     "files": re.compile(
         r"(?<![\w/])(?:[\w.-]+/)*[\w-]+\.(?:py|tsx?|jsx?|ya?ml|json|toml|sql|md|sh|css)\b"
@@ -58,6 +63,10 @@ class CaseReadiness:
 
 
 class CaseUnavailable(RuntimeError):
+    pass
+
+
+class _PullChanged(CaseUnavailable):
     pass
 
 
@@ -119,7 +128,7 @@ def _pull_details(gh: GitHub, pull: dict) -> dict:
     files = list(gh.case_files(number))
     details = gh.pull(number)
     if _pull_signature(details) != _pull_signature(pull):
-        raise CaseUnavailable(f"PR #{number} changed during case sync")
+        raise _PullChanged(f"PR #{number} changed during case sync")
     if len(files) != details["changed_files"]:
         raise CaseUnavailable(
             f"GitHub returned an incomplete file list for PR #{number}"
@@ -208,6 +217,8 @@ def _case_summary(
         ),
         schema=CaseSummary,
         max_tokens=900,
+        max_retries=0,
+        log_details=False,
     )
     record_decision(
         db,
@@ -237,6 +248,8 @@ def _rebuild(
     details: dict,
     prs: list[dict],
     now: datetime,
+    *,
+    qa_author_id: str | None,
 ) -> None:
     related, duplicate = _related(details)
     state = linear_client._issue_state(issue, allow_archived=True)
@@ -269,7 +282,60 @@ def _rebuild(
             comment["id"],
         ),
     )
-    summary = _case_summary(db, issue, comments, prs, closed=outcome != "open")
+
+    def canonical_json(value):
+        return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+    def is_qa_comment(comment):
+        return (
+            qa_author_id is not None
+            and (comment.get("user") or {}).get("id") == qa_author_id
+        )
+
+    source_hash = sha256(
+        canonical_json(
+            {
+                "issue": {
+                    key: value for key, value in issue.items() if key != "updatedAt"
+                },
+                "details": {
+                    key: sorted(
+                        (
+                            item
+                            for item in items
+                            if key != "comments" or not is_qa_comment(item)
+                        ),
+                        key=canonical_json,
+                    )
+                    for key, items in details.items()
+                },
+                "pulls": sorted(prs, key=lambda pull: pull["number"]),
+            }
+        ).encode()
+    ).hexdigest()
+    if row.summary_source_hash != source_hash:
+        from agentfx.services.agent_orchestrator import is_within_daily_budget
+
+        if not is_within_daily_budget(db):
+            raise CaseUnavailable(
+                f"Daily fleet budget reached before syncing {issue['identifier']}"
+            )
+        summary = _case_summary(
+            db,
+            issue,
+            [
+                c
+                for c in comments
+                if qa_author_id is None or c["author_id"] != qa_author_id
+            ],
+            prs,
+            closed=outcome != "open",
+        )
+        row.summary_claimed = summary.claimed
+        row.summary_cause = summary.cause
+        row.summary_changed = summary.changed
+        row.summary_evidence_distinction = summary.evidence_distinction
+        row.summary_source_hash = source_hash
     row.identifier = issue["identifier"]
     row.title = issue["title"]
     row.url = issue["url"]
@@ -314,10 +380,6 @@ def _rebuild(
         {key: value for key, value in c.items() if key != "author_id"}
         for c in comments[-5:]
     ]
-    row.summary_claimed = summary.claimed
-    row.summary_cause = summary.cause
-    row.summary_changed = summary.changed
-    row.summary_evidence_distinction = summary.evidence_distinction
     row.synced_at = now
 
 
@@ -381,10 +443,15 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
 
 
 def check_completeness(
-    cases: list[QACaseFile], issues: list[dict], pulls: dict[str, list[dict]]
+    cases: list[QACaseFile],
+    issues: list[dict],
+    pulls: dict[str, list[dict]],
+    *,
+    skipped_pulls: set[int] | None = None,
+    pull_metadata: Callable[[int], dict] | None = None,
 ) -> None:
     by_id = {case.issue_id: case for case in cases}
-    by_identifier = {case.identifier: case for case in cases}
+    issue_ids = {issue["identifier"]: issue["id"] for issue in issues}
     for issue in issues:
         case = by_id.get(issue["id"])
         if case is None or case.linear_updated_at != _updated_at(issue):
@@ -392,41 +459,101 @@ def check_completeness(
                 f"Linear ticket {issue['identifier']} has no current case file"
             )
     for identifier, prs in pulls.items():
-        case = by_identifier.get(identifier)
-        attached = {_pull_signature(pr) for pr in case.linked_prs} if case else set()
+        if identifier not in issue_ids:
+            for pr in prs:
+                if pr.get("merged_at"):
+                    logger.warning(
+                        "Skipping PR #%s: Linear ticket %s does not exist in the team inventory",
+                        pr["number"],
+                        identifier,
+                    )
+            continue
+        attached = {
+            _pull_signature(pr) for pr in by_id[issue_ids[identifier]].linked_prs
+        }
         for pr in prs:
-            if pr.get("merged_at") and _pull_signature(pr) not in attached:
+            if (
+                pr.get("merged_at")
+                and (skipped_pulls is None or pr["number"] not in skipped_pulls)
+                and _pull_signature(pr) not in attached
+            ):
+                if pull_metadata and _pull_signature(
+                    pull_metadata(pr["number"])
+                ) != _pull_signature(pr):
+                    logger.warning(
+                        "PR #%s changed during readiness check; skipping until the next sync",
+                        pr["number"],
+                    )
+                    continue
                 raise CaseUnavailable(
                     f"Merged PR #{pr['number']} is not attached to {identifier}"
                 )
 
 
-def sync_case_files(db: Session, *, now: datetime | None = None) -> CaseReadiness:
-    now = now or datetime.now(UTC)
-    if not settings.AGENT_LINEAR_ENABLED:
-        return CaseReadiness(reason="Linear filing is disabled by configuration.")
+def _inventory() -> tuple[requests.Session, list[dict], GitHub, dict[str, list[dict]]]:
     try:
         client = linear_client.qa_read_client()
         issues = linear_client.read_team_issues(client, settings.AGENT_LINEAR_TEAM_KEY)
         if not issues:
             raise CaseUnavailable("Linear returned no tickets for the configured team")
     except Exception as exc:
-        logger.warning("QA case inventory: Linear cannot be read", exc_info=True)
-        return CaseReadiness(reason=f"Linear cannot be read: {exc}")
+        raise CaseUnavailable(f"Linear cannot be read: {exc}") from exc
     try:
         gh, pulls = _github_inventory()
     except Exception as exc:
-        logger.warning("QA case inventory: GitHub cannot be read", exc_info=True)
-        return CaseReadiness(
-            reason=str(exc)
-            if isinstance(exc, CaseUnavailable)
-            else f"GitHub cannot be read: {exc}"
-        )
+        if isinstance(exc, CaseUnavailable):
+            raise
+        raise CaseUnavailable(f"GitHub cannot be read: {exc}") from exc
+    return client, issues, gh, pulls
+
+
+def load_case_readiness(db: Session) -> CaseReadiness:
+    """Validate persisted cases against live inventories without rebuilding."""
+    if not settings.AGENT_LINEAR_ENABLED:
+        return CaseReadiness(reason="Linear filing is disabled by configuration.")
     try:
-        from agentfx.services.agent_orchestrator import is_within_daily_budget
+        _, issues, gh, pulls = _inventory()
+        cases = db.query(QACaseFile).order_by(QACaseFile.identifier).all()
+        check_completeness(cases, issues, pulls, pull_metadata=gh.pull)
+        return CaseReadiness(cases=tuple(cases))
+    except CaseUnavailable as exc:
+        return CaseReadiness(reason=str(exc))
+    except Exception as exc:
+        logger.exception("QA case readiness check failed")
+        db.rollback()
+        return CaseReadiness(reason=f"Cannot read QA case files: {exc}")
+
+
+def sync_case_files(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    max_rebuild: int = 25,
+    rebuild_seconds: float | None = None,
+) -> CaseReadiness:
+    now = now or datetime.now(UTC)
+    if not settings.AGENT_LINEAR_ENABLED:
+        return CaseReadiness(reason="Linear filing is disabled by configuration.")
+    try:
+        client, issues, gh, pulls = _inventory()
+
+        @cache
+        def qa_author_id() -> str | None:
+            try:
+                return linear_client.read_viewer_id(client)
+            except Exception:
+                logger.warning(
+                    "Cannot identify the Linear QA comment author", exc_info=True
+                )
+                return None
 
         cases = db.query(QACaseFile).order_by(QACaseFile.identifier).all()
         by_id = {case.issue_id: case for case in cases}
+        skipped_pulls: set[int] = set()
+        fetched_pulls: dict[tuple, dict] = {}
+        rebuilt = 0
+        deferred = False
+        started = monotonic()
         for issue in issues:
             row = by_id.get(issue["id"])
             inventory = pulls.get(issue["identifier"], [])
@@ -437,23 +564,55 @@ def sync_case_files(db: Session, *, now: datetime | None = None) -> CaseReadines
                 and set(cached) == {_pull_signature(pr) for pr in inventory}
             ):
                 continue
-            if not is_within_daily_budget(db):
-                raise CaseUnavailable(
-                    f"Daily fleet budget reached before syncing {issue['identifier']}"
-                )
+            if rebuilt >= max_rebuild or (
+                rebuilt
+                and rebuild_seconds is not None
+                and monotonic() - started >= rebuild_seconds
+            ):
+                deferred = True
+                break
             details = linear_client.read_case_details(client, issue["id"])
-            prs = [
-                cached.get(_pull_signature(pr)) or _pull_details(gh, pr)
-                for pr in inventory
-            ]
+            prs = []
+            previous_by_number = {pr["number"]: pr for pr in cached.values()}
+            for pr in inventory:
+                signature = _pull_signature(pr)
+                number = pr["number"]
+                if number not in skipped_pulls:
+                    try:
+                        if not (
+                            attached := cached.get(signature)
+                            or fetched_pulls.get(signature)
+                        ):
+                            attached = fetched_pulls[signature] = _pull_details(gh, pr)
+                        prs.append(attached)
+                        continue
+                    except _PullChanged as exc:
+                        logger.warning("%s; skipping this PR until the next sync", exc)
+                        skipped_pulls.add(number)
+                if number in previous_by_number:
+                    prs.append(previous_by_number[number])
             # Commit only complete records. A later failure must not discard backfill progress.
             row = row if row is not None else QACaseFile(issue_id=issue["id"])
-            _rebuild(db, row, issue, details, prs, now)
+            _rebuild(
+                db,
+                row,
+                issue,
+                details,
+                prs,
+                now,
+                qa_author_id=qa_author_id() if details["comments"] else None,
+            )
             db.add(row)
             db.commit()
+            rebuilt += 1
             if issue["id"] not in by_id:
                 cases.append(row)
-        check_completeness(cases, issues, pulls)
+        try:
+            check_completeness(cases, issues, pulls, skipped_pulls=skipped_pulls)
+        except CaseUnavailable as exc:
+            if not deferred:
+                raise
+            return CaseReadiness(reason=str(exc))
         _refresh_sightings(db, cases)
         db.commit()
         return CaseReadiness(

@@ -33,18 +33,22 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable, Sequence
-from dataclasses import asdict, replace
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
-from functools import cache
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from agentfx.agents.fleet.case_files import CaseReadiness, sync_case_files
-from agentfx.agents.fleet.case_recall import CaseFiler, observe, prepare_case_filer
+from agentfx.agents.fleet.case_files import load_case_readiness
+from agentfx.agents.fleet.case_recall import (
+    CaseFiler,
+    Observation,
+    observe,
+    prepare_case_filer,
+)
 from agentfx.agents.fleet.llm import (
     LLMCallResult,
     structured_call_with_backoff,
@@ -287,20 +291,39 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
         logger.exception("qa_agent: candidate scan failed")
         return 0
 
-    produced = 0
-    load_case_files = cache(lambda: sync_case_files(db))
+    batch: list[tuple[_DivergenceAnalysis, int]] = []
+    observations: list[Observation] = []
     for run_id in candidates:
         try:
-            _write_divergence_report(
-                db=db,
-                run_id=run_id,
-                today=today,
-                load_case_files=load_case_files,
-                invalidate_case_files=load_case_files.cache_clear,
+            analysis = _analyze_divergence_report(db, run_id, today)
+            offset = len(observations)
+            observations.extend(_divergence_observations(analysis, offset))
+            batch.append((analysis, offset))
+        except Exception:
+            logger.exception("qa_agent: analysis failed for run_id=%s", run_id)
+    if not batch:
+        return 0
+
+    case_filer, reason = prepare_case_filer(
+        db,
+        load_case_readiness(db),
+        observations,
+        key=f"qa_divergence_batch_{today.isoformat()}",
+    )
+    produced = 0
+    for analysis, offset in batch:
+        try:
+            _publish_divergence_report(
+                db,
+                analysis,
+                today,
+                case_filer=case_filer,
+                filing_disabled_reason=reason,
+                observation_offset=offset,
             )
             produced += 1
         except Exception:
-            logger.exception("qa_agent: report failed for run_id=%s", run_id)
+            logger.exception("qa_agent: report failed for run_id=%s", analysis.run_id)
     return produced
 
 
@@ -678,7 +701,6 @@ def _render_markdown(
     run_id: str,
     today: date,
     filing_results: Sequence[Any] | None = None,
-    filing_disabled_reason: str = "",
 ) -> str:
     from agentfx.notifications.email import format_filing_result_text
 
@@ -690,8 +712,6 @@ def _render_markdown(
         report.summary,
         "",
     ]
-    if filing_disabled_reason:
-        lines.extend([f"Linear filing disabled: {filing_disabled_reason}", ""])
     if report.classifications:
         lines.append("## Classifications")
         lines.append("")
@@ -716,17 +736,18 @@ def _render_markdown(
     return "\n".join(lines)
 
 
-def _write_divergence_report(
-    *,
-    db: Session,
-    run_id: str,
-    today: date,
-    load_case_files: Callable[[], CaseReadiness] | None = None,
-    invalidate_case_files: Callable[[], None] | None = None,
-) -> None:
-    """Build + file + persist + email a QA report for one paper run."""
+@dataclass(frozen=True)
+class _DivergenceAnalysis:
+    run_id: str
+    snapshot: dict[str, Any]
+    report: QADivergenceReport
+    decision: DecisionRecord
+
+
+def _analyze_divergence_report(
+    db: Session, run_id: str, today: date
+) -> _DivergenceAnalysis:
     snapshot = _snapshot_run(db, run_id=run_id)
-    readiness = load_case_files() if load_case_files else sync_case_files(db)
 
     llm = _call_sonnet(snapshot)
     if llm.output is None:
@@ -749,48 +770,85 @@ def _write_divergence_report(
         output_tokens = llm.output_tokens
         cache_read = llm.cache_read_tokens
 
-    # 1. File work orders to Linear first (AFX-11, AFX-149) so the saved
-    #    report file and email both carry the ticket link / status for
-    #    every finding. Never raises — email and decision log still run
-    #    on a Linear outage.
+    return _DivergenceAnalysis(
+        run_id,
+        snapshot,
+        report,
+        DecisionRecord(
+            agent_role=AgentRole.QA,
+            action="divergence_report",
+            decision_key=_report_key_for(run_id, today),
+            inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
+            reasoning=reasoning,
+            model=model_used,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=cache_read,
+            usd_cost=usd,
+        ),
+    )
+
+
+def _divergence_observations(
+    analysis: _DivergenceAnalysis, offset: int = 0
+) -> list[Observation]:
+    return [
+        observe(
+            i,
+            wo.model_dump_json(),
+            wo.evidence_ids,
+            analysis.snapshot,
+            target_file=_verified_target_file(wo.target_file) or "",
+        )
+        for i, wo in enumerate(analysis.report.work_orders, start=offset)
+    ]
+
+
+def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
+    """Build + file + persist + email a standalone QA report for one paper run."""
+    analysis = _analyze_divergence_report(db, run_id, today)
     case_filer, filing_disabled_reason = prepare_case_filer(
         db,
-        readiness,
-        [
-            observe(
-                i,
-                wo.model_dump_json(),
-                wo.evidence_ids,
-                snapshot,
-                target_file=_verified_target_file(wo.target_file) or "",
-            )
-            for i, wo in enumerate(report.work_orders)
-        ],
+        load_case_readiness(db),
+        _divergence_observations(analysis),
         key=_report_key_for(run_id, today),
     )
+    _publish_divergence_report(
+        db,
+        analysis,
+        today,
+        case_filer=case_filer,
+        filing_disabled_reason=filing_disabled_reason,
+    )
+
+
+def _publish_divergence_report(
+    db: Session,
+    analysis: _DivergenceAnalysis,
+    today: date,
+    *,
+    case_filer: CaseFiler | None,
+    filing_disabled_reason: str,
+    observation_offset: int = 0,
+) -> None:
+    run_id, report = analysis.run_id, analysis.report
+
+    def file_observation(spec, index):
+        return case_filer(spec, observation_offset + index)
+
     filing_results = _file_work_orders_to_linear(
         report=report,
         run_id=run_id,
         today=today,
-        snapshot=snapshot,
-        case_filer=case_filer,
+        snapshot=analysis.snapshot,
+        case_filer=file_observation if case_filer is not None else None,
     )
-    if invalidate_case_files and any(
-        result is not None
-        and (
-            result.action == "created"
-            or (result.filed and result.action == "skipped:relation_incomplete")
-        )
-        for result in filing_results
-    ):
-        invalidate_case_files()
 
     body_md = _render_markdown(
         report,
         run_id,
         today,
         filing_results=filing_results,
-        filing_disabled_reason=filing_disabled_reason,
     )
 
     # 2. Markdown on disk — one per (run, date). Previous days'
@@ -800,22 +858,13 @@ def _write_divergence_report(
     # 3. Decision log.
     record_decision(
         db,
-        DecisionRecord(
-            agent_role=AgentRole.QA,
-            action="divergence_report",
-            decision_key=_report_key_for(run_id, today),
-            inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
+        replace(
+            analysis.decision,
             outputs={
                 "report": report.model_dump(),
                 "findings": _filing_decisions(filing_results),
                 "filing_disabled_reason": filing_disabled_reason,
             },
-            reasoning=reasoning,
-            model=model_used,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            cache_read_tokens=cache_read,
-            usd_cost=usd,
         ),
     )
     db.commit()
@@ -827,7 +876,6 @@ def _write_divergence_report(
         body=body_md,
         report=report,
         filing_results=filing_results,
-        filing_disabled_reason=filing_disabled_reason,
     )
 
 
@@ -838,7 +886,6 @@ def _email_report(
     body: str,
     report: QADivergenceReport,
     filing_results: Sequence[Any] | None = None,
-    filing_disabled_reason: str = "",
 ) -> None:
     try:
         from agentfx.notifications.email import (
@@ -854,7 +901,6 @@ def _email_report(
             report,
             body,
             filing_results=filing_results,
-            filing_disabled_reason=filing_disabled_reason,
         )
         send_agent_message(
             agent_role="QA",
@@ -1337,7 +1383,6 @@ def _render_tech_markdown(
     today: date,
     record_count: int,
     filing_results: Sequence[Any] | None = None,
-    filing_disabled_reason: str = "",
 ) -> str:
     from agentfx.notifications.email import format_filing_result_text
 
@@ -1351,8 +1396,6 @@ def _render_tech_markdown(
         f"_Window: {record_count} WARNING+ records in last 24h_",
         "",
     ]
-    if filing_disabled_reason:
-        lines.extend([f"Linear filing disabled: {filing_disabled_reason}", ""])
     if report.anomalies:
         lines.append("## Anomalies")
         lines.append("")
@@ -1752,7 +1795,7 @@ def _write_tech_report(
     pool_anomalies: list[TechnicalAnomaly] | None = None,
 ) -> None:
     pool_anomalies = pool_anomalies or []
-    readiness = sync_case_files(db)
+    readiness = load_case_readiness(db)
     model_used: str | None = None
     usd = 0.0
     input_tokens = output_tokens = cache_read = 0
@@ -1840,7 +1883,6 @@ def _write_tech_report(
         today,
         snapshot["record_count"],
         filing_results=filing_results,
-        filing_disabled_reason=filing_disabled_reason,
     )
 
     # 2. Markdown on disk — append-only history of tech-health scans.
@@ -1876,13 +1918,12 @@ def _write_tech_report(
     # 4. Email — only when there's something to report (anomalies
     # list non-empty OR explicitly flagged in headline). Routine
     # "all clear" scans stay in the DB + markdown; no inbox noise.
-    if report.anomalies or (filing_disabled_reason and settings.AGENT_LINEAR_ENABLED):
+    if report.anomalies:
         _email_tech_report(
             today=today,
             body=body_md,
             report=report,
             filing_results=filing_results,
-            filing_disabled_reason=filing_disabled_reason,
         )
 
 
@@ -1892,7 +1933,6 @@ def _email_tech_report(
     body: str,
     report: TechnicalHealthReport,
     filing_results: Sequence[Any] | None = None,
-    filing_disabled_reason: str = "",
 ) -> None:
     try:
         from agentfx.notifications.email import (
@@ -1905,7 +1945,6 @@ def _email_tech_report(
             report,
             body,
             filing_results=filing_results,
-            filing_disabled_reason=filing_disabled_reason,
         )
         send_agent_message(
             agent_role="QA",

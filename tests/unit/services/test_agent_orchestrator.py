@@ -31,6 +31,26 @@ from agentfx.services import agent_orchestrator
 pytestmark = pytest.mark.unit
 
 
+@pytest.mark.asyncio
+async def test_case_rebuild_is_dispatched_after_the_qa_report_tick(monkeypatch):
+    dispatched = []
+
+    async def dispatch(tick):
+        dispatched.append(tick)
+
+    async def stop_after_iteration(_seconds):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(agent_orchestrator, "_run_fleet_tick", dispatch)
+    monkeypatch.setattr(agent_orchestrator.asyncio, "sleep", stop_after_iteration)
+    with pytest.raises(asyncio.CancelledError):
+        await agent_orchestrator._qa_scan_loop()
+    assert dispatched == [
+        agent_orchestrator._qa_scan_tick,
+        agent_orchestrator._qa_case_sync_tick,
+    ]
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Budget accounting
 # ─────────────────────────────────────────────────────────────────────

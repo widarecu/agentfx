@@ -119,7 +119,7 @@ def file_case_finding(
     related: tuple[CaseLink, ...] = (),
     now: datetime | None = None,
 ) -> FilingResult:
-    """Apply the facts to a semantic match; never choose a match by fingerprint."""
+    """Verify a semantic match, using the fingerprint as a backstop for new findings."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
     canonical = None
     verdict = None
@@ -145,6 +145,15 @@ def file_case_finding(
             return result("skipped:flag_off")
         client = qa_read_client()
         team_key = settings.AGENT_LINEAR_TEAM_KEY
+        if case is None:
+            match = _search_open_by_fingerprint(client, team_key, spec.fingerprint)
+            if match is None:
+                match = _pick_closed_candidate(
+                    _search_closed_by_fingerprint(client, team_key, spec.fingerprint)
+                )
+            if match is not None:
+                case = CaseLink(match["id"], match["identifier"])
+                case_id = case.identifier
         if case is None:
             verdict = "new"
         else:
@@ -604,6 +613,10 @@ def qa_read_client() -> requests.Session:
     if token is None:
         raise RuntimeError(f"Linear QA credentials unavailable ({error})")
     return _build_client(token, refresh=_refresh_qa_token)
+
+
+def read_viewer_id(client: requests.Session) -> str:
+    return _gql(client, "query CaseViewer { viewer { id } }", {})["viewer"]["id"]
 
 
 def read_team_issues(client: requests.Session, team_key: str) -> list[dict]:

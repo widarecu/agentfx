@@ -457,7 +457,7 @@ class Settings(BaseSettings):
         description="Quant Analyst Agent model (divergence reports).",
     )
     AGENT_QA_MEMORY_MAX_TOKENS: int = Field(
-        default=150000,
+        default=50000,
         ge=1,
         description="Full-case recall input limit before index-assisted QA recall.",
     )

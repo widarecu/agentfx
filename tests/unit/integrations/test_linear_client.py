@@ -572,6 +572,73 @@ class TestEvidenceGates:
         assert result.cost_pnl == -3.25
         assert linear.writes == []
 
+    @pytest.mark.parametrize(
+        "state,name,observed,cited,action,verdict",
+        [
+            ("backlog", "Backlog", None, False, "commented", "known_open"),
+            (
+                "backlog",
+                "Backlog",
+                None,
+                True,
+                "skipped:no_new_evidence",
+                "known_no_new_evidence",
+            ),
+            (
+                "completed",
+                "Done",
+                "2026-11-27T00:00:00Z",
+                False,
+                "skipped:explained",
+                "explained",
+            ),
+            (
+                "canceled",
+                "Canceled",
+                "2026-11-30T00:00:00Z",
+                False,
+                "skipped:declined",
+                "explained",
+            ),
+            (
+                "completed",
+                "Done",
+                "2026-11-30T00:00:00Z",
+                False,
+                "created",
+                "came_back",
+            ),
+        ],
+    )
+    def test_new_verdict_checks_fingerprint_before_creating(
+        self, linear, state, name, observed, cited, action, verdict
+    ):
+        evidence = linear_client.FindingEvidence("trade_1", observed)
+        found = _issue("AFX-115", state, name, completedAt="2026-11-28T06:41:39Z")
+        linear.issues[found["id"]] = found
+        if state == "backlog":
+            linear.open_matches.append(found)
+        else:
+            linear.closed_matches.append(found)
+        if cited:
+            linear.comments[found["id"]] = [
+                {"id": "prior", "body": "Evidence: trade_1"}
+            ]
+
+        result = linear_client.file_case_finding(
+            _spec(evidence_items=(evidence,)), case=None
+        )
+
+        assert (result.action, result.verdict) == (action, verdict)
+        assert result.case_identifier == result.canonical_case_identifier == "AFX-115"
+        if action == "created":
+            assert linear.relations[result.issue_id] == {"AFX-115"}
+            assert "**Recurrence of:** [AFX-115]" in linear.writes[0][1]["description"]
+        elif action == "commented":
+            assert [name for name, _ in linear.writes] == ["commentCreate"]
+        else:
+            assert not linear.writes
+
     def test_case_verdict_recurrence_links_from_duplicate_chain_and_is_idempotent(
         self, linear
     ):
@@ -825,7 +892,8 @@ class TestEvidenceGates:
         )
         assert not reason
         assert all(
-            identifier in model.call_args.kwargs["user"] for identifier, _, _ in entries
+            identifier in model.call_args.kwargs["system"]
+            for identifier, _, _ in entries
         )
         results = [
             filer(_spec(evidence_items=obs.evidence), obs.index) for obs in observations

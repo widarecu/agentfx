@@ -46,11 +46,17 @@ class TestNeverRaises:
         with patch.object(qa, "_candidate_runs", return_value=["r1", "r2", "r3"]):
             with patch.object(
                 qa,
-                "_write_divergence_report",
-                side_effect=[RuntimeError("fail1"), None, RuntimeError("fail3")],
+                "_snapshot_run",
+                side_effect=[RuntimeError("fail1"), {}, RuntimeError("fail3")],
             ):
                 # Must not raise; one of the three succeeded.
-                produced = qa.scan_and_run_reports(db=db)
+                with (
+                    patch.object(qa, "_call_sonnet", return_value=Mock(output=None)),
+                    patch.object(qa, "load_case_readiness"),
+                    patch.object(qa, "prepare_case_filer", return_value=(None, "")),
+                    patch.object(qa, "_publish_divergence_report"),
+                ):
+                    produced = qa.scan_and_run_reports(db=db)
         # The one in the middle completed without raising; the other
         # two were caught per-run.
         assert produced == 1
@@ -71,36 +77,45 @@ class TestFallbackReport:
         assert report.work_orders == []
 
 
-@pytest.mark.parametrize(
-    "action", ["created", "skipped:relation_incomplete", "commented"]
-)
-def test_scan_refreshes_case_inventory_only_after_creating_a_ticket(
-    monkeypatch, action
-):
+def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
+    from agentfx.agents.fleet.case_files import CaseReadiness
     from agentfx.integrations.linear_client import FilingResult
 
     db = MagicMock()
-    first, refreshed = qa.CaseReadiness(), qa.CaseReadiness()
-    sync = Mock(side_effect=[first, refreshed])
-    prepare = Mock(return_value=(None, ""))
+    readiness = Mock(return_value=CaseReadiness())
+    filer = Mock(
+        return_value=FilingResult(filed=False, action="skipped:no_new_evidence")
+    )
+    prepare = Mock(return_value=(filer, ""))
     monkeypatch.setattr(qa, "_candidate_runs", Mock(return_value=["r1", "r2"]))
-    monkeypatch.setattr(qa, "_snapshot_run", Mock(return_value={}))
-    monkeypatch.setattr(qa, "_call_sonnet", Mock(return_value=Mock(output=None)))
-    monkeypatch.setattr(qa, "sync_case_files", sync)
-    monkeypatch.setattr(qa, "prepare_case_filer", prepare)
+    monkeypatch.setattr(qa, "_snapshot_run", lambda _db, *, run_id: {"run_id": run_id})
     monkeypatch.setattr(
         qa,
-        "_file_work_orders_to_linear",
-        Mock(side_effect=[[FilingResult(filed=True, action=action)], []]),
+        "_call_sonnet",
+        lambda snapshot: Mock(
+            output=qa.QADivergenceReport(
+                headline="QA",
+                work_orders=[qa.QAWorkOrder(title=f"Finding for {snapshot['run_id']}")],
+            )
+        ),
     )
+    monkeypatch.setattr(qa, "load_case_readiness", readiness)
+    monkeypatch.setattr(qa, "prepare_case_filer", prepare)
     for name in ("write_memory_file", "record_decision", "_email_report"):
         monkeypatch.setattr(qa, name, Mock())
 
     assert qa.scan_and_run_reports(db=db) == 2
-    assert prepare.call_args_list[0].args[1] is first
-    assert prepare.call_args_list[1].args[1] is (
-        first if action == "commented" else refreshed
-    )
+    readiness.assert_called_once_with(db)
+    prepare.assert_called_once()
+    observations = prepare.call_args.args[2]
+    assert [(obs.index, obs.identifiers["run_ids"]) for obs in observations] == [
+        (0, ["r1"]),
+        (1, ["r2"]),
+    ]
+    assert [(c.args[0].title, c.args[1]) for c in filer.call_args_list] == [
+        ("Finding for r1", 0),
+        ("Finding for r2", 1),
+    ]
 
 
 def test_snapshot_carries_trade_entry_and_genome_validation_evidence():

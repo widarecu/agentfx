@@ -27,6 +27,7 @@ def upgrade() -> None:
         sa.Column("duplicate_of_issue_id", sa.String()),
         sa.Column("effective_at", sa.DateTime(timezone=True)),
         sa.Column("linear_updated_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("summary_source_hash", sa.String(), nullable=False),
         sa.Column("archived_at", sa.DateTime(timezone=True)),
         sa.Column("labels", sa.JSON(), nullable=False),
         sa.Column("linked_prs", sa.JSON(), nullable=False),
