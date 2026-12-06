@@ -1279,7 +1279,12 @@ def _render_recurrence_body(
     header = f"**Recurrence of:** {link(target)}"
     if related:
         header += "\n\n**Related earlier tickets:** " + ", ".join(map(link, related))
-    return f"{header}\n\n{spec.body}"
+    body = "\n".join(
+        line
+        for line in spec.body.splitlines()
+        if not line.lstrip().startswith(_EVIDENCE_MARKER)
+    ).strip()
+    return f"{header}\n\n{body}"
 
 
 def _daily_cap_per_agent() -> int:

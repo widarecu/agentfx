@@ -619,13 +619,23 @@ class TestEvidenceGates:
             MagicMock(), CaseReadiness((case,)), [observation], key="qa"
         )
         assert not reason
-        result = filer(_spec(evidence="trade_old"), 0)
+        result = filer(
+            _spec(
+                body="## Evidence\n\nOriginal observation.\n\n**Evidence IDs:** `trade_old`",
+                evidence="trade_old",
+            ),
+            0,
+        )
         assert (result.action, result.verdict) == ("created", "came_back")
         assert result.evidence_items == (old, new)
         assert linear.relations[result.issue_id] == {"AFX-115"}
         body = linear.writes[0][1]["description"]
         assert "trade_new" in body
         assert "trade_old" not in body
+        assert "Original observation." in body
+        assert [
+            line for line in body.splitlines() if line.startswith("**Evidence IDs:**")
+        ] == ["**Evidence IDs:** `trade_new` (2026-11-30T00:00:00+00:00)"]
 
     @pytest.mark.parametrize(
         "state,name,observed,cited,action,verdict",
