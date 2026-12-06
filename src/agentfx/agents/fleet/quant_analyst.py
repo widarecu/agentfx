@@ -914,10 +914,18 @@ def _without_unverified_target(wo: QAWorkOrder, target: str) -> QAWorkOrder:
 
 
 def _filing_decisions(results: list[Any]) -> list[dict[str, Any]]:
-    return [
-        asdict(result) if result is not None else {"action": "skipped:error"}
-        for result in results
-    ]
+    decisions = []
+    for result in results:
+        if result is None:
+            decisions.append({"action": "skipped:error"})
+            continue
+        decision = asdict(result)
+        decision["evidence_items"] = tuple(
+            {"id": item.id, "observed_at": item.observed_at}
+            for item in result.evidence_items
+        )
+        decisions.append(decision)
+    return decisions
 
 
 def _cited_evidence(
