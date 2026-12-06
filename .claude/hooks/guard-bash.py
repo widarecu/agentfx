@@ -397,6 +397,7 @@ def check_alembic(env: dict[str, str], words: list[str]) -> str | None:
 def check_docker_downgrade(args: list[str], is_compose: bool) -> str | None:
     env: dict[str, str] = {}
     has_env_file = False
+    entrypoint = ""
     value_options = {
         "--env",
         "-e",
@@ -435,13 +436,26 @@ def check_docker_downgrade(args: list[str], is_compose: bool) -> str | None:
             option, value = "-e", arg[2:]
         if option in ("--env-file", "--env-from-file"):
             has_env_file = True
+        elif option == "--entrypoint":
+            entrypoint = value
         elif option in ("--env", "-e"):
             name, _, assignment = value.partition("=")
             env[name] = assignment
     if i == len(args):
         return None
     target = args[i]
-    assignments, command = command_env(args[i + 1 :])
+    command_tokens = args[i + 1 :]
+    if entrypoint:
+        try:
+            entrypoint_segments = split_segments(entrypoint)
+        except ValueError:
+            entrypoint_words = [entrypoint]
+        else:
+            entrypoint_words = [
+                word for segment in entrypoint_segments for word in segment.words
+            ]
+        command_tokens = entrypoint_words + command_tokens
+    assignments, command = command_env(command_tokens)
     env.update(assignments)
     default_env = "" if has_env_file else "test"
     if is_alembic_downgrade(command) and (

@@ -146,6 +146,18 @@ def run_hook(hook, root, payload=None, **environment):
             "docker compose --profile test run --env-from-file=.env.uat backend-test alembic downgrade -1",
             "test backend with ENVIRONMENT=test",
         ),
+        (
+            "docker compose --profile uat run --rm --entrypoint alembic backend-uat downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            "docker compose --profile uat run --entrypoint=python3 backend-uat -m alembic downgrade -1",
+            "test backend with ENVIRONMENT=test",
+        ),
+        (
+            'docker compose --profile uat run --entrypoint "alembic downgrade" backend-uat -1',
+            "test backend with ENVIRONMENT=test",
+        ),
     ],
 )
 def test_bash_guard_refuses(command, reason):
@@ -187,6 +199,7 @@ def test_bash_guard_refuses(command, reason):
         "alembic upgrade head",
         "docker compose --profile test exec -T backend-test alembic downgrade -1",
         "docker compose --profile test run --rm backend-test alembic downgrade -1",
+        "docker compose --profile test run --rm --entrypoint alembic backend-test downgrade -1",
         "docker exec -e ENVIRONMENT=test agentfx-backend-test alembic downgrade -1",
         "docker compose --profile uat exec backend-uat alembic upgrade head",
         "docker compose exec backend echo alembic downgrade -1",
