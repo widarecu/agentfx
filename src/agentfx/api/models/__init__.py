@@ -40,6 +40,7 @@ from .user_credentials import (
 )
 from .agent_decision import AgentDecision, AgentRole
 from .agent_workspace_run import AgentWorkspaceRun, AgentWorkspaceRunStatus
+from .evidence_call import EvidenceCall
 from .linear_webhook_delivery import LinearWebhookDelivery
 from .pr_review_run import PRReviewRun
 from .qa_case_file import QACaseFile
@@ -87,6 +88,7 @@ __all__ = [
     # Agent Fleet (v0.8.0)
     "AgentDecision",
     "AgentRole",
+    "EvidenceCall",
     # PE Managed Agents workspace dispatches (v0.8.1 C.2 Phase 2)
     "AgentWorkspaceRun",
     "AgentWorkspaceRunStatus",

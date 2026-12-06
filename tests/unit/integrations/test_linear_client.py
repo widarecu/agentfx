@@ -1283,9 +1283,9 @@ class TestEvidenceGates:
         assert "**Recurrence of:** [AFX-115]" in description
         assert later.id in description
 
-    def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
+    def test_trade_free_run_recurs_at_its_silence_deadline(self, linear, evidence_db):
         from agentfx.agents.fleet import quant_analyst as qa
-        from agentfx.api.models.run import Run, RunStatus
+        from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 
         case = _issue(
             "AFX-115", "completed", "Done", completedAt="2026-11-27T00:00:00Z"
@@ -1295,15 +1295,15 @@ class TestEvidenceGates:
         deadline = datetime(2026, 11, 29, tzinfo=UTC)
         run = Run(
             id="silent_run",
+            pair="AUD_USD",
+            environment=RunEnvironment.PAPER,
             parameters={"granularity": "M30"},
             status=RunStatus.RUNNING,
             created_at=datetime(2026, 11, 28, tzinfo=UTC),
         )
-        db = MagicMock()
-        db.get.return_value = run
-        query = db.query.return_value.filter.return_value
-        query.order_by.return_value.limit.return_value.all.return_value = []
-        query.filter.return_value.count.return_value = 0
+        db = evidence_db
+        db.add(run)
+        db.commit()
         snapshot = qa._snapshot_run(db, run_id=run.id, now=deadline)
         evidence_id = snapshot["run_silence"]["id"]
         report = qa.QADivergenceReport(
@@ -1323,6 +1323,72 @@ class TestEvidenceGates:
         assert kind == "issueCreate"
         assert "**Recurrence of:** [AFX-115]" in fields["description"]
         assert evidence_id in fields["description"]
+
+    def test_runner_close_log_can_be_the_only_post_fix_evidence(
+        self, linear, evidence_db
+    ):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models import DecisionLog, Run, RunEnvironment, Trade
+        from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
+
+        case = _issue(
+            "AFX-115", "completed", "Done", completedAt="2026-11-27T05:00:00Z"
+        )
+        linear.issues[case["id"]] = case
+        linear.closed_matches = [case]
+        entered = datetime(2026, 11, 27, tzinfo=UTC)
+        exited = datetime(2026, 11, 27, 4, 59, 59, tzinfo=UTC)
+        observed = datetime(2026, 11, 27, 5, 0, 1, tzinfo=UTC)
+        spec = MA_CROSSOVER_SEED.model_dump()
+        spec["exit"].update(min_hold_bars=10, max_hold_bars=20, eval_mode="wick")
+        evidence_db.add_all(
+            [
+                Run(
+                    id="r1",
+                    pair="AUD_USD",
+                    environment=RunEnvironment.PAPER,
+                    parameters={"granularity": "M30", "dsl_json": spec},
+                ),
+                Trade(
+                    id="tr_stop",
+                    run_id="r1",
+                    entry_timestamp=entered,
+                    exit_timestamp=exited,
+                    side="buy",
+                    quantity=10,
+                    entry_price=0.66,
+                    exit_price=0.65,
+                    exit_reason="stop",
+                ),
+                DecisionLog(
+                    id="hold_end",
+                    agent_type="PAPER_RUNNER",
+                    action="USER_POSITION_CLOSED",
+                    created_at=observed,
+                    outputs_json={
+                        "paper_run_id": "r1",
+                        "closed_trade_count": 1,
+                        "close_reason": "min_hold ended with price 0.65000 already past stop level 0.65700",
+                    },
+                ),
+            ]
+        )
+        evidence_db.commit()
+        snapshot = qa._snapshot_run(evidence_db, run_id="r1", now=observed)
+        report = qa.QADivergenceReport(
+            work_orders=[qa.QAWorkOrder(title="Check stop", evidence_ids=["hold_end"])]
+        )
+        [result] = qa._file_work_orders_to_linear(
+            report=report,
+            run_id="r1",
+            today=observed.date(),
+            snapshot=snapshot,
+        )
+        assert result.action == "created"
+        assert result.evidence_items == (
+            linear_client.FindingEvidence("hold_end", observed.isoformat()),
+        )
+        assert "**Recurrence of:** [AFX-115]" in linear.writes[0][1]["description"]
 
     def test_legacy_range_cannot_hide_a_different_exit(self, linear):
         ticket = _issue(
