@@ -915,6 +915,36 @@ class TestEvidenceGates:
         assert kind == "commentCreate"
         assert "lease_expires_at=2026-11-29T00:00:00+00:00" in fields["body"]
 
+    @pytest.mark.parametrize(
+        ("history", "cited"),
+        [
+            (lambda lease: f"  Sample: `{lease}`", True),
+            (
+                lambda lease: (
+                    f"```\naccount_id=other run_id=r lease_expires_at=x; {lease}\n```"
+                ),
+                True,
+            ),
+            (lambda lease: lease[:-6], False),
+            (lambda lease: f"sub_{lease}", False),
+            (lambda lease: lease.replace("paper_account", "paper_account_2"), False),
+        ],
+        ids=["symptom", "code-block", "truncated", "prefixed", "other-account"],
+    )
+    def test_legacy_pool_lease_citation_requires_the_exact_lease(self, history, cited):
+        lease = (
+            "account_id=paper_account run_id=run_1 "
+            "lease_expires_at=2026-11-28T00:00:00+00:00"
+        )
+        item = linear_client.FindingEvidence("pool_abc", None, lease)
+        other = linear_client.FindingEvidence("pool_def", None, "account_id=C0")
+        spec = _spec(evidence_items=(item, other))
+
+        found = linear_client._cited_evidence_ids(spec, [history(lease)])
+
+        assert ("pool_abc" in found) is cited
+        assert "pool_def" not in found
+
     def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
         from agentfx.agents.fleet import quant_analyst as qa
         from agentfx.api.models.run import Run, RunStatus

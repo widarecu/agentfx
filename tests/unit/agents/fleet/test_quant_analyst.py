@@ -1209,6 +1209,7 @@ class TestTechHealthLinearFiling:
         today=date(2026, 11, 25),
         filing_return=None,
         filing_side_effect=None,
+        pool_anomalies=None,
     ):
         from agentfx.agents.fleet.llm import LLMCallResult
 
@@ -1240,7 +1241,12 @@ class TestTechHealthLinearFiling:
             ) as file_mock,
             patch("agentfx.notifications.email.send_agent_message") as send_msg,
         ):
-            qa._write_tech_report(db=db, today=today, snapshot=self._snapshot())
+            qa._write_tech_report(
+                db=db,
+                today=today,
+                snapshot=self._snapshot(),
+                pool_anomalies=pool_anomalies,
+            )
         saved_md = (tmp_path / "tech_health" / f"{today.isoformat()}.md").read_text()
         return rec_dec, db, file_mock, send_msg, saved_md
 
@@ -1521,6 +1527,42 @@ class TestTechHealthLinearFiling:
         assert r2[0].state_name == "Triage"
         assert len(comments) == 1
         assert comments[0][0] == "uuid-1"
+
+    def test_pool_citation_detail_stays_out_of_decision_record(
+        self, tmp_path, monkeypatch
+    ):
+        from agentfx.api.models.user_credentials import UserOandaAccount
+        from agentfx.integrations.linear_client import FilingResult
+
+        expiry = datetime(2026, 11, 24, tzinfo=UTC)
+        pool_db = MagicMock()
+        in_use = pool_db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [
+            UserOandaAccount(
+                id="pool_row",
+                oanda_account_id="paper_account",
+                current_run_id="run_1",
+                lease_expires_at=expiry,
+            )
+        ]
+        pool = qa._pool_health_anomalies(pool_db, now=expiry)
+        [cited] = pool[0]._observed_evidence
+        assert "paper_account" in cited.detail
+
+        rec_dec, *_ = self._run_tech(
+            tmp_path,
+            monkeypatch,
+            anomalies=[],
+            pool_anomalies=pool,
+            filing_side_effect=lambda spec: FilingResult(
+                filed=True, action="created", evidence_items=spec.evidence_items
+            ),
+        )
+
+        [finding] = rec_dec.call_args.args[1].outputs["findings"]
+        assert finding["evidence_items"] == (
+            {"id": cited.id, "observed_at": expiry.isoformat()},
+        )
 
     def test_linear_outage_on_tech_report_still_sends_email_and_writes_decision(
         self, tmp_path, monkeypatch
