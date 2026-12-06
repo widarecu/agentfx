@@ -14,6 +14,8 @@ roadmap-level decision and should go through `planning/DECISIONS.md`.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 GATE_B_THRESHOLDS: dict[str, float] = {
     "sharpe_min": 1.0,
     "max_drawdown": 0.10,  # 10%
@@ -21,6 +23,19 @@ GATE_B_THRESHOLDS: dict[str, float] = {
     "min_trades": 300,
     "min_cagr": 0.15,  # 15% net annualised return after spread + swap costs
 }
+
+
+def format_drawdown_breach(drawdown: float, cap: float) -> str:
+    drawdown_pct = Decimal(str(drawdown)).scaleb(2).normalize()
+    cap_pct = Decimal(str(cap)).scaleb(2).normalize()
+
+    def short_percent(percent: Decimal) -> str:
+        return format(percent, ".2g" if abs(percent) < 1 else ".1f")
+
+    value, limit = short_percent(drawdown_pct), short_percent(cap_pct)
+    if Decimal(value) <= Decimal(limit):
+        value, limit = format(drawdown_pct, "f"), format(cap_pct, "f")
+    return f"Max DD {value}% > cap {limit.removesuffix('.0')}%"
 
 
 def evaluate_gate_b(
@@ -61,9 +76,7 @@ def evaluate_gate_b(
     # fraction (-0.35 = 35% DD), but positive callers are also accepted.
     max_dd = abs(metrics.get("max_drawdown", 1.0))
     if max_dd > thresholds["max_drawdown"]:
-        failures.append(
-            f"Max DD {max_dd * 100:.1f}% > cap {thresholds['max_drawdown'] * 100:.0f}%"
-        )
+        failures.append(format_drawdown_breach(max_dd, thresholds["max_drawdown"]))
 
     hit_rate = metrics.get("hit_rate", 0)
     if hit_rate < thresholds["hit_rate_min"]:
@@ -87,4 +100,4 @@ def evaluate_gate_b(
     return len(failures) == 0, failures
 
 
-__all__ = ["GATE_B_THRESHOLDS", "evaluate_gate_b"]
+__all__ = ["GATE_B_THRESHOLDS", "evaluate_gate_b", "format_drawdown_breach"]

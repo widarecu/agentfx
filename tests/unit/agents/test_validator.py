@@ -610,6 +610,8 @@ class TestRollingValidation:
         # 5 OOS × 100 trades = 500 total — passes the 300 minimum
         assert result.oos_aggregate_metrics["n_trades"] == 500
         assert result.validator_passed is True
+        assert all(fe.passed_gate_b for fe in result.oos_evaluations)
+        assert all(not fe.gate_b_failures for fe in result.oos_evaluations)
 
     def test_legacy_k_path_still_uses_single_oos_fold(self) -> None:
         # Back-compat: k=4 → 3 train + 1 OOS. Median of one value is that value.
@@ -717,6 +719,9 @@ class TestEveryOosFoldProfitable:
         assert result.validation_failures == [
             "OOS fold 3/5: CAGR -1.0% is not profitable"
         ]
+        failed_fold = result.oos_evaluations[2]
+        assert failed_fold.passed_gate_b is False
+        assert failed_fold.gate_b_failures == ["CAGR -1.0% is not profitable"]
 
     def test_fails_when_one_oos_fold_breaches_drawdown_cap(self) -> None:
         oos = [_passing_metrics() for _ in range(4)]
@@ -724,12 +729,21 @@ class TestEveryOosFoldProfitable:
         result = self._validate(oos)
         assert result.validator_passed is False
         assert result.validation_failures == ["OOS fold 5/5: Max DD 12.0% > cap 10%"]
+        failed_fold = result.oos_evaluations[-1]
+        assert failed_fold.passed_gate_b is False
+        assert failed_fold.gate_b_failures == ["Max DD 12.0% > cap 10%"]
 
     def test_fold_with_missing_metrics_fails(self) -> None:
         oos = [_passing_metrics() for _ in range(4)] + [{}]
         result = self._validate(oos)
         assert result.validator_passed is False
         assert any("OOS fold 5/5" in f for f in result.validation_failures)
+        failed_fold = result.oos_evaluations[-1]
+        assert failed_fold.passed_gate_b is False
+        assert failed_fold.gate_b_failures == [
+            "CAGR -100.0% is not profitable",
+            "Max DD 100.0% > cap 10%",
+        ]
 
     def test_per_fold_sharpe_and_hit_rate_do_not_block(self) -> None:
         # One short fold is too noisy to judge on Sharpe or hit rate: a
@@ -739,12 +753,25 @@ class TestEveryOosFoldProfitable:
         result = self._validate(oos)
         assert result.validator_passed is True
         assert result.validation_failures == []
+        assert result.oos_evaluations[-1].passed_gate_b is True
+        assert result.oos_evaluations[-1].gate_b_failures == []
 
     def test_fold_drawdown_cap_honours_override(self) -> None:
         oos = [_passing_metrics() for _ in range(4)]
         oos.append({**_passing_metrics(), "max_drawdown": -0.12})
         result = self._validate(oos, gate_b_overrides={"max_drawdown": 0.15})
         assert result.validator_passed is True
+        assert result.oos_evaluations[-1].passed_gate_b is True
+        assert result.oos_evaluations[-1].gate_b_failures == []
+
+    def test_fold_drawdown_reason_displays_sub_percent_breach(self) -> None:
+        oos = [{**_passing_metrics(), "max_drawdown": -0.005} for _ in range(4)]
+        oos.append({**_passing_metrics(), "max_drawdown": -0.0086})
+        result = self._validate(oos, gate_b_overrides={"max_drawdown": 0.00666})
+        assert result.oos_evaluations[-1].gate_b_failures == [
+            "Max DD 0.86% > cap 0.67%"
+        ]
+        assert result.validation_failures == ["OOS fold 5/5: Max DD 0.86% > cap 0.67%"]
 
 
 # ─────────────────────────────────────────────────────────────────────────

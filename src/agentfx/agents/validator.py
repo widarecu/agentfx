@@ -58,7 +58,11 @@ from agentfx.api.workers.market_calendar import market_closure_at
 from agentfx.core.deflated_sharpe import SharpeSample, deflated_sharpe
 from agentfx.core.dsl import StrategySpec
 from agentfx.core.dsl.perturb import PERTURBATION, ParameterVariant, perturbed_variants
-from agentfx.core.gates import GATE_B_THRESHOLDS, evaluate_gate_b
+from agentfx.core.gates import (
+    GATE_B_THRESHOLDS,
+    evaluate_gate_b,
+    format_drawdown_breach,
+)
 from agentfx.core.metrics import daily_equity_from_trade_ledger
 from agentfx.core.regime import RegimeTag
 from agentfx.core.validation import (
@@ -389,28 +393,41 @@ def _aggregate_oos_metrics(
     return aggregate
 
 
-def _oos_fold_floor_failures(
-    oos_folds: list[FoldEvaluation],
-    overrides: dict[str, float] | None = None,
+def _fold_floor_failures(
+    metrics: dict[str, Any],
+    overrides: dict[str, float] | None,
 ) -> list[str]:
-    """Failures for OOS folds that lose money or breach the drawdown cap.
+    """Failures for one OOS fold that loses money or breaches the drawdown cap.
 
     CAGR is net of spread, slippage and swap, so ``cagr > 0`` means the
     fold made money after costs. A missing metric fails, as in Gate B.
     """
-    cap = {**GATE_B_THRESHOLDS, **(overrides or {})}["max_drawdown"]
+    cap = (overrides or {}).get("max_drawdown", GATE_B_THRESHOLDS["max_drawdown"])
     failures: list[str] = []
-    for n, fe in enumerate(oos_folds, start=1):
-        label = f"OOS fold {n}/{len(oos_folds)}"
-        cagr = _as_float(fe.metrics.get("cagr"), default=-1.0)
-        if cagr <= 0:
-            failures.append(f"{label}: CAGR {cagr * 100:+.1f}% is not profitable")
-        max_dd = abs(_as_float(fe.metrics.get("max_drawdown"), default=1.0))
-        if max_dd > cap:
-            failures.append(
-                f"{label}: Max DD {max_dd * 100:.1f}% > cap {cap * 100:.0f}%"
-            )
+    cagr = _as_float(metrics.get("cagr"), default=-1.0)
+    if cagr <= 0:
+        failures.append(f"CAGR {cagr * 100:+.1f}% is not profitable")
+    max_dd = abs(_as_float(metrics.get("max_drawdown"), default=1.0))
+    if max_dd > cap:
+        failures.append(format_drawdown_breach(max_dd, cap))
     return failures
+
+
+def _label_oos_fold_failures(failures_by_fold: list[list[str]]) -> list[str]:
+    return [
+        f"OOS fold {n}/{len(failures_by_fold)}: {failure}"
+        for n, failures in enumerate(failures_by_fold, start=1)
+        for failure in failures
+    ]
+
+
+def _oos_fold_floor_failures(
+    oos_folds: list[FoldEvaluation],
+    overrides: dict[str, float] | None = None,
+) -> list[str]:
+    return _label_oos_fold_failures(
+        [_fold_floor_failures(fe.metrics, overrides) for fe in oos_folds]
+    )
 
 
 def _as_float(value: Any, *, default: float) -> float:
@@ -587,7 +604,11 @@ class ValidatorAgent(BaseAgent):
                 **backtest_kwargs,
             )
             metrics = result.get("metrics", {}) if isinstance(result, dict) else {}
-            passed, failures = evaluate_gate_b(metrics, overrides=gate_b_overrides)
+            if fold.is_oos:
+                failures = _fold_floor_failures(metrics, gate_b_overrides)
+                passed = not failures
+            else:
+                passed, failures = evaluate_gate_b(metrics, overrides=gate_b_overrides)
             tag = fold_regimes.get(fold.index) if fold_regimes else None
             fold_evaluations.append(
                 FoldEvaluation(
@@ -605,7 +626,9 @@ class ValidatorAgent(BaseAgent):
         agg_passed, agg_failures = evaluate_gate_b(
             aggregate, overrides=gate_b_overrides
         )
-        fold_failures = _oos_fold_floor_failures(oos_folds, gate_b_overrides)
+        fold_failures = _label_oos_fold_failures(
+            [fe.gate_b_failures for fe in oos_folds]
+        )
 
         dsr_sample = None
         if collect_dsr_sample:
