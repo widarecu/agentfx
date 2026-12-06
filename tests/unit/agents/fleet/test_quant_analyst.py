@@ -10,7 +10,7 @@ Tests focus on:
 from __future__ import annotations
 
 import re
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -76,12 +76,13 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
     from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
 
     entered = datetime(2026, 11, 20, tzinfo=UTC)
+    exited = datetime(2026, 11, 21, tzinfo=UTC)
     validated = datetime(2026, 11, 19, tzinfo=UTC)
     db = MagicMock()
     run = Run(id="r1", strategy_genome_id="genome_1")
     genome = StrategyGenome(id="genome_1")
     db.get.side_effect = lambda model, _id: {Run: run, StrategyGenome: genome}[model]
-    trade = Trade(id="trade_1", entry_timestamp=entered)
+    trade = Trade(id="trade_1", entry_timestamp=entered, exit_timestamp=exited)
     fold = ValidationFold(genome_id="genome_1", created_at=validated)
     queries = {
         model: MagicMock() for model in (Trade, PaperEquitySnapshot, ValidationFold)
@@ -101,8 +102,58 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence():
 
     assert snapshot["trades_recent"][0]["id"] == "trade_1"
     assert snapshot["trades_recent"][0]["entry_time"] == entered.isoformat()
+    assert snapshot["trades_recent"][0]["exit_evidence_id"] == "trade_exit_trade_1"
+    assert snapshot["trades_recent"][0]["exit_time"] == exited.isoformat()
     assert snapshot["genome"]["id"] == "genome_1"
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
+
+
+def test_trade_free_run_cites_when_silence_threshold_was_crossed():
+    from agentfx.api.models.run import Run, RunStatus, Trade
+    from agentfx.integrations.linear_client import FilingResult
+
+    run = Run(
+        id="run_1",
+        parameters={"granularity": "M30"},
+        status=RunStatus.RUNNING,
+        created_at=datetime(2026, 11, 27, tzinfo=UTC),
+    )
+    db = MagicMock()
+    db.get.return_value = run
+    query = db.query.return_value.filter.return_value
+    query.order_by.return_value.limit.return_value.all.return_value = []
+    query.filter.return_value.count.return_value = 0
+    deadline = datetime(2026, 11, 28, tzinfo=UTC)
+    assert qa._run_has_meaningful_activity(db, run=run, now=deadline)
+    before = qa._snapshot_run(db, run_id=run.id, now=deadline - timedelta(seconds=1))
+    assert before["run_silence"] is None
+    first = qa._snapshot_run(db, run_id=run.id, now=deadline)
+    later = qa._snapshot_run(db, run_id=run.id, now=deadline + timedelta(days=2))
+    assert first["run_silence"] == later["run_silence"]
+    assert first["run_silence"]["observed_at"] == deadline.isoformat()
+
+    evidence_id = first["run_silence"]["id"]
+    report = qa.QADivergenceReport(
+        work_orders=[
+            qa.QAWorkOrder(title="Check zero trades", evidence_ids=[evidence_id])
+        ]
+    )
+    with patch(
+        "agentfx.integrations.linear_client.file_finding",
+        return_value=FilingResult(filed=False),
+    ) as file:
+        qa._file_work_orders_to_linear(
+            report=report, run_id=run.id, today=deadline.date(), snapshot=later
+        )
+    assert file.call_args.args[0].evidence_items == (
+        qa.FindingEvidence(evidence_id, deadline.isoformat()),
+    )
+
+    query.order_by.return_value.limit.return_value.all.side_effect = [
+        [Trade(id="open_trade", entry_timestamp=deadline)],
+        [],
+    ]
+    assert qa._snapshot_run(db, run_id=run.id, now=deadline)["run_silence"] is None
 
 
 class TestTechHealthKeys:
@@ -289,6 +340,48 @@ class TestTechHealthPoolFlags:
         assert anomalies[1].occurrences == 4
         assert "IN_USE past lease" in anomalies[0].headline
 
+    def test_pool_incident_citations_use_event_time_not_scan_time(self):
+        from agentfx.agents.fleet.account_pool import PoolHealthFlag
+        from agentfx.integrations.linear_client import FilingResult
+
+        expired_at = datetime(2026, 11, 25, tzinfo=UTC)
+        flag = PoolHealthFlag(
+            kind="in_use_past_lease",
+            headline="Account past lease",
+            events={"stored_incident": expired_at},
+        )
+        with (
+            patch(
+                "agentfx.agents.fleet.account_pool.pool_health_flags",
+                return_value=[flag],
+            ),
+            patch(
+                "agentfx.integrations.linear_client.file_finding",
+                return_value=FilingResult(filed=True),
+            ) as file,
+        ):
+            for day in (27, 28):
+                anomalies = qa._pool_health_anomalies(
+                    MagicMock(), now=datetime(2026, 11, day, tzinfo=UTC)
+                )
+                result = qa._file_tech_anomalies_to_linear(
+                    report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+                )
+                assert result[0].evidence_items == file.call_args.args[0].evidence_items
+            old, repeat = [call.args[0].evidence_items for call in file.call_args_list]
+            assert old == repeat
+            assert old[0].observed_at == expired_at.isoformat()
+            flag.events = {"second_stored_incident": datetime(2026, 11, 29, tzinfo=UTC)}
+            anomalies = qa._pool_health_anomalies(
+                MagicMock(), now=datetime(2026, 11, 30, tzinfo=UTC)
+            )
+            qa._file_tech_anomalies_to_linear(
+                report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+            )
+            fresh = file.call_args.args[0].evidence_items
+            assert fresh[0].id != old[0].id
+            assert fresh[0].observed_at == "2026-11-29T00:00:00+00:00"
+
     def test_pool_anomaly_check_never_raises(self):
         with patch(
             "agentfx.agents.fleet.account_pool.pool_health_flags",
@@ -416,7 +509,7 @@ class TestMeaningfulActivity:
         run.id = run_id
         run.status = status if isinstance(status, RunStatus) else RunStatus(status)
         run.created_at = created_at
-        run.granularity = granularity
+        run.parameters = {"granularity": granularity}
         run.stop_reason = stop_reason
         return run
 

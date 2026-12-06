@@ -57,6 +57,13 @@ class FindingEvidence:
     observed_at: str | None
 
 
+@dataclass(frozen=True)
+class LegacyTradeCitation:
+    run_id: str
+    entry_minute: str
+    exit_minute: str | None = None
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Public shapes
 # ─────────────────────────────────────────────────────────────────────
@@ -79,7 +86,7 @@ class FindingSpec:
     extra_labels: list[str] = field(default_factory=list)  # e.g. "Found in: Staging"
     evidence: str | None = None
     evidence_items: tuple[FindingEvidence, ...] = ()
-    legacy_trade_citations: dict[str, tuple[str, str]] = field(default_factory=dict)
+    legacy_trade_citations: dict[str, LegacyTradeCitation] = field(default_factory=dict)
 
 
 @dataclass
@@ -601,13 +608,24 @@ def _cited_evidence_ids(spec: FindingSpec, history: list[str]) -> set[str]:
     for body in history:
         tokens = set(_EVIDENCE_ID.findall(body))
         cited.update(tokens)
+        if spec.source_label == "PE agent" and spec.evidence:
+            note = " ".join(spec.evidence.split())
+            if any(
+                " ".join(paragraph.split()) == note for paragraph in body.split("\n\n")
+            ):
+                cited.update(item.id for item in spec.evidence_items)
         # Older QA tickets cited a run and an entry→exit time range, not a trade ID.
-        for trade_id, (run_id, entry_minute) in spec.legacy_trade_citations.items():
-            if run_id in tokens and re.search(
-                rf"(?<![\w]){re.escape(entry_minute)}(?::00)?Z?\s*(?:→|–|-)\s*\d{{2}}:\d{{2}}",
+        for evidence_id, citation in spec.legacy_trade_citations.items():
+            exit_pattern = (
+                re.escape(citation.exit_minute)
+                if citation.exit_minute
+                else r"\d{2}:\d{2}"
+            )
+            if citation.run_id in tokens and re.search(
+                rf"(?<![\w]){re.escape(citation.entry_minute)}(?::00)?Z?\s*(?:→|–|-)\s*{exit_pattern}(?!\d)",
                 body,
             ):
-                cited.add(trade_id)
+                cited.add(evidence_id)
     return cited
 
 
@@ -989,6 +1007,15 @@ def parse_followup_findings(
             continue
         fp = item.get("fingerprint") or f"pe-followup:{_followup_slug(title)}"
         details = item.get("details") or title
+        evidence_items = (
+            (
+                FindingEvidence(
+                    f"pe_note_{_stable_linear_id(' '.join(details.split()))}", None
+                ),
+            )
+            if item.get("details")
+            else ()
+        )
         body_parts = [details]
         if source_issue:
             body_parts.append(f"\nDiscovered during PE session on {source_issue}.")
@@ -1001,6 +1028,8 @@ def parse_followup_findings(
                 type_label=item.get("type") or "Improvement",
                 area_label=item.get("area") or "Agent fleet",
                 risk_label=item.get("risk") or "Normal",
+                evidence=details if evidence_items else None,
+                evidence_items=evidence_items,
             )
         )
     return specs

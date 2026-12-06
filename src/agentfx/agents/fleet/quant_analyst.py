@@ -39,7 +39,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet.llm import (
@@ -54,7 +54,7 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
-from agentfx.integrations.linear_client import FindingEvidence
+from agentfx.integrations.linear_client import FindingEvidence, LegacyTradeCitation
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +215,7 @@ class QAWorkOrder(_AllRequiredModel):
     )
     evidence_ids: list[str] = Field(
         default_factory=list,
-        description="Exact IDs of supporting trades or the genome from the snapshot.",
+        description="Exact trade entry, trade exit, genome or run-silence IDs from the snapshot.",
     )
     proposed_fix: str = Field(
         default="",
@@ -339,6 +339,25 @@ def _already_reported(db: Session, *, run_id: str, today: date) -> bool:
     return exists is not None
 
 
+def _run_granularity(run: Any) -> str | None:
+    parameters = getattr(run, "parameters", None)
+    if not isinstance(parameters, dict):
+        return None
+    granularity = parameters.get("granularity") or parameters.get("timeframe")
+    return granularity if isinstance(granularity, str) else None
+
+
+def _silence_deadline(
+    created_at: datetime | None, granularity: str | None
+) -> datetime | None:
+    if created_at is None:
+        return None
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    hours = _SILENCE_HOURS_BY_GRANULARITY.get(granularity or "", _DEFAULT_SILENCE_HOURS)
+    return created_at.astimezone(UTC) + timedelta(hours=hours)
+
+
 def _run_has_meaningful_activity(
     db: Session, *, run: Any, now: datetime | None = None
 ) -> bool:
@@ -372,20 +391,10 @@ def _run_has_meaningful_activity(
     # wasn't; if it was, we returned True; if it wasn't, we
     # shouldn't synthesise activity from silence).
     if closed_count == 0 and run.status == RunStatus.RUNNING:
-        now = now or datetime.now(UTC)
-        created_at = getattr(run, "created_at", None)
-        if created_at is None:
-            return False
-        # Normalise to UTC for the comparison — DB rows may come
-        # back as timezone-naive depending on dialect.
-        if created_at.tzinfo is None:
-            created_at = created_at.replace(tzinfo=UTC)
-        elapsed_hours = (now - created_at).total_seconds() / 3600.0
-        silence_hours = _SILENCE_HOURS_BY_GRANULARITY.get(
-            getattr(run, "granularity", ""), _DEFAULT_SILENCE_HOURS
+        deadline = _silence_deadline(
+            getattr(run, "created_at", None), _run_granularity(run)
         )
-        if elapsed_hours >= silence_hours:
-            return True
+        return deadline is not None and (now or datetime.now(UTC)) >= deadline
 
     return False
 
@@ -395,7 +404,9 @@ def _run_has_meaningful_activity(
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
+def _snapshot_run(
+    db: Session, *, run_id: str, now: datetime | None = None
+) -> dict[str, Any]:
     """Pull the data the LLM needs to reason about a paper run.
 
     Reads trades (last 30), equity series (last 50 points), and
@@ -404,7 +415,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
     paper run doesn't blow the prompt.
     """
     from agentfx.api.models.evolution import StrategyGenome, ValidationFold
-    from agentfx.api.models.run import PaperEquitySnapshot, Run, Trade
+    from agentfx.api.models.run import PaperEquitySnapshot, Run, RunStatus, Trade
 
     run = db.get(Run, run_id)
     if run is None:
@@ -421,6 +432,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         {
             "id": t.id,
             "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
+            "exit_evidence_id": f"trade_exit_{t.id}" if t.exit_timestamp else None,
             "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
             "side": getattr(t, "side", None),
             "entry_price": float(t.entry_price) if t.entry_price is not None else None,
@@ -502,18 +514,31 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         created_at_aware = created_at.replace(tzinfo=UTC)
     else:
         created_at_aware = created_at
+    now = now or datetime.now(UTC)
     run_age_hours = (
-        (datetime.now(UTC) - created_at_aware).total_seconds() / 3600.0
+        (now - created_at_aware).total_seconds() / 3600.0
         if created_at_aware is not None
         else None
     )
+    silence = None
+    granularity = _run_granularity(run)
+    deadline = _silence_deadline(created_at_aware, granularity)
+    if (
+        run.status == RunStatus.RUNNING
+        and not trade_payload
+        and closed_trades_count == 0
+        and deadline is not None
+        and now >= deadline
+    ):
+        key = hashlib.sha256(run_id.encode()).hexdigest()
+        silence = {"id": f"run_silence_{key}", "observed_at": deadline.isoformat()}
 
     return {
         "run_id": run_id,
         "run_status": run.status.value if run.status else None,
         "run_name": getattr(run, "name", None),
         "pair": getattr(run, "pair", None),
-        "granularity": getattr(run, "granularity", None),
+        "granularity": granularity,
         "created_at": created_at_aware.isoformat() if created_at_aware else None,
         "run_age_hours": round(run_age_hours, 1) if run_age_hours is not None else None,
         "stop_reason": getattr(run, "stop_reason", None),
@@ -526,6 +551,7 @@ def _snapshot_run(db: Session, *, run_id: str) -> dict[str, Any]:
         "pnl": float(run.pnl) if run.pnl is not None else None,
         "closed_trades_count": closed_trades_count,
         "trades_recent": trade_payload,
+        "run_silence": silence,
         "equity_recent": equity_payload,
         "genome": genome_payload,
         "validation_folds": folds_payload,
@@ -590,9 +616,11 @@ proposed fix in separate fields. Give High, Medium or Low confidence
 and a done_when checklist of observable results that verify the fix.
 Keep the spec field for the report and cite the specific trades or
 measurements there as usual.
-For every work order, set evidence_ids to the exact IDs of the supporting
-trades or the genome in the snapshot. Cite only evidence for the specific
-observation, not all trades in the run.
+For every work order, set evidence_ids to the exact supporting IDs from
+the snapshot: use a trade's id for its entry and its exit_evidence_id for
+its exit, realised P/L, or stop/target outcome; use the genome id for
+validation findings; cite run_silence.id when a trade-free run has passed
+its silence threshold. Cite only evidence for the specific observation.
 Put any guessed repo path only in target_file; you cannot verify it.
 
 Style:
@@ -904,8 +932,8 @@ def _cited_evidence(
 
 def _legacy_trade_citations(
     run_id: str, trades: Sequence[dict[str, Any]]
-) -> dict[str, tuple[str, str]]:
-    minutes = {}
+) -> dict[str, LegacyTradeCitation]:
+    entries: dict[str, datetime] = {}
     for trade in trades:
         if trade.get("id") and trade.get("entry_time"):
             try:
@@ -913,13 +941,32 @@ def _legacy_trade_citations(
             except ValueError:
                 continue
             if entry.tzinfo is not None:
-                minutes[trade["id"]] = entry.astimezone(UTC).strftime("%Y-%m-%dT%H:%M")
-    counts = Counter(minutes.values())
-    return {
-        trade_id: (run_id, minute)
-        for trade_id, minute in minutes.items()
-        if counts[minute] == 1
-    }
+                entries[trade["id"]] = entry.astimezone(UTC)
+    counts = Counter(entry.strftime("%Y-%m-%dT%H:%M") for entry in entries.values())
+    citations = {}
+    for trade in trades:
+        trade_id = trade.get("id")
+        if trade_id not in entries:
+            continue
+        entry = entries[trade_id]
+        minute = entry.strftime("%Y-%m-%dT%H:%M")
+        if counts[minute] != 1:
+            continue
+        citations[trade_id] = LegacyTradeCitation(run_id, minute)
+        exit_id = trade.get("exit_evidence_id")
+        if not exit_id or not trade.get("exit_time"):
+            continue
+        try:
+            exit_at = datetime.fromisoformat(trade["exit_time"])
+        except ValueError:
+            continue
+        if exit_at.tzinfo is not None:
+            exit_at = exit_at.astimezone(UTC)
+            if entry.date() == exit_at.date():
+                citations[exit_id] = LegacyTradeCitation(
+                    run_id, minute, exit_at.strftime("%H:%M")
+                )
+    return citations
 
 
 def _file_work_orders_to_linear(
@@ -953,9 +1000,19 @@ def _file_work_orders_to_linear(
     evidence_index = {
         trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
     }
+    evidence_index.update(
+        {
+            trade["exit_evidence_id"]: trade["exit_time"]
+            for trade in trades
+            if trade.get("exit_evidence_id") and trade.get("exit_time")
+        }
+    )
     genome = snapshot.get("genome") or {}
     if genome.get("id"):
         evidence_index[genome["id"]] = genome.get("validation_time")
+    silence = snapshot.get("run_silence") or {}
+    if silence.get("id"):
+        evidence_index[silence["id"]] = silence.get("observed_at")
 
     results: list[FilingResult] = []
     for wo in report.work_orders:
@@ -1140,6 +1197,7 @@ class TechnicalAnomaly(_AllRequiredModel):
             "otherwise null."
         ),
     )
+    _observed_evidence: tuple[FindingEvidence, ...] = PrivateAttr(default=())
 
 
 class TechnicalHealthReport(_AllRequiredModel):
@@ -1361,8 +1419,9 @@ def _pool_health_anomalies(db: Session, *, now: datetime) -> list[TechnicalAnoma
     except Exception:
         logger.exception("qa_agent: OANDA pool-health check failed")
         return []
-    return [
-        TechnicalAnomaly(
+    anomalies = []
+    for f in flags:
+        anomaly = TechnicalAnomaly(
             category="oanda_pool",
             severity="degraded",
             headline=f.headline,
@@ -1382,8 +1441,15 @@ def _pool_health_anomalies(db: Session, *, now: datetime) -> list[TechnicalAnoma
                 else "investigate why accounts are not returning to FREE"
             ),
         )
-        for f in flags
-    ]
+        anomaly._observed_evidence = tuple(
+            FindingEvidence(
+                id="pool_" + hashlib.sha256(f"{f.kind}:{key}".encode()).hexdigest(),
+                observed_at=occurred.isoformat() if occurred else None,
+            )
+            for key, occurred in f.events.items()
+        )
+        anomalies.append(anomaly)
+    return anomalies
 
 
 def _is_benign_anomaly(anomaly: TechnicalAnomaly) -> bool:
@@ -1573,7 +1639,11 @@ def _file_tech_anomalies_to_linear(
         if record.get("id")
     }
     citations = [
-        _cited_evidence(anomaly.evidence_ids, evidence_index) for anomaly in anomalies
+        (
+            *anomaly._observed_evidence,
+            *_cited_evidence(anomaly.evidence_ids, evidence_index),
+        )
+        for anomaly in anomalies
     ]
 
     # Partition benign anomalies and group non-benign symptoms under their root.
