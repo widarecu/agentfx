@@ -37,7 +37,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from sqlalchemy.orm import Session
@@ -54,6 +54,14 @@ from agentfx.agents.fleet.memory import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
+from agentfx.api.models.run import RunStatus
+from agentfx.api.services.evidence import (
+    EvidenceQueries,
+    ExitReason,
+    InvalidEvidenceQuery,
+    TradeEvidence,
+    run_granularity,
+)
 from agentfx.integrations.linear_client import FindingEvidence, LegacyTradeCitation
 
 logger = logging.getLogger(__name__)
@@ -230,6 +238,12 @@ class QAWorkOrder(_AllRequiredModel):
     )
 
 
+class QAEvidenceQuestion(_AllRequiredModel):
+    kind: Literal["trades", "orders", "equity", "runner_decisions", "agent_decisions"]
+    exit_reason: ExitReason | None = None
+    next_page: bool = False
+
+
 class QADivergenceReport(_AllRequiredModel):
     """Structured divergence report."""
 
@@ -261,6 +275,7 @@ class QADivergenceReport(_AllRequiredModel):
             "Never pad — each must trace to a specific observation."
         ),
     )
+    evidence_question: QAEvidenceQuestion | None = None
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -339,14 +354,6 @@ def _already_reported(db: Session, *, run_id: str, today: date) -> bool:
     return exists is not None
 
 
-def _run_granularity(run: Any) -> str | None:
-    parameters = getattr(run, "parameters", None)
-    if not isinstance(parameters, dict):
-        return None
-    granularity = parameters.get("granularity") or parameters.get("timeframe")
-    return granularity if isinstance(granularity, str) else None
-
-
 def _silence_deadline(
     created_at: datetime | None, granularity: str | None
 ) -> datetime | None:
@@ -392,7 +399,7 @@ def _run_has_meaningful_activity(
     # shouldn't synthesise activity from silence).
     if closed_count == 0 and run.status == RunStatus.RUNNING:
         deadline = _silence_deadline(
-            getattr(run, "created_at", None), _run_granularity(run)
+            getattr(run, "created_at", None), run_granularity(run)
         )
         return deadline is not None and (now or datetime.now(UTC)) >= deadline
 
@@ -404,129 +411,47 @@ def _run_has_meaningful_activity(
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _qa_evidence(db: Session) -> EvidenceQueries:
+    return EvidenceQueries(db.get_bind(), agent="qa")
+
+
+def _iso(value: datetime | None) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _snapshot_trade(trade: TradeEvidence) -> dict[str, Any]:
+    return {
+        **trade.model_dump(mode="json"),
+        "id": trade.trade_id,
+        "entry_time": _iso(trade.entry_time),
+        "exit_time": _iso(trade.exit_time),
+        "exit_evidence_id": f"trade_exit_{trade.trade_id}" if trade.exit_time else None,
+    }
+
+
 def _snapshot_run(
     db: Session, *, run_id: str, now: datetime | None = None
 ) -> dict[str, Any]:
-    """Pull the data the LLM needs to reason about a paper run.
-
-    Reads trades (last 30), equity series (last 50 points), and
-    whatever we can cheaply learn about the deployed genome +
-    validation folds. Keeps the payload bounded so a long-running
-    paper run doesn't blow the prompt.
-    """
-    from agentfx.api.models.evolution import StrategyGenome, ValidationFold
-    from agentfx.api.models.run import PaperEquitySnapshot, Run, RunStatus, Trade
-
-    run = db.get(Run, run_id)
-    if run is None:
+    """Compose the bounded QA snapshot from the same evidence other agents read."""
+    evidence = _qa_evidence(db)
+    detail = evidence.run(run_id)
+    if not detail.items:
         return {"error": "run not found", "run_id": run_id}
 
-    trades = (
-        db.query(Trade)
-        .filter(Trade.run_id == run_id)
-        .order_by(Trade.entry_timestamp.desc())
-        .limit(30)
-        .all()
-    )
-    trade_payload = [
-        {
-            "id": t.id,
-            "entry_time": t.entry_timestamp.isoformat() if t.entry_timestamp else None,
-            "exit_evidence_id": f"trade_exit_{t.id}" if t.exit_timestamp else None,
-            "exit_time": t.exit_timestamp.isoformat() if t.exit_timestamp else None,
-            "side": getattr(t, "side", None),
-            "entry_price": float(t.entry_price) if t.entry_price is not None else None,
-            "exit_price": float(t.exit_price) if t.exit_price is not None else None,
-            "pnl": float(t.pnl) if t.pnl is not None else None,
-            "exit_reason": getattr(t, "exit_reason", None),
-        }
-        for t in trades
-    ]
-
-    equity = (
-        db.query(PaperEquitySnapshot)
-        .filter(PaperEquitySnapshot.run_id == run_id)
-        .order_by(PaperEquitySnapshot.timestamp.desc())
-        .limit(50)
-        .all()
-    )
-    equity_payload = [
-        {
-            "timestamp": e.timestamp.isoformat() if e.timestamp else None,
-            "balance": float(e.balance) if e.balance is not None else None,
-            "unrealized_pnl": (
-                float(e.unrealized_pnl) if e.unrealized_pnl is not None else None
-            ),
-        }
-        for e in equity
-    ]
-
-    genome_payload: dict[str, Any] = {}
-    folds_payload: list[dict[str, Any]] = []
-    genome_id = getattr(run, "strategy_genome_id", None)
-    if genome_id:
-        genome = db.get(StrategyGenome, genome_id)
-        if genome is not None:
-            genome_payload = {
-                "id": genome.id,
-                "fitness": (
-                    float(genome.fitness) if genome.fitness is not None else None
-                ),
-                "validator_passed": bool(getattr(genome, "validator_passed", False)),
-                "validation_failures": getattr(genome, "validation_failures", None),
-                "dsl": getattr(genome, "dsl_json", None),
-            }
-            folds = (
-                db.query(ValidationFold)
-                .filter(ValidationFold.genome_id == genome_id)
-                .all()
-            )
-            validation_time = max(
-                (f.created_at for f in folds if f.created_at is not None),
-                default=None,
-            )
-            genome_payload["validation_time"] = (
-                validation_time.isoformat() if validation_time else None
-            )
-            folds_payload = [
-                {
-                    "fold_index": getattr(f, "fold_index", None),
-                    "is_oos": bool(getattr(f, "is_oos", False)),
-                    "sharpe": float(f.sharpe) if f.sharpe is not None else None,
-                    "max_drawdown": (
-                        float(f.max_drawdown) if f.max_drawdown is not None else None
-                    ),
-                    "hit_rate": float(f.hit_rate) if f.hit_rate is not None else None,
-                    "n_trades": getattr(f, "n_trades", None),
-                    "passed_gate_b": bool(getattr(f, "passed_gate_b", False)),
-                }
-                for f in folds
-            ]
-
-    closed_trades_count = (
-        db.query(Trade)
-        .filter(Trade.run_id == run_id)
-        .filter(Trade.exit_timestamp.isnot(None))
-        .count()
-    )
-    created_at = getattr(run, "created_at", None)
-    if created_at is not None and created_at.tzinfo is None:
-        created_at_aware = created_at.replace(tzinfo=UTC)
-    else:
-        created_at_aware = created_at
+    [run] = detail.items
+    trades = evidence.trades(run_id, limit=30)
+    equity = evidence.equity(run_id)
+    strategy = run.strategy
     now = now or datetime.now(UTC)
     run_age_hours = (
-        (now - created_at_aware).total_seconds() / 3600.0
-        if created_at_aware is not None
-        else None
+        (now - run.created_at).total_seconds() / 3600 if run.created_at else None
     )
+    deadline = _silence_deadline(run.created_at, run.granularity)
     silence = None
-    granularity = _run_granularity(run)
-    deadline = _silence_deadline(created_at_aware, granularity)
     if (
         run.status == RunStatus.RUNNING
-        and not trade_payload
-        and closed_trades_count == 0
+        and run.trade_count == 0
+        and not trades.items
         and deadline is not None
         and now >= deadline
     ):
@@ -536,25 +461,31 @@ def _snapshot_run(
     return {
         "run_id": run_id,
         "run_status": run.status.value if run.status else None,
-        "run_name": getattr(run, "name", None),
-        "pair": getattr(run, "pair", None),
-        "granularity": granularity,
-        "created_at": created_at_aware.isoformat() if created_at_aware else None,
+        "run_name": run.name,
+        "pair": run.pair,
+        "granularity": run.granularity,
+        "created_at": _iso(run.created_at),
         "run_age_hours": round(run_age_hours, 1) if run_age_hours is not None else None,
-        "stop_reason": getattr(run, "stop_reason", None),
-        "initial_balance": (
-            float(run.initial_balance) if run.initial_balance is not None else None
-        ),
-        "current_balance": (
-            float(run.current_balance) if run.current_balance is not None else None
-        ),
-        "pnl": float(run.pnl) if run.pnl is not None else None,
-        "closed_trades_count": closed_trades_count,
-        "trades_recent": trade_payload,
+        "stop_reason": run.stop_reason,
+        "initial_balance": run.initial_balance,
+        "current_balance": run.current_balance,
+        "pnl": run.pnl,
+        "closed_trades_count": run.closed_trades_count,
+        "trades_recent": [_snapshot_trade(trade) for trade in trades.items],
         "run_silence": silence,
-        "equity_recent": equity_payload,
-        "genome": genome_payload,
-        "validation_folds": folds_payload,
+        "equity_recent": [item.model_dump(mode="json") for item in equity.items],
+        "genome": {
+            "id": strategy.genome_id,
+            "fitness": strategy.fitness,
+            "validator_passed": strategy.validator_passed,
+            "validation_time": _iso(strategy.validation_time),
+        }
+        if strategy.genome_id
+        else {},
+        "deployed_strategy": strategy.model_dump(mode="json"),
+        "validation_folds": [
+            fold.model_dump(mode="json") for fold in run.validation_folds
+        ],
     }
 
 
@@ -601,6 +532,14 @@ Zero-trade silence IS a divergence:
 Output must be a QADivergenceReport. Headline + 2-5 sentence
 summary + classifications list + work_orders list.
 
+If the snapshot is not enough, request more evidence by setting evidence_question
+to one of trades, orders, equity, runner_decisions or agent_decisions for this run.
+For example, request trades with exit_reason "stop" to review stop exits; do not
+infer a fault from the distance alone. Set next_page only to continue the previous
+question when its answer includes a next_cursor. After at most two pages, report
+with evidence_question null and say what remains uncertain. If you don't need
+more evidence, set evidence_question null.
+
 Each work_order MUST set `category` to the divergence category
 it addresses — matching one of your classifications. This drives
 dedupe: the SAME conceptual bug reported on a later run must
@@ -620,7 +559,8 @@ For every work order, set evidence_ids to the exact supporting IDs from
 the snapshot: use a trade's id for its entry and its exit_evidence_id for
 its exit, realised P/L, or stop/target outcome; use the genome id for
 validation findings; cite run_silence.id when a trade-free run has passed
-its silence threshold. Cite only evidence for the specific observation.
+its silence threshold. Cite log evidence IDs when they support stop attribution.
+Cite only evidence for the specific observation.
 Put any guessed repo path only in target_file; you cannot verify it.
 
 Style:
@@ -670,6 +610,67 @@ def _call_sonnet(snapshot: dict[str, Any]) -> LLMCallResult:
         schema=QADivergenceReport,
         max_tokens=32768,
     )
+
+
+def _call_with_evidence(
+    db: Session, *, run_id: str, snapshot: dict[str, Any]
+) -> LLMCallResult:
+    result = _call_sonnet(snapshot)
+    last_key = None
+    next_cursor = None
+    for _ in range(2):
+        question = getattr(result.output, "evidence_question", None)
+        if question is None:
+            return result
+        key = (question.kind, question.exit_reason)
+        if (
+            (question.exit_reason is not None and question.kind != "trades")
+            or (question.next_page and (key != last_key or next_cursor is None))
+            or (not question.next_page and key == last_key)
+        ):
+            return replace(
+                result, output=None, skipped_reason="invalid_evidence_question"
+            )
+        cursor = next_cursor if question.next_page else None
+        evidence = _qa_evidence(db)
+        try:
+            match question.kind:
+                case "trades":
+                    answer = evidence.trades(
+                        run_id, exit_reason=question.exit_reason, cursor=cursor
+                    )
+                case "orders":
+                    answer = evidence.orders(run_id, cursor=cursor)
+                case "equity":
+                    answer = evidence.equity(run_id, cursor=cursor)
+                case _:
+                    source = (
+                        "runner" if question.kind == "runner_decisions" else "agents"
+                    )
+                    answer = evidence.decisions(run_id, source=source, cursor=cursor)
+        except InvalidEvidenceQuery:
+            return replace(
+                result, output=None, skipped_reason="invalid_evidence_question"
+            )
+
+        payload = answer.model_dump(mode="json")
+        if question.kind == "trades":
+            payload["items"] = [_snapshot_trade(trade) for trade in answer.items]
+        snapshot.setdefault("evidence_follow_ups", []).append(
+            {"question": question.model_dump(mode="json"), **payload}
+        )
+        last_key, next_cursor = key, answer.next_cursor
+        follow_up = _call_sonnet(snapshot)
+        result = replace(
+            follow_up,
+            input_tokens=result.input_tokens + follow_up.input_tokens,
+            output_tokens=result.output_tokens + follow_up.output_tokens,
+            cache_read_tokens=result.cache_read_tokens + follow_up.cache_read_tokens,
+            usd_cost=result.usd_cost + follow_up.usd_cost,
+        )
+    if getattr(result.output, "evidence_question", None) is not None:
+        return replace(result, output=None, skipped_reason="evidence_question_limit")
+    return result
 
 
 def _deterministic_fallback(
@@ -735,7 +736,7 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
     """Build + file + persist + email a QA report for one paper run."""
     snapshot = _snapshot_run(db, run_id=run_id)
 
-    llm = _call_sonnet(snapshot)
+    llm = _call_with_evidence(db, run_id=run_id, snapshot=snapshot)
     if llm.output is None:
         logger.info(
             "qa_agent: LLM skipped (%s) run=%s; using fallback",
@@ -745,8 +746,10 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
         report = _deterministic_fallback(snapshot, run_id)
         model_used = None
         reasoning = f"deterministic fallback — llm {llm.skipped_reason}"
-        usd = 0.0
-        input_tokens = output_tokens = cache_read = 0
+        usd = llm.usd_cost
+        input_tokens = llm.input_tokens
+        output_tokens = llm.output_tokens
+        cache_read = llm.cache_read_tokens
     else:
         report = llm.output
         model_used = llm.model
@@ -779,7 +782,7 @@ def _write_divergence_report(*, db: Session, run_id: str, today: date) -> None:
             decision_key=_report_key_for(run_id, today),
             inputs={"snapshot_keys": list(snapshot.keys()), "run_id": run_id},
             outputs={
-                "report": report.model_dump(),
+                "report": report.model_dump(exclude={"evidence_question"}),
                 "findings": _filing_decisions(filing_results),
             },
             reasoning=reasoning,
@@ -995,11 +998,27 @@ def _file_work_orders_to_linear(
         return [None for _ in report.work_orders]
 
     snapshot = snapshot or {}
-    trades = snapshot.get("trades_recent", ())
+    trades = list(snapshot.get("trades_recent", ()))
+    extra_ids = {}
+    for answer in snapshot.get("evidence_follow_ups", ()):
+        if answer["question"]["kind"] == "trades":
+            trades.extend(answer["items"])
+        else:
+            extra_ids.update(
+                (
+                    item.get("id", item.get("order_id")),
+                    item.get("timestamp", item.get("fill_time")),
+                )
+                for item in answer["items"]
+            )
+    trades = list({item["id"]: item for item in trades if item.get("id")}.values())
     legacy_citations = _legacy_trade_citations(run_id, trades)
-    evidence_index = {
+    evidence_index = extra_ids | {
         trade["id"]: trade.get("entry_time") for trade in trades if trade.get("id")
     }
+    for trade in trades:
+        for evidence_id in trade.get("evidence_ids", ()):
+            evidence_index.setdefault(evidence_id, None)
     evidence_index.update(
         {
             trade["exit_evidence_id"]: trade["exit_time"]

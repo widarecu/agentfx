@@ -829,9 +829,9 @@ class TestEvidenceGates:
         assert "**Recurrence of:** [AFX-115]" in description
         assert later.id in description
 
-    def test_trade_free_run_recurs_at_its_silence_deadline(self, linear):
+    def test_trade_free_run_recurs_at_its_silence_deadline(self, linear, evidence_db):
         from agentfx.agents.fleet import quant_analyst as qa
-        from agentfx.api.models.run import Run, RunStatus
+        from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 
         case = _issue(
             "AFX-115", "completed", "Done", completedAt="2026-11-27T00:00:00Z"
@@ -841,15 +841,15 @@ class TestEvidenceGates:
         deadline = datetime(2026, 11, 29, tzinfo=UTC)
         run = Run(
             id="silent_run",
+            pair="AUD_USD",
+            environment=RunEnvironment.PAPER,
             parameters={"granularity": "M30"},
             status=RunStatus.RUNNING,
             created_at=datetime(2026, 11, 28, tzinfo=UTC),
         )
-        db = MagicMock()
-        db.get.return_value = run
-        query = db.query.return_value.filter.return_value
-        query.order_by.return_value.limit.return_value.all.return_value = []
-        query.filter.return_value.count.return_value = 0
+        db = evidence_db
+        db.add(run)
+        db.commit()
         snapshot = qa._snapshot_run(db, run_id=run.id, now=deadline)
         evidence_id = snapshot["run_silence"]["id"]
         report = qa.QADivergenceReport(
