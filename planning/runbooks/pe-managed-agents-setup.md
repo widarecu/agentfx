@@ -12,6 +12,7 @@ The backend refers to the agent by ID (`AGENT_PE_WORKSPACE_AGENT_ID`, plus `..._
 - **model:** `claude-opus-5-5`, effort `high`, speed `standard`
 - **tools:** `agent_toolset_20260401` (permission `auto`), with `web_fetch` and `web_search` disabled
 - **MCP servers:** `linear` (`https://mcp.linear.app/mcp`) — **read-only** (AFX-183: disable all write tools or remove the connector; all Linear writes now go through the backend as AgentFX Platform Engineer; read tools may stay enabled so the agent can inspect related issues). `github` (`https://api.githubcopilot.com/mcp/`) with every tool enabled, permission `auto`. `railway` (`https://mcp.railway.com/`) is read-only: default disabled, with only these nine tools enabled (permission `always_allow`): `get-logs`, `list-deployments`, `get-status`, `get-deployment-diagnosis`, `environment-status`, `describe-service`, `list-services`, `list-projects`, `get-service-metrics`. To give the agent another Railway tool, enable it by name; never switch the default back on
+  - When adding an MCP server (a tool connection such as Linear, GitHub or Railway), make sure the [environment](#environment) has `allow_mcp_servers: true`. Otherwise every dispatch fails before the session starts. Use this switch instead of adding MCP hosts to `allowed_hosts`, which also makes those hosts reachable from the sandbox shell.
 - **multi-agent:** advisor, subagents and workflows all disabled
 - **skills:** none
 
@@ -94,6 +95,31 @@ HARD RULES:
    only through the deploy pipeline on `main`.
 ```
 
+## Environment
+
+Console settings for `agentfx-fleet-pe-env` as read from the Anthropic API on 2026-11-26:
+
+- **ID:** `env_01BVKoVFfAVdUcVjgq7SsgTs` (`AGENT_PE_WORKSPACE_ENVIRONMENT_ID`)
+- **Type:** `cloud`
+- **Networking:** `limited`
+  - `allow_package_managers`: `true`
+  - `allow_mcp_servers`: `true`
+  - `allowed_hosts`:
+    - `github.com`
+    - `api.github.com`
+    - `codeload.github.com`
+    - `objects.githubusercontent.com`
+    - `raw.githubusercontent.com`
+    - `uploads.github.com`
+    - `pypi.org`
+    - `files.pythonhosted.org`
+    - `files.anthropic.com`
+- **Installed apt packages:** `gh`, `make`
+
+## Backend selection
+
+On 2026-11-26, Wilson decided that staging would use Claude Managed Agents only for PE dispatches. Staging sets `AGENT_PE_BACKEND=managed_agents` and leaves `AGENT_PE_BACKEND_ROUTE` unset, so no ticket label overrides that backend. Devin is delegated to separately, not through the PE agent.
+
 ## Where the GitHub and Linear tokens come from (AFX-172)
 
 With `AGENT_PE_GITHUB_APP_CLIENT_ID` and `AGENT_PE_GITHUB_APP_PRIVATE_KEY` set on Railway, each dispatch does this, in order, immediately before `sessions.create`:
@@ -141,6 +167,8 @@ Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?h
 **Linear state movement on Agent Session activation (AFX-183).** Linear's GraphQL `agentSessionCreateOnIssue` and `agentActivityCreate` mutations do not themselves force a ticket state change, though Linear's Agent Interaction docs note that when a user delegates an issue to an agent, Linear moves the issue to the team's first "Started" state unless it is already started. Because the backend runs the shared claim (`transition_to_in_progress` / `afx.py start`) before starting work — and never asks the agent or connector to move states — the shared claim remains the single owner of ticket state.
 
 ## Change log
+
+**2026-11-26 (AFX-164), applied in the Console:** Wilson switched `allow_mcp_servers` from `false` to `true` at 12:05 UTC and confirmed dispatch worked. With the switch off, the environment blocked the configured MCP servers and session creation failed.
 
 **AFX-183 (one Linear agent session start to finish), for Wilson to apply in the Console after merge:**
 
