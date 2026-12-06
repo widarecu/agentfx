@@ -12,7 +12,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
+from anthropic import APIStatusError
 from pydantic import BaseModel
 
 from agentfx.agents.fleet import llm as fleet_llm
@@ -451,6 +453,40 @@ class TestStructuredCallWithBackoff:
         # Initial attempt + 3 retries = 4 calls; 3 sleeps between.
         assert client.messages.stream.call_count == 4
         assert slept == [0.01, 0.02, 0.03]
+
+    @pytest.mark.parametrize(
+        ("status_code", "retryable"),
+        [
+            (400, False),
+            (403, False),
+            (422, False),
+            (408, True),
+            (409, True),
+            (429, True),
+            (500, True),
+        ],
+    )
+    def test_api_status_controls_retries(self, status_code, retryable):
+        response = httpx.Response(
+            status_code, request=httpx.Request("POST", "https://example.test")
+        )
+        error = APIStatusError("API request failed", response=response, body=None)
+        client = MagicMock()
+        _wire_stream(client, exc=error)
+        slept: list[float] = []
+        with patch("time.sleep", side_effect=slept.append):
+            result = fleet_llm.structured_call_with_backoff(
+                model="claude-sonnet-5",
+                system="s",
+                user="u",
+                schema=_DummySchema,
+                client=client,
+            )
+        assert result.output is None
+        assert result.skipped_reason == "api_failure"
+        assert client.messages.stream.call_count == (4 if retryable else 1)
+        assert slept == ([30.0, 90.0, 270.0] if retryable else [])
+        assert result.retryable is retryable
 
     def test_extract_none_is_not_retried_by_default(self, monkeypatch):
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-fake")
