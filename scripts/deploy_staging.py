@@ -11,6 +11,7 @@ tag, the record of the last commit fully running on staging:
 * `guard`   — refuse to deploy a commit older than what staging already runs
   (the tag, and the SHA the live component reports), so a stale "Re-run
   failed jobs" or manual retry cannot regress staging.
+* `migration-heads` — require exactly one Alembic head in the target checkout.
 * `verify`  — backend `/health` and the frontend's `/source-sha.txt` must
   report the target SHA when the component was deployed, or a SHA with the
   same component source when it was not; the frontend URL must also serve.
@@ -21,7 +22,8 @@ tag, the record of the last commit fully running on staging:
 * `ticket-outcomes` — map the summary outcomes to the component outcomes
   `afx deploy-sync run` takes (AFX-122).
 
-Stdlib only, plus `git` and `gh` (`gh api`, authenticated by `GH_TOKEN`):
+Stdlib plus `git` and `gh` (`gh api`, authenticated by `GH_TOKEN`);
+only `migration-heads` also needs Alembic.
 
     python3 scripts/deploy_staging.py plan --sha <sha>
 """
@@ -646,6 +648,7 @@ def summarize(
     base_sha: str,
     previous_sha: str,
     stale_now: bool,
+    migration_check_result: str = "",
     backend_detail: str = "",
     frontend_detail: str = "",
     run_url: str = "",
@@ -654,6 +657,9 @@ def summarize(
     backend = (
         component_outcome(backend_planned, backend_result) if planned else "not-run"
     )
+    if migration_check_result == "failure":
+        backend = "failed"
+        backend_detail = "Migration head check failed before deploy; see the Plan job."
     frontend = (
         component_outcome(frontend_planned, frontend_result) if planned else "not-run"
     )
@@ -663,7 +669,12 @@ def summarize(
     tag_moved = record_result == "success" and recorded
     if stale_now or kind == "stale":
         outcome = "stale"
-    elif planned and verify == "passed" and record_result == "success":
+    elif (
+        planned
+        and migration_check_result != "failure"
+        and verify == "passed"
+        and record_result == "success"
+    ):
         outcome = "success"
     else:
         outcome = "failure"
@@ -765,6 +776,25 @@ def _append(path: str | None, text: str) -> None:
             fh.write(text)
 
 
+def check_migration_heads() -> int:
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    heads = sorted(ScriptDirectory.from_config(Config("alembic.ini")).get_heads())
+    if len(heads) == 1:
+        print(f"One migration head: {heads[0]}.")
+        return 0
+    if not heads:
+        print("::error::Not deploying: no migration heads. Exactly one is required.")
+    else:
+        count = "two" if len(heads) == 2 else str(len(heads))
+        print(
+            f"::error::Not deploying: {count} migration heads ({', '.join(heads)}). "
+            "Add a merge migration so there is exactly one head."
+        )
+    return 1
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -780,6 +810,8 @@ def main(
     p_plan = sub.add_parser("plan")
     p_plan.add_argument("--sha", required=True)
     p_plan.add_argument("--main-ref", default="origin/main")
+
+    sub.add_parser("migration-heads")
 
     p_guard = sub.add_parser("guard")
     p_guard.add_argument("--sha", required=True)
@@ -805,6 +837,7 @@ def main(
     p_sum = sub.add_parser("summary")
     p_sum.add_argument("--sha", default="")
     p_sum.add_argument("--plan-result", default="")
+    p_sum.add_argument("--migration-check-result", default="")
     p_sum.add_argument("--kind", default="")
     p_sum.add_argument("--base-sha", default="")
     p_sum.add_argument("--backend-planned", default="false")
@@ -825,6 +858,8 @@ def main(
         p_tick.add_argument(f"--{name}", default="")
 
     args = parser.parse_args(argv)
+    if args.command == "migration-heads":
+        return check_migration_heads()
     if args.command == "ticket-outcomes":
         result = ticket_outcomes(args.outcome, args.backend, args.frontend, args.verify)
         write_outputs(result)
@@ -934,6 +969,7 @@ def main(
             base_sha=args.base_sha,
             previous_sha=args.previous_sha,
             stale_now=stale_now,
+            migration_check_result=args.migration_check_result,
             backend_detail=args.backend_detail,
             frontend_detail=args.frontend_detail,
             run_url=args.run_url,
