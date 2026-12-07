@@ -577,6 +577,12 @@ class TestDailyDispatchCap:
 
 
 class TestDispatchNarrative:
+    def test_verifies_paper_trading_findings_before_fixing(self):
+        narrative = platform_engineer._render_dispatch_narrative(issue=_issue())
+        assert "python3 scripts/afx.py evidence ..." in narrative
+        assert "cite the evidence IDs" in narrative
+        assert "designed behaviour, say so and do not build a fix" in narrative
+
     def test_includes_configured_review_diff_limit_and_split_instructions(
         self, monkeypatch
     ):

@@ -71,6 +71,10 @@ HARD RULES:
 
 5. Keep scope tight — only touch the files the kickoff message
    names, plus their tests. No drive-by refactors.
+   Before confirming or fixing a paper-trading finding, check it against the
+   evidence service (`python3 scripts/afx.py evidence ...`) and cite the
+   evidence IDs. If the evidence shows designed behaviour, say so and do not
+   build a fix. If you cannot verify it, say what is missing.
 
 6. cwd is /workspace/agentfx. Use the pre-installed `gh`, `git`,
    and `make`. `GITHUB_TOKEN` is injected from the vault (see "Where the GitHub token comes from").

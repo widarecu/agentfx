@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import urllib.error
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -154,6 +155,161 @@ def test_runs_as_standalone_script_without_backend_env():
     )
     assert proc.returncode == afx.EXIT_ERROR, proc.stderr
     assert "LINEAR_API_KEY" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "path"),
+    [
+        (["whoami"], "/whoami"),
+        (
+            ["runs", "--status", "running", "--pair", "AUD_USD", "--limit", "2"],
+            "/runs?status=running&pair=AUD_USD&limit=2",
+        ),
+        (["run", "a/b"], "/runs/a%2Fb"),
+        (
+            [
+                "trades",
+                "r",
+                "--exit-reason",
+                "stop",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-02",
+            ],
+            "/runs/r/trades?exit_reason=stop&from=2026-12-01&to=2026-12-02",
+        ),
+        (["trade", "tr 1"], "/trades/tr%201"),
+        (["orders", "r", "--cursor", "a+/="], "/runs/r/orders?cursor=a%2B%2F%3D"),
+        (["equity", "r", "--from", "2026-12-01"], "/runs/r/equity?from=2026-12-01"),
+        (["decisions", "r", "--source", "agents"], "/runs/r/decisions?source=agents"),
+    ],
+)
+def test_evidence_gets_the_matching_endpoint(monkeypatch, capsys, args, path):
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "evidence-test-key\n")
+    monkeypatch.delenv("AFX_EVIDENCE_URL", raising=False)
+
+    def open_evidence(request, *, timeout):
+        assert timeout > 0
+        assert request.get_method() == "GET"
+        assert request.get_header("X-afx-evidence-key") == "evidence-test-key"
+        assert (
+            request.full_url
+            == "https://agentfx-staging.up.railway.app/api/v1/evidence" + path
+        )
+        return BytesIO(b'{"environment":"staging","agent":"devin","items":[]}')
+
+    class Opener:
+        open = staticmethod(open_evidence)
+
+    monkeypatch.setattr(afx, "build_opener", lambda *_: Opener())
+    monkeypatch.setattr(afx, "keyless", pytest.fail)
+    assert afx.main(["evidence", *args]) == afx.EXIT_OK
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"environment": "staging", "agent": "devin", "items": []}
+    assert err == ""
+
+
+def test_evidence_requires_a_key(monkeypatch, capsys):
+    monkeypatch.delenv("AFX_EVIDENCE_KEY", raising=False)
+    monkeypatch.setattr(afx, "build_opener", pytest.fail)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_ERROR
+    assert "set AFX_EVIDENCE_KEY" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("base_url", ["http://evidence.example", "ftp://localhost"])
+def test_evidence_rejects_insecure_remote_urls_before_sending(
+    monkeypatch, capsys, base_url
+):
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "evidence-test-key")
+    monkeypatch.setenv("AFX_EVIDENCE_URL", base_url)
+    monkeypatch.setattr(afx, "Request", pytest.fail)
+    monkeypatch.setattr(afx, "build_opener", pytest.fail)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_ERROR
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "AFX_EVIDENCE_URL must use HTTPS" in err
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://evidence.example",
+        "http://localhost:8000",
+        "http://127.0.0.1",
+        "http://[::1]",
+    ],
+)
+def test_evidence_allows_https_and_loopback_http(monkeypatch, capsys, base_url):
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "evidence-test-key")
+    monkeypatch.setenv("AFX_EVIDENCE_URL", base_url)
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert request.full_url == base_url + "/api/v1/evidence/whoami"
+            assert request.get_header("X-afx-evidence-key") == "evidence-test-key"
+            return BytesIO(b'{"items":[]}')
+
+    def build_opener(redirect_handler, *handlers):
+        if base_url.startswith("http:"):
+            (proxy_handler,) = handlers
+            assert proxy_handler.proxies == {}
+        else:
+            assert not handlers
+        return Opener()
+
+    monkeypatch.setattr(afx, "build_opener", build_opener)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_OK
+    assert json.loads(capsys.readouterr().out) == {"items": []}
+
+
+@pytest.mark.parametrize(
+    ("failure", "diagnostic"),
+    [
+        ("redirect", "HTTP 302"),
+        ("unauthorized", "HTTP 401"),
+        ("network", "could not read evidence response"),
+        ("invalid-json", "could not read evidence response"),
+        ("reflected-key", "could not read evidence response"),
+    ],
+)
+def test_evidence_errors_do_not_reveal_the_key(
+    monkeypatch, capsys, failure, diagnostic
+):
+    key = "evidence-test-key"
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", key)
+    monkeypatch.setenv("AFX_EVIDENCE_URL", "https://evidence.example/")
+    expected_url = "https://evidence.example/api/v1/evidence/whoami"
+
+    def open_evidence(request, *, timeout):
+        assert request.full_url == expected_url
+        if failure in ("unauthorized", "redirect"):
+            code = 401 if failure == "unauthorized" else 302
+            raise urllib.error.HTTPError(
+                expected_url, code, key, {}, BytesIO(key.encode())
+            )
+        if failure == "network":
+            raise urllib.error.URLError(key)
+        if failure == "invalid-json":
+            return BytesIO(key.encode())
+        return BytesIO(json.dumps({"echo": key}).encode())
+
+    class Opener:
+        open = staticmethod(open_evidence)
+
+    def build_opener(handler):
+        assert (
+            handler.redirect_request(None, None, 302, "", {}, "https://other.example")
+            is None
+        )
+        return Opener()
+
+    monkeypatch.setattr(afx, "build_opener", build_opener)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_ERROR
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert diagnostic in err
+    assert key not in err
 
 
 # ── deploy-sync ──────────────────────────────────────────────────────

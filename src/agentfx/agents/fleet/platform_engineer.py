@@ -510,6 +510,13 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
     lines.append("## Workflow")
     lines.append("")
     lines.append(
+        "Before confirming or fixing a paper-trading finding, check it against "
+        "the evidence service (`python3 scripts/afx.py evidence ...`) and cite "
+        "the evidence IDs. If the evidence shows designed behaviour, say so "
+        "and do not build a fix. If you cannot verify it, say what is missing."
+    )
+    lines.append("")
+    lines.append(
         f"1. Create branch `agent/{_slugify(issue.identifier)}-"
         f"{_slugify(issue.title)}` off `main`.\n"
         "2. Read the relevant code; form a hypothesis. If nothing needs changing, "
