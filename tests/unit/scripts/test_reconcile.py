@@ -102,14 +102,14 @@ def gh() -> FakeGitHub:
     return FakeGitHub()
 
 
-def _run(gh, lin, *, apply=False, previous=None, window_days=7):
+def _run(gh, lin, *, apply=False, previous=None, window_days=7, wilson_user_id=WILSON):
     return dr.reconcile(
         gh,
         ld.LinearClient("k", opener=lin.opener),
         repo=REPO,
         now=NOW,
         window_days=window_days,
-        wilson_user_id=WILSON,
+        wilson_user_id=wilson_user_id,
         run_url=RUN,
         apply=apply,
         previous=previous,
@@ -127,6 +127,7 @@ class TestNoDrift:
         assert result.exit_code == 0
         assert "No delivery drift since 2026-11-16T12:00:00Z." in result.summary
         assert "## Delivery drift digest" not in result.summary
+        assert "### Moves into Backlog or Ready" not in result.summary
         assert result.state["count"] == 0
         assert lin.mutations == []
 
@@ -394,6 +395,71 @@ class TestConflictedPulls:
 
 
 class TestActors:
+    @pytest.mark.parametrize("wilson_user_id", ["", None])
+    @pytest.mark.parametrize("actor", [None, {"id": ""}])
+    def test_unknown_actor_is_not_wilson_when_id_is_unset(
+        self, gh, lin, actor, wilson_user_id
+    ):
+        lin.add(
+            "AFX-6",
+            "Ready",
+            updated_at=RECENT,
+            history=[{**_move("Ready"), "actor": actor}],
+        )
+        result = _run(gh, lin, wilson_user_id=wilson_user_id)
+        assert _kinds(result) == [(dr.TRANSITION, "AFX-6")]
+        assert "by unknown actor (integration)" in result.findings[0].detail
+        assert "### Moves into Backlog or Ready" in result.summary
+        assert (
+            "- AFX-6: Triage → Ready at 2026-11-22T09:00:00Z by unknown actor (integration)"
+            in result.summary
+        )
+
+    def test_app_acting_as_wilson_is_flagged_by_app_name(self, gh, lin):
+        lin.add(
+            "AFX-6",
+            "Ready",
+            updated_at=RECENT,
+            history=[
+                _move(
+                    "Ready",
+                    frm="Backlog",
+                    user_id=WILSON,
+                    name="Wilson",
+                    bot={"id": "b1", "name": "Devin", "userDisplayName": "Wilson"},
+                )
+            ],
+        )
+        result = _run(gh, lin)
+        assert _kinds(result) == [(dr.TRANSITION, "AFX-6")]
+        assert "Backlog -> Ready by Devin" in result.findings[0].detail
+        assert (
+            "- AFX-6: Backlog → Ready at 2026-11-22T09:00:00Z by Devin"
+            in result.summary
+        )
+
+    @pytest.mark.parametrize(
+        "bot", [None, {}, dict(id=None, name=None, userDisplayName=None)]
+    )
+    def test_wilson_without_app_is_listed_but_is_not_drift(self, gh, lin, bot):
+        lin.add(
+            "AFX-6",
+            "Ready",
+            updated_at=RECENT,
+            history=[_move("Ready", user_id=WILSON, name="Wilson", bot=bot)],
+        )
+        result = _run(gh, lin)
+        assert result.findings == []
+        assert result.state["count"] == 0
+        assert result.exit_code == 0
+        assert "No delivery drift since" in result.summary
+        assert "### Drift" not in result.summary
+        assert "### Moves into Backlog or Ready" in result.summary
+        assert (
+            "- AFX-6: Triage → Ready at 2026-11-22T09:00:00Z by Wilson (by hand or through a tool)"
+            in result.summary
+        )
+
     def test_app_user_move_is_flagged_and_named(self, gh, lin):
         lin.add(
             "AFX-6",
@@ -433,6 +499,9 @@ class TestActors:
         result = _run(gh, lin)
         assert _kinds(result) == [(dr.TRANSITION, "AFX-6")]
         assert "by Sam" in result.findings[0].detail
+        assert (
+            "- AFX-6: Triage → Ready at 2026-11-22T09:00:00Z by Sam" in result.summary
+        )
 
 
 class TestReopened:
@@ -496,6 +565,30 @@ class TestMissedSync:
 
 
 class TestDedupe:
+    def test_moves_are_listed_even_when_existing_drift_is_not_repeated(self, gh, lin):
+        lin.add(
+            "AFX-6",
+            "Ready",
+            updated_at=RECENT,
+            history=[
+                {**_move("Backlog", at="2026-11-22T10:00:00+02:00"), "fromState": None},
+                _move("Ready", frm="Backlog"),
+                _move("Backlog", at="2026-11-24T00:00:00Z"),
+            ],
+        )
+        first = _run(gh, lin)
+        second = _run(gh, lin, previous=first.state)
+        assert "Same 2 finding(s) as the last digest" in second.summary
+        assert "### Drift" not in second.summary
+        assert "### Moves into Backlog or Ready" in second.summary
+        assert (
+            "- AFX-6: new → Backlog at 2026-11-22T08:00:00Z by PE bot" in second.summary
+        )
+        assert (
+            "- AFX-6: Backlog → Ready at 2026-11-22T09:00:00Z by PE bot"
+            in second.summary
+        )
+
     def test_same_findings_are_not_repeated(self, gh, lin):
         lin.add("AFX-1", "In Progress", started_at=OLD)
         first = _run(gh, lin)

@@ -119,7 +119,9 @@ Railway's service settings for the backend (Dockerfile builder, `/health` check,
 
 ## 7. Daily reconciliation
 
-`delivery-reconcile.yml` runs daily at 08:17 Sydney. It replays a missed deploy sync for the current `deployed/staging` (in `apply` mode only), then publishes one drift digest on the run summary without moving any ticket: In Progress for more than 3 days with no PR, In Review with no open PR, Done without a deploy-sync marker, Backlog/Ready moves not made by Wilson (matched by Linear user ID), PRs merged into `main` by anyone other than `agentfx-fleet-bot`, open PRs into `main` in conflict with it for more than a day (with their author, dated from `pr-policy`'s first conflict status on the PR's latest commit), and anything it couldn't check. Wilson acts on the digest.
+`delivery-reconcile.yml` runs daily at 08:17 Sydney. It replays a missed deploy sync for the current `deployed/staging` (in `apply` mode only), then publishes one drift digest on the run summary without moving any ticket: In Progress for more than 3 days with no PR, In Review with no open PR, Done without a deploy-sync marker, Backlog/Ready moves by an application or anyone other than Wilson, PRs merged into `main` by anyone other than `agentfx-fleet-bot`, open PRs into `main` in conflict with it for more than a day (with their author, dated from `pr-policy`'s first conflict status on the PR's latest commit), and anything it couldn't check. Wilson acts on the drift findings.
+
+If Linear records an application (`botActor`) on a move under Wilson's account, the digest flags the move as drift and names the app. A separate **Moves into Backlog or Ready** section lists every move into either state in the window, with the ticket, previous and new state, UTC time, and who moved it. If Linear records Wilson's user ID but no application, the entry reads `Wilson (by hand or through a tool)` and is not flagged as drift. The section is omitted when no moves into either state occurred in the window.
 
 ## 8. Wilson's part
 
