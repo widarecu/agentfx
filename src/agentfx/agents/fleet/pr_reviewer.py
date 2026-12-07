@@ -14,7 +14,7 @@ from threading import Lock
 from typing import Any, Literal
 
 import requests  # type: ignore[import-untyped]
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
@@ -109,7 +109,12 @@ SYSTEM_PROMPT = (
     "use the assessment to cite its relevant current line where possible. Use null for fixed or withdrawn. "
     "Critical, high, and medium findings can only be fixed when the file was removed or "
     "a line in the same file changed within 10 lines of the cited line. If no line was cited, "
-    "a change anywhere in that file counts. Never withdraw high/critical findings or downgrade a prior blocker. "
+    "a change anywhere in that file counts. "
+    "Set fix_file to the path where the fix belongs when it is a different file from the one "
+    "the finding cites (e.g. code changed but a runbook, test or config must follow); otherwise null. "
+    "A prior finding with a fix_file can also be fixed by a change in that fix_file. "
+    "A recorded fix_file cannot be changed later. "
+    "Never withdraw high/critical findings or downgrade a prior blocker. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
     "findings unless reporting a high/critical concern or a verified regression "
     "that reintroduces a settled defect on a line changed since the previous reviewed head. "
@@ -131,7 +136,8 @@ SYSTEM_PROMPT = (
     "(e.g. a documented retry is skipped on a recoverable error); "
     "low = style, wording or optional hardening (e.g. clarify a log message). "
     "The verdict field is advisory; code decides whether actionable findings block. "
-    "Use a factual summary of what was found, not an approval or rejection instruction."
+    "Use a factual summary of what was found, not an approval or rejection instruction. "
+    "Only call a prior finding addressed in the summary if you mark it fixed."
 )
 _MODE_CHANGE_PREFIXES = ("old mode ", "new mode ")
 _MODE_HEADER_PREFIXES = ("index ", "new file mode ", "deleted file mode ")
@@ -164,6 +170,14 @@ class Finding(BaseModel):
     problem: str
     fix: str
     verification: Literal["verified", "cannot_verify"]
+    # Where the fix belongs when that is not `file` (AFX-226).
+    fix_file: str | None
+
+    @model_validator(mode="after")
+    def _distinct_fix_file(self) -> Finding:
+        fix_file = (self.fix_file or "").strip()
+        self.fix_file = fix_file if fix_file and fix_file != self.file else None
+        return self
 
 
 class Disposition(BaseModel):
@@ -184,6 +198,8 @@ class Review(BaseModel):
 class RecordedFinding(Finding):
     finding_id: str
     blocks: bool
+    # Histories written before AFX-226 have no fix_file.
+    fix_file: str | None = None
 
 
 class SettledFinding(BaseModel):
@@ -623,6 +639,9 @@ def _review_result(
     def can_confirm_fix(finding: Finding) -> bool:
         if changes is None:
             return False
+        fix_file = finding.fix_file
+        if fix_file in patches and (changed_lines[fix_file] or deleted_lines[fix_file]):
+            return True
         path, line = finding.file, finding.line
         patch = changes.get(path, "")
         if patch is None:
@@ -674,6 +693,7 @@ def _review_result(
     active: dict[str, RecordedFinding] = {}
     consumed_anchors = set()
     parts = [output.summary.strip()]
+    overruled = 0
     for finding_id, finding in prior.items():
         disposition = dispositions[finding_id]
         status = disposition.status
@@ -685,13 +705,18 @@ def _review_result(
         ):
             status, reason = (
                 "not_fixed",
-                "No confirmed change near the finding in the cited file or removal of that file.",
+                "No confirmed change near the finding in the cited file, "
+                f"no change in `{finding.fix_file}`, or removal of the cited file."
+                if finding.fix_file
+                else "No confirmed change near the finding in the cited file or removal of that file.",
             )
+            overruled += 1
         elif status == "withdrawn" and finding.severity in SEVERE:
             status, reason = (
                 "not_fixed",
                 "High and critical findings cannot be withdrawn.",
             )
+            overruled += 1
         anchor = _finding_id(finding)
         candidates = [disposition.assessment] if disposition.assessment else []
         if status == "not_fixed" and prior_anchors[anchor] == 1 and anchor in reports:
@@ -710,8 +735,12 @@ def _review_result(
                 and SEVERITY_RANK[latest.severity] < SEVERITY_RANK[finding.severity]
             ):
                 latest = latest.model_copy(update={"severity": finding.severity})
+            # The fix location is set once and never moved by a later report.
             finding = RecordedFinding(
-                **latest.model_dump(),
+                **{
+                    **latest.model_dump(),
+                    "fix_file": finding.fix_file or latest.fix_file,
+                },
                 finding_id=finding_id,
                 blocks=_blocks(latest, on_changed_line(latest), finding.blocks),
             )
@@ -783,12 +812,22 @@ def _review_result(
             RecordedFinding(
                 **finding.model_dump(), finding_id=finding_id, blocks=blocks
             ),
-            f"- {prefix} `{_location(finding)}`: {finding.problem} Suggested fix: {finding.fix}",
+            f"- {prefix} `{_location(finding)}`: {finding.problem} Suggested fix"
+            + (f" (in `{finding.fix_file}`)" if finding.fix_file else "")
+            + f": {finding.fix}",
         )
 
     for finding_id, (finding, rendered) in new_findings.items():
         active[finding_id] = finding
         parts.append(rendered)
+    if overruled:
+        # The model's summary was written before these checks; say which one wins.
+        parts.insert(
+            0,
+            f"Code check: {overruled} earlier finding(s) the model treated as resolved "
+            "stay open, because the code checks did not confirm a fix (reasons below). "
+            "Where the summary below says otherwise, the list below decides the verdict.",
+        )
     snapshot = ReviewHistory(
         head_sha=head,
         open_findings=list(active.values()),

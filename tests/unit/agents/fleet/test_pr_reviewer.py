@@ -123,6 +123,7 @@ def _finding(
     line=10,
     fix="Require check",
     verification="verified",
+    fix_file=None,
 ):
     return reviewer.Finding(
         file=file,
@@ -131,6 +132,7 @@ def _finding(
         problem=problem,
         fix=fix,
         verification=verification,
+        fix_file=fix_file,
     )
 
 
@@ -1271,6 +1273,193 @@ def test_prior_blocker_settlement_requires_evidence(
     )
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert gh.posts[-1][2] == event
+
+
+CODE_PATH = "src/agentfx/integrations/delivery_reconcile.py"
+RUNBOOK_PATH = "planning/runbooks/delivery-pipeline.md"
+RUNBOOK_PATCH = "@@ -120,2 +120,3 @@\n context\n-old wording\n+section 7 wording\n+more"
+
+
+def _pr_262_first_review(sweep, *, fix_file=RUNBOOK_PATH, severity="medium"):
+    """PR #262: blocker on a code line whose fix is a runbook edit."""
+    db, gh, _, call, _ = sweep
+    gh.paths[7] = [{"filename": CODE_PATH}, {"filename": RUNBOOK_PATH}]
+    gh.pulls[7]["changed_files"] = 2
+    gh.diff.return_value = "".join(
+        f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
+        for path in (CODE_PATH, RUNBOOK_PATH)
+    )
+    finding = _finding(
+        file=CODE_PATH,
+        line=62,
+        severity=severity,
+        problem="Runbook section 7 no longer matches the reconcile window.",
+        fix="Update section 7 of planning/runbooks/delivery-pipeline.md.",
+        fix_file=fix_file,
+    )
+    call.return_value = _result(
+        _review(
+            verdict="request_changes",
+            summary="Runbook contradicts the code.",
+            findings=[finding],
+            reviewed_files=(CODE_PATH, RUNBOOK_PATH),
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+    return finding
+
+
+def _pr_262_rereview(sweep, finding, changes, *, status="fixed", head=NEW):
+    db, gh, _, call, _ = sweep
+    gh.pulls[7]["head"]["sha"] = head
+    gh.changes_since.return_value = changes
+    call.return_value = _result(
+        _review(
+            summary="The prior blocker is now addressed: section 7 matches the code.",
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status=status,
+                    reason="Section 7 now describes the window.",
+                )
+            ],
+            reviewed_files=(CODE_PATH, RUNBOOK_PATH),
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    # The first post on this head is the review; a third rejection adds an escalation.
+    return next(post for post in gh.posts if post[1] == head)
+
+
+def test_pr_262_finding_fixed_in_its_fix_file_is_confirmed(sweep):
+    finding = _pr_262_first_review(sweep)
+    first = reviewer._last_history([{"commit": HEAD, "body": sweep[1].posts[-1][3]}])
+    assert first.open_findings[0].fix_file == RUNBOOK_PATH
+    assert f"Suggested fix (in `{RUNBOOK_PATH}`)" in sweep[1].posts[-1][3]
+
+    _, _, event, body = _pr_262_rereview(sweep, finding, {RUNBOOK_PATH: RUNBOOK_PATCH})
+
+    assert event == "APPROVE"
+    visible = reviewer._visible_review(body)
+    assert f"- [fixed] `{CODE_PATH}:62`" in visible
+    assert "[not fixed]" not in visible
+    history = reviewer._last_history([{"commit": NEW, "body": body}])
+    assert history.open_findings == []
+    assert history.settled[reviewer._finding_id(finding)].status == "fixed"
+
+
+@pytest.mark.parametrize("severity", ["medium", "high", "critical"])
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"other.py": "@@ -10 +10 @@\n-old\n+unrelated"},
+        {RUNBOOK_PATH: ""},
+        {RUNBOOK_PATH: None},
+        {},
+        None,
+    ],
+)
+def test_fix_file_claim_without_a_readable_change_there_stays_blocking(
+    sweep, severity, changes
+):
+    finding = _pr_262_first_review(sweep, severity=severity)
+    _, _, event, body = _pr_262_rereview(sweep, finding, changes)
+
+    assert event == "REQUEST_CHANGES"
+    visible = reviewer._visible_review(body)
+    assert f"- [not fixed] `{CODE_PATH}:62`" in visible
+    assert f"no change in `{RUNBOOK_PATH}`" in visible
+    # The summary calling it addressed is flagged as overruled, not left to contradict.
+    summary_notice, summary = visible.split("\n\n")[:2]
+    assert summary_notice.startswith("Code check: 1 earlier finding")
+    assert summary.startswith("The prior blocker is now addressed")
+
+
+def test_fix_file_equal_to_cited_file_keeps_the_ten_line_rule(sweep):
+    finding = _pr_262_first_review(sweep, fix_file=CODE_PATH, severity="high")
+    history = reviewer._last_history([{"commit": HEAD, "body": sweep[1].posts[-1][3]}])
+    assert history.open_findings[0].fix_file is None
+    _, _, event, _ = _pr_262_rereview(
+        sweep, finding, {CODE_PATH: "@@ -300 +300 @@\n-old\n+far away"}
+    )
+    assert event == "REQUEST_CHANGES"
+
+
+def test_recorded_fix_file_cannot_be_moved_by_a_later_assessment(sweep):
+    db, gh, _, call, _ = sweep
+    finding = _pr_262_first_review(sweep, severity="high")
+    finding_id = reviewer._finding_id(finding)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {}
+    call.return_value = _result(
+        _review(
+            dispositions=[
+                _disposition(
+                    finding_id=finding_id,
+                    status="not_fixed",
+                    reason="Still stale.",
+                    assessment=finding.model_copy(update={"fix_file": "README.md"}),
+                )
+            ],
+            reviewed_files=(CODE_PATH, RUNBOOK_PATH),
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
+    assert history.open_findings[0].fix_file == RUNBOOK_PATH
+
+    _, _, event, _ = _pr_262_rereview(
+        sweep, finding, {"README.md": RUNBOOK_PATCH}, head="4" * 40
+    )
+    assert event == "REQUEST_CHANGES"
+
+
+def test_later_assessment_can_name_a_fix_file_once_when_none_was_recorded(sweep):
+    db, gh, _, call, _ = sweep
+    finding = _pr_262_first_review(sweep, fix_file=None)
+    gh.pulls[7]["head"]["sha"] = NEW
+    gh.changes_since.return_value = {}
+    call.return_value = _result(
+        _review(
+            dispositions=[
+                _disposition(
+                    finding_id=reviewer._finding_id(finding),
+                    status="not_fixed",
+                    reason="Runbook still stale.",
+                    assessment=finding.model_copy(update={"fix_file": RUNBOOK_PATH}),
+                )
+            ],
+            reviewed_files=(CODE_PATH, RUNBOOK_PATH),
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][2] == "REQUEST_CHANGES"
+
+    _, _, event, _ = _pr_262_rereview(
+        sweep, finding, {RUNBOOK_PATH: RUNBOOK_PATCH}, head="4" * 40
+    )
+    assert event == "APPROVE"
+
+
+def test_history_recorded_before_fix_file_existed_still_loads():
+    finding = _finding()
+    legacy = reviewer.ReviewHistory(
+        head_sha=HEAD,
+        open_findings=[
+            reviewer.RecordedFinding(
+                **finding.model_dump(), finding_id="x", blocks=True
+            )
+        ],
+        settled={},
+    ).model_dump()
+    del legacy["open_findings"][0]["fix_file"]
+    body = (
+        "Old." + reviewer.HISTORY_PREFIX + json.dumps(legacy) + reviewer.HISTORY_SUFFIX
+    )
+    history = reviewer._last_history([{"commit": HEAD, "body": body}])
+    assert history is not None
+    assert history.open_findings[0].fix_file is None
 
 
 @pytest.mark.parametrize(
