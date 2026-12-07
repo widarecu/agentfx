@@ -226,7 +226,9 @@ def _transition_drift(
         actor = move.get("actor") or {}
         bot = move.get("botActor") or {}
         app = bot.get("name") or bot.get("userDisplayName") or bot.get("id")
-        wilson_without_app = actor.get("id") == wilson_user_id and not app
+        wilson_without_app = (
+            bool(actor.get("id") and actor["id"] == wilson_user_id) and not app
+        )
         who = (
             "Wilson (by hand or through a tool)"
             if wilson_without_app

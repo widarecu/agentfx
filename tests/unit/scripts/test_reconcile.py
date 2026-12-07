@@ -102,14 +102,14 @@ def gh() -> FakeGitHub:
     return FakeGitHub()
 
 
-def _run(gh, lin, *, apply=False, previous=None, window_days=7):
+def _run(gh, lin, *, apply=False, previous=None, window_days=7, wilson_user_id=WILSON):
     return dr.reconcile(
         gh,
         ld.LinearClient("k", opener=lin.opener),
         repo=REPO,
         now=NOW,
         window_days=window_days,
-        wilson_user_id=WILSON,
+        wilson_user_id=wilson_user_id,
         run_url=RUN,
         apply=apply,
         previous=previous,
@@ -395,6 +395,26 @@ class TestConflictedPulls:
 
 
 class TestActors:
+    @pytest.mark.parametrize("wilson_user_id", ["", None])
+    @pytest.mark.parametrize("actor", [None, {"id": ""}])
+    def test_unknown_actor_is_not_wilson_when_id_is_unset(
+        self, gh, lin, actor, wilson_user_id
+    ):
+        lin.add(
+            "AFX-6",
+            "Ready",
+            updated_at=RECENT,
+            history=[{**_move("Ready"), "actor": actor}],
+        )
+        result = _run(gh, lin, wilson_user_id=wilson_user_id)
+        assert _kinds(result) == [(dr.TRANSITION, "AFX-6")]
+        assert "by unknown actor (integration)" in result.findings[0].detail
+        assert "### Moves into Backlog or Ready" in result.summary
+        assert (
+            "- AFX-6: Triage → Ready at 2026-11-22T09:00:00Z by unknown actor (integration)"
+            in result.summary
+        )
+
     def test_app_acting_as_wilson_is_flagged_by_app_name(self, gh, lin):
         lin.add(
             "AFX-6",
