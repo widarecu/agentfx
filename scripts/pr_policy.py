@@ -58,6 +58,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agentfx.integrations import delivery_reconcile as dr  # noqa: E402
 from agentfx.integrations import linear_delivery as ld  # noqa: E402
 from agentfx.integrations import pipeline_paths  # noqa: E402
+from agentfx.integrations.pipeline_review import GIVE_UP_NOTICE_PREFIX  # noqa: E402
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -75,6 +76,7 @@ DEFAULT_REVIEWER = "agentfx-reviewer[bot]"
 DEFAULT_APPROVER = "widarecu"
 REVIEW_PENDING_PHRASE = "independent review pending"
 REVIEW_CHANGES_PHRASE = "independent review requested changes"
+REVIEW_GAVE_UP_PHRASE = "independent reviewer gave up"
 MIGRATIONS_CURRENT_PHRASE = "migration branch includes main"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
@@ -239,6 +241,15 @@ def evaluate_pipeline_review(
             return decision
         if latest["state"] == "CHANGES_REQUESTED":
             reason = f"{REVIEW_CHANGES_PHRASE} on {head[:7]}"
+    if any(
+        review.get("state") == "COMMENTED"
+        and review.get("commit_id") == head
+        and (user := review.get("user") or {}).get("type") == "Bot"
+        and (user.get("login") or "").lower() == reviewer.lower()
+        and (review.get("body") or "").startswith(GIVE_UP_NOTICE_PREFIX)
+        for review in reviews
+    ):
+        reason = f"{REVIEW_GAVE_UP_PHRASE} on {head[:7]}: @{approver} can approve this commit"
     return replace(decision, ok=False, reason=reason)
 
 
@@ -494,8 +505,8 @@ def needs_recheck(
     github: GitHub, pr: dict, main_sha: str | None, main_moved_at: str | None
 ) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
-    its migration base, conflict or pipeline-review state: never checked; says conflicted
-    but no longer is; clean with a pending or rejected pipeline-review
+    its migration base, conflict or pipeline-review state: never checked;
+    says conflicted but no longer is; clean with an unresolved pipeline-review
     status and a review submitted since (missed relay); conflicted, the
     status doesn't say so and `main` moved since it was written; or
     conflicted and reviewed since (the relay never ran). Each re-check
@@ -517,7 +528,9 @@ def needs_recheck(
     if mergeable is True:
         if says_conflict:
             return True
-        if description.startswith((REVIEW_PENDING_PHRASE, REVIEW_CHANGES_PHRASE)):
+        if description.startswith(
+            (REVIEW_PENDING_PHRASE, REVIEW_CHANGES_PHRASE, REVIEW_GAVE_UP_PHRASE)
+        ):
             return _has_review_after(github, pr["number"], written)
         return False
     if not says_conflict and _after(main_moved_at, written):

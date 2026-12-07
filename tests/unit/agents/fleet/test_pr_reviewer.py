@@ -184,12 +184,11 @@ def _disposition(*, assessment=None, **kwargs):
     return reviewer.Disposition(assessment=assessment, **kwargs)
 
 
-def _opus_stream(request):
+def _opus_stream(request, *, thinking_tokens=12_000, partial_json=False):
     body = json.loads(request.content)
     assert body["model"] == "claude-opus-5"
     assert body["output_config"]["format"]["type"] == "json_schema"
     max_tokens = body["max_tokens"]
-    thinking_tokens = 4096
     review_tokens = 100
     complete = max_tokens >= thinking_tokens + review_tokens
     events = [
@@ -219,7 +218,7 @@ def _opus_stream(request):
         ),
         ("content_block_stop", {"index": 0}),
     ]
-    if complete:
+    if complete or partial_json:
         events += [
             (
                 "content_block_start",
@@ -231,14 +230,18 @@ def _opus_stream(request):
                     "index": 1,
                     "delta": {
                         "type": "text_delta",
-                        "text": json.dumps(
-                            {
-                                "verdict": "approve",
-                                "summary": "Looks good.",
-                                "findings": [],
-                                "dispositions": [],
-                                "reviewed_files": [CI_PATH],
-                            }
+                        "text": (
+                            '{"verdict": "approve", "summary": "Looks'
+                            if not complete
+                            else json.dumps(
+                                {
+                                    "verdict": "approve",
+                                    "summary": "Looks good.",
+                                    "findings": [],
+                                    "dispositions": [],
+                                    "reviewed_files": [CI_PATH],
+                                }
+                            )
                         ),
                     },
                 },
@@ -276,6 +279,14 @@ def test_opus_reviewer_has_budget_for_thinking_and_structured_review(
     sweep, monkeypatch, caplog
 ):
     db, gh, _, _, _ = sweep
+    gh.diff.return_value = (
+        DIFF
+        + "\n"
+        + "".join(
+            f"+# Add a medium PR's worth of workflow changes: {i:03}\n"
+            for i in range(800)
+        )
+    )
     monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MODEL", "claude-opus-5")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key")
     http_client = httpx2.Client(transport=httpx2.MockTransport(_opus_stream))
@@ -288,6 +299,53 @@ def test_opus_reviewer_has_budget_for_thinking_and_structured_review(
     (row,) = _rows(db)
     assert (row.status, row.attempts) == ("approved", 1)
     assert "could not extract Review" not in caplog.text
+
+
+@pytest.mark.parametrize("partial_json", [False, True])
+def test_opus_reviewer_stops_and_charges_for_cut_off_review(
+    sweep, monkeypatch, caplog, partial_json
+):
+    db, gh, _, _, comment = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MODEL", "claude-opus-5")
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 1.10)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fake-key")
+    handler = Mock(
+        side_effect=lambda request: _opus_stream(
+            request, thinking_tokens=40_000, partial_json=partial_json
+        )
+    )
+    with anthropic.Anthropic(
+        api_key="fake-key",
+        http_client=httpx2.Client(transport=httpx2.MockTransport(handler)),
+    ) as client:
+        monkeypatch.setattr(llm.anthropic, "Anthropic", Mock(return_value=client))
+        monkeypatch.setattr(llm, "structured_call", structured_call)
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+        handler.assert_called_once()
+        (row,) = _rows(db)
+        assert (row.status, row.attempts, row.daily_attempts) == ("error", 1, 1)
+        assert (
+            row.cost_usd
+            == row.daily_cost_usd
+            == pytest.approx((100 * 5 + 32_768 * 25) / 1_000_000)
+        )
+        [(number, sha, event, body)] = gh.posts
+        assert (number, sha, event) == (7, HEAD, "COMMENT")
+        assert "gave up" in body
+        assert "32,768-token limit" in body
+        comment.assert_called_once_with("AFX-7", body)
+        blocks = "['thinking', 'text']" if partial_json else "['thinking']"
+        assert (
+            f"stop_reason=max_tokens output_tokens=32768 block_types={blocks}"
+            in caplog.text
+        )
+
+        gh.add(8)
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+        handler.assert_called_once()
+        assert _rows(db)[1].status == "paused"
+        assert "insufficient remaining review budget" in gh.posts[-1][3]
 
 
 def test_approval_is_pinned_and_idempotent(sweep):
@@ -625,10 +683,45 @@ def test_failed_model_attempts_exhaust_without_approval(sweep, reason):
         )
     for _ in range(4):
         reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert not gh.posts
+    [(number, sha, event, body)] = gh.posts
+    assert (number, sha, event) == (7, HEAD, "COMMENT")
+    assert "gave up" in body and "Wilson can approve this commit" in body
     assert call.call_count == 3
     assert _rows(db)[0].status == "error"
     comment.assert_called_once()
+
+
+def test_existing_give_up_backfills_pr_notice_without_repeating_ticket_notice(
+    sweep, monkeypatch
+):
+    db, gh, _, call, comment = sweep
+    db.add(
+        PRReviewRun(
+            pr_number=7,
+            head_sha=HEAD,
+            model="claude-opus-5",
+            status="error",
+            last_error="invalid model review",
+            feedback_notified=True,
+        )
+    )
+    db.commit()
+    post = gh.post_review
+
+    def lost_response(*args):
+        post(*args)
+        raise requests.Timeout()
+
+    monkeypatch.setattr(gh, "post_review", lost_response)
+    for _ in range(3):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    comment.assert_not_called()
+    [(number, sha, event, body)] = gh.posts
+    assert (number, sha, event) == (7, HEAD, "COMMENT")
+    assert "gave up" in body and "invalid model review" in body
+    (row,) = _rows(db)
+    assert row.feedback_notified and row.feedback_linear_sent
 
 
 @pytest.mark.parametrize(

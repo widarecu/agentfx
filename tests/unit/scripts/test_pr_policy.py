@@ -95,6 +95,7 @@ class FakeGitHub:
         state: str,
         sha: str = HEAD,
         kind: str = "User",
+        body: str = "",
     ) -> None:
         self.reviews[number].append(
             {
@@ -102,6 +103,7 @@ class FakeGitHub:
                 "state": state,
                 "commit_id": sha,
                 "submitted_at": self.now,
+                "body": body,
             }
         )
 
@@ -576,6 +578,28 @@ class TestIndependentPipelineReview:
             "sha": HEAD,
             "disable": "",
         }
+
+    @pytest.mark.parametrize(
+        ("login", "kind", "sha"),
+        [
+            (pp.DEFAULT_REVIEWER, "Bot", OLD),
+            ("someone", "Bot", HEAD),
+            (pp.DEFAULT_REVIEWER, "User", HEAD),
+        ],
+    )
+    def test_ignores_give_up_notice_from_wrong_head_or_author(
+        self, gh, lin, login, kind, sha
+    ):
+        gh.review(
+            7,
+            login,
+            "COMMENTED",
+            sha=sha,
+            kind=kind,
+            body="Pipeline review gave up on PR #7. Wilson can approve this commit instead.",
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"].startswith(pp.REVIEW_PENDING_PHRASE)
 
     def test_self_review_does_not_count_even_with_different_case(self, gh, lin):
         gh.pulls[7]["user"]["login"] = pp.DEFAULT_REVIEWER.upper()
@@ -1350,6 +1374,34 @@ class TestSweep:
         gh.now = "2026-11-26T09:50:00Z"
         assert _run(gh, lin, "--sweep") == pp.EXIT_OK
         assert len(gh.statuses) == 2
+
+    def test_sweep_reports_reviewer_give_up_then_accepts_human_approval(self, gh, lin):
+        lin.add("AFX-1", "In Review")
+        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+        gh.now = "2026-11-26T09:40:00Z"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"].startswith(pp.REVIEW_PENDING_PHRASE)
+
+        gh.now = "2026-11-26T09:41:00Z"
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER.upper(),
+            "COMMENTED",
+            kind="Bot",
+            body="Pipeline review gave up on PR #7. Wilson can approve this commit instead.",
+        )
+        gh.now = "2026-11-26T09:45:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
+        assert gh.last["state"] == "failure"
+        assert gh.last["description"] == (
+            f"independent reviewer gave up on {HEAD[:7]}: @widarecu can approve this commit"
+        )
+
+        gh.now = "2026-11-26T09:46:00Z"
+        gh.review(7, "widarecu", "APPROVED")
+        gh.now = "2026-11-26T09:50:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert gh.last["state"] == "success"
 
     def test_clean_pr_with_changes_requested_and_newer_human_approval_is_rechecked(
         self, gh, lin

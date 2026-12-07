@@ -36,6 +36,7 @@ from agentfx.integrations.pipeline_paths import (
     files_may_be_truncated,
     touches_pipeline,
 )
+from agentfx.integrations.pipeline_review import GIVE_UP_NOTICE_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ RULES = (
 )
 MAX_RULE_BYTES = 64_000
 # Adaptive thinking counts toward the same limit as the structured review.
-MAX_OUTPUT_TOKENS = 8_192
+MAX_OUTPUT_TOKENS = 32_768
 BASE_TIMEOUT_SECONDS = 90.0
 MAX_TIMEOUT_SECONDS = 300.0
 PROMPT_CHARS_PER_TIMEOUT_SECOND = 1_000
@@ -823,11 +824,11 @@ def _notify_pause(db: Session, row: PRReviewRun, pr: dict, body: str) -> None:
         db.commit()
 
 
-def _post_comment_once(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -> None:
+def _post_comment_once(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -> bool:
     try:
         current = gh.pull(row.pr_number)
         if _sha(current) != row.head_sha or not _eligible(current, reviewer):
-            return
+            return False
         if not any(
             _login(review) == reviewer
             and (review.get("user") or {}).get("type") == "Bot"
@@ -837,10 +838,12 @@ def _post_comment_once(gh: GitHub, row: PRReviewRun, reviewer: str, body: str) -
             for review in gh.reviews(row.pr_number)
         ):
             gh.post_review(row.pr_number, row.head_sha, "COMMENT", body)
+        return True
     except (GitHubUnavailable, requests.RequestException):
         logger.warning(
             "pr_reviewer: could not post review notice on PR #%d", row.pr_number
         )
+        return False
 
 
 def _iso_timestamp(value: Any) -> str:
@@ -1134,14 +1137,18 @@ def _complete(
                 f"Independent review requested changes on PR #{row.pr_number} at {row.head_sha[:7]}.\n\n"
                 f"{_visible_review(row.review_body)}",
             )
-    elif row.status == "error":
-        if not row.feedback_notified and _notify_ticket(
-            pr,
-            f"Pipeline review for PR #{row.pr_number} at {row.head_sha[:7]} exhausted its attempts "
-            f"({row.last_error}). Wilson can approve this commit instead.",
-        ):
-            row.feedback_notified = True
-            db.commit()
+    elif row.status == "error" and not (
+        row.feedback_notified and row.feedback_linear_sent
+    ):
+        body = (
+            f"{GIVE_UP_NOTICE_PREFIX}PR #{row.pr_number} at {row.head_sha[:7]} "
+            f"({row.last_error}). Wilson can approve this commit instead."
+        )
+        posted = _post_comment_once(gh, row, reviewer, body)
+        if not row.feedback_linear_sent:
+            row.feedback_linear_sent = row.feedback_notified or _notify_ticket(pr, body)
+        row.feedback_notified = posted and row.feedback_linear_sent
+        db.commit()
 
 
 def _bounded_prior_reviews(prior_reviews: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -1224,10 +1231,9 @@ def _review_one(
     row = db.scalar(select(PRReviewRun).filter_by(pr_number=number, head_sha=sha))
     if row is not None and row.status in _TERMINAL_STATUSES:
         if row.status != "error" or row.verdict is None:
-            if not row.feedback_notified and row.status in (
-                "error",
-                "changes_requested",
-                "escalated",
+            if row.status == "error" or (
+                not row.feedback_notified
+                and row.status in ("changes_requested", "escalated")
             ):
                 _complete(db, gh, row, pr, reviewer)
             return
@@ -1407,8 +1413,9 @@ def _review_one(
         db.commit()
         _post_comment_once(gh, row, reviewer, PROMPT_NOTICE)
         return
+    max_tokens = MAX_OUTPUT_TOKENS
     estimate = llm.estimate_max_call_cost(
-        model, len(user), MAX_OUTPUT_TOKENS, system_chars=len(SYSTEM_PROMPT)
+        model, len(user), max_tokens, system_chars=len(SYSTEM_PROMPT)
     )
     if estimate > daily_budget:
         row.verdict, row.review_body = "COMMENT", COST_NOTICE
@@ -1431,7 +1438,7 @@ def _review_one(
         system=SYSTEM_PROMPT,
         user=user,
         schema=Review,
-        max_tokens=MAX_OUTPUT_TOKENS,
+        max_tokens=max_tokens,
         max_retries=0,
         log_details=False,
         timeout=min(
@@ -1453,6 +1460,12 @@ def _review_one(
     )
     row.cost_usd += charged - estimate
     row.daily_cost_usd += charged - estimate
+    if result.skipped_reason == "max_tokens":
+        row.status = "error"
+        row.last_error = f"model output reached the {max_tokens:,}-token limit"
+        db.commit()
+        _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
+        return
     output = result.output
     if (
         not isinstance(output, Review)
