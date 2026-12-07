@@ -1351,17 +1351,20 @@ def test_pr_262_finding_fixed_in_its_fix_file_is_confirmed(sweep):
 
 @pytest.mark.parametrize("severity", ["medium", "high", "critical"])
 @pytest.mark.parametrize(
-    "changes",
+    ("changes", "gap"),
     [
-        {"other.py": "@@ -10 +10 @@\n-old\n+unrelated"},
-        {RUNBOOK_PATH: ""},
-        {RUNBOOK_PATH: None},
-        {},
-        None,
+        (
+            {"other.py": "@@ -10 +10 @@\n-old\n+unrelated"},
+            f"`{RUNBOOK_PATH}` did not change",
+        ),
+        ({RUNBOOK_PATH: ""}, f"the change to `{RUNBOOK_PATH}` could not be read"),
+        ({RUNBOOK_PATH: None}, f"`{RUNBOOK_PATH}` was deleted"),
+        ({}, f"`{RUNBOOK_PATH}` did not change"),
+        (None, "the comparison with the previous review is unavailable"),
     ],
 )
 def test_fix_file_claim_without_a_readable_change_there_stays_blocking(
-    sweep, severity, changes
+    sweep, severity, changes, gap
 ):
     finding = _pr_262_first_review(sweep, severity=severity)
     _, _, event, body = _pr_262_rereview(sweep, finding, changes)
@@ -1369,7 +1372,7 @@ def test_fix_file_claim_without_a_readable_change_there_stays_blocking(
     assert event == "REQUEST_CHANGES"
     visible = reviewer._visible_review(body)
     assert f"- [not fixed] `{CODE_PATH}:62`" in visible
-    assert f"no change in `{RUNBOOK_PATH}`" in visible
+    assert f"or removal of that file, and {gap}." in visible
     # The summary calling it addressed is flagged as overruled, not left to contradict.
     summary_notice, summary = visible.split("\n\n")[:2]
     assert summary_notice.startswith("Code check: 1 earlier finding")
@@ -1386,17 +1389,17 @@ def test_fix_file_equal_to_cited_file_keeps_the_ten_line_rule(sweep):
     assert event == "REQUEST_CHANGES"
 
 
-def test_recorded_fix_file_cannot_be_moved_by_a_later_assessment(sweep):
+@pytest.mark.parametrize("first_fix_file", [RUNBOOK_PATH, None])
+def test_later_assessment_cannot_add_or_move_a_fix_file(sweep, first_fix_file):
     db, gh, _, call, _ = sweep
-    finding = _pr_262_first_review(sweep, severity="high")
-    finding_id = reviewer._finding_id(finding)
+    finding = _pr_262_first_review(sweep, fix_file=first_fix_file, severity="high")
     gh.pulls[7]["head"]["sha"] = NEW
     gh.changes_since.return_value = {}
     call.return_value = _result(
         _review(
             dispositions=[
                 _disposition(
-                    finding_id=finding_id,
+                    finding_id=reviewer._finding_id(finding),
                     status="not_fixed",
                     reason="Still stale.",
                     assessment=finding.model_copy(update={"fix_file": "README.md"}),
@@ -1407,39 +1410,12 @@ def test_recorded_fix_file_cannot_be_moved_by_a_later_assessment(sweep):
     )
     reviewer.poll_pipeline_reviews(db, now=NOW)
     history = reviewer._last_history([{"commit": NEW, "body": gh.posts[-1][3]}])
-    assert history.open_findings[0].fix_file == RUNBOOK_PATH
+    assert history.open_findings[0].fix_file == first_fix_file
 
     _, _, event, _ = _pr_262_rereview(
         sweep, finding, {"README.md": RUNBOOK_PATCH}, head="4" * 40
     )
     assert event == "REQUEST_CHANGES"
-
-
-def test_later_assessment_can_name_a_fix_file_once_when_none_was_recorded(sweep):
-    db, gh, _, call, _ = sweep
-    finding = _pr_262_first_review(sweep, fix_file=None)
-    gh.pulls[7]["head"]["sha"] = NEW
-    gh.changes_since.return_value = {}
-    call.return_value = _result(
-        _review(
-            dispositions=[
-                _disposition(
-                    finding_id=reviewer._finding_id(finding),
-                    status="not_fixed",
-                    reason="Runbook still stale.",
-                    assessment=finding.model_copy(update={"fix_file": RUNBOOK_PATH}),
-                )
-            ],
-            reviewed_files=(CODE_PATH, RUNBOOK_PATH),
-        )
-    )
-    reviewer.poll_pipeline_reviews(db, now=NOW)
-    assert gh.posts[-1][2] == "REQUEST_CHANGES"
-
-    _, _, event, _ = _pr_262_rereview(
-        sweep, finding, {RUNBOOK_PATH: RUNBOOK_PATCH}, head="4" * 40
-    )
-    assert event == "APPROVE"
 
 
 def test_history_recorded_before_fix_file_existed_still_loads():

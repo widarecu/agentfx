@@ -113,7 +113,7 @@ SYSTEM_PROMPT = (
     "Set fix_file to the path where the fix belongs when it is a different file from the one "
     "the finding cites (e.g. code changed but a runbook, test or config must follow); otherwise null. "
     "A prior finding with a fix_file can also be fixed by a change in that fix_file. "
-    "A recorded fix_file cannot be changed later. "
+    "Only the first report of a finding sets its fix_file; later reports cannot add or change it. "
     "Never withdraw high/critical findings or downgrade a prior blocker. "
     "Verify fixes rather than workarounds. Do not repeat prior findings in "
     "findings unless reporting a high/critical concern or a verified regression "
@@ -658,6 +658,15 @@ def _review_result(
             abs(new - projected) <= 10 for new in added
         )
 
+    def fix_file_gap(fix_file: str) -> str:
+        if changes is None:
+            return "the comparison with the previous review is unavailable"
+        if fix_file not in changes:
+            return f"`{fix_file}` did not change"
+        if changes[fix_file] is None:
+            return f"`{fix_file}` was deleted"
+        return f"the change to `{fix_file}` could not be read"
+
     def project(finding: Finding | SettledFinding) -> int | None:
         if changes is None or (finding.file in changes and not changes[finding.file]):
             return None
@@ -705,10 +714,12 @@ def _review_result(
         ):
             status, reason = (
                 "not_fixed",
-                "No confirmed change near the finding in the cited file, "
-                f"no change in `{finding.fix_file}`, or removal of the cited file."
-                if finding.fix_file
-                else "No confirmed change near the finding in the cited file or removal of that file.",
+                "No confirmed change near the finding in the cited file or removal of that file"
+                + (
+                    f", and {fix_file_gap(finding.fix_file)}."
+                    if finding.fix_file
+                    else "."
+                ),
             )
             overruled += 1
         elif status == "withdrawn" and finding.severity in SEVERE:
@@ -735,12 +746,9 @@ def _review_result(
                 and SEVERITY_RANK[latest.severity] < SEVERITY_RANK[finding.severity]
             ):
                 latest = latest.model_copy(update={"severity": finding.severity})
-            # The fix location is set once and never moved by a later report.
+            # Only the report that created the finding names its fix file.
             finding = RecordedFinding(
-                **{
-                    **latest.model_dump(),
-                    "fix_file": finding.fix_file or latest.fix_file,
-                },
+                **{**latest.model_dump(), "fix_file": finding.fix_file},
                 finding_id=finding_id,
                 blocks=_blocks(latest, on_changed_line(latest), finding.blocks),
             )
