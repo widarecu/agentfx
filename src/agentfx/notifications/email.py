@@ -31,8 +31,11 @@ import smtplib
 import time
 from datetime import UTC, datetime
 from email.message import EmailMessage
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
+
+if TYPE_CHECKING:
+    from agentfx.agents.fleet.qa_memory_summary import QAMemorySummary
 
 logger = logging.getLogger(__name__)
 
@@ -892,10 +895,47 @@ def format_filing_result_html(result: Any | None) -> str:
     return f'<span style="color:#6b7280;">Not filed: {reason}{ticket_part}</span>'
 
 
+def render_qa_memory_text(body: str, summary: QAMemorySummary) -> str:
+    lines = [body, ""]
+    if summary.sightings:
+        lines.append("## Known issues seen again")
+        for row in summary.sightings:
+            ticket = (
+                f"[{row.identifier}]({row.url})"
+                if row.url.startswith(("https://", "http://"))
+                else row.identifier
+            )
+            lines.append(f"- {ticket} — {row.details()}")
+        lines.append("")
+    lines.append(summary.weekly_line())
+    return "\n".join(lines)
+
+
+def _render_qa_memory_html(summary: QAMemorySummary | None) -> str:
+    if summary is None:
+        return ""
+    html = []
+    if summary.sightings:
+        html.append(
+            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
+            'Known issues seen again</h3><ul style="margin:0;padding-left:18px;">'
+        )
+        for row in summary.sightings:
+            ticket = _escape(row.identifier)
+            if row.url.startswith(("https://", "http://")):
+                ticket = f'<a href="{_escape(row.url)}">{ticket}</a>'
+            html.append(f"<li>{ticket} — {_escape(row.details())}</li>")
+        html.append("</ul>")
+    html.append(f'<p style="margin:16px 0 0 0;">{_escape(summary.weekly_line())}</p>')
+    return "".join(html)
+
+
 def render_qa_divergence_html(
     report: Any,
     plaintext_body: str,
     filing_results: Any = None,
+    *,
+    memory_summary: QAMemorySummary | None = None,
 ) -> str:
     """Render a QA divergence report as styled HTML.
 
@@ -964,6 +1004,7 @@ def render_qa_divergence_html(
             f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
             f"{class_html}"
             f"{wo_html}"
+            f"{_render_qa_memory_html(memory_summary)}"
         )
 
         return _EMAIL_SHELL.format(
@@ -984,6 +1025,8 @@ def render_qa_tech_health_html(
     report: Any,
     plaintext_body: str,
     filing_results: Any = None,
+    *,
+    memory_summary: QAMemorySummary | None = None,
 ) -> str:
     """Render a QA technical-health report as styled HTML.
 
@@ -1056,6 +1099,7 @@ def render_qa_tech_health_html(
             f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
             f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
             f"{anomaly_html}"
+            f"{_render_qa_memory_html(memory_summary)}"
         )
 
         return _EMAIL_SHELL.format(

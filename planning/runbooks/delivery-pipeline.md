@@ -27,6 +27,8 @@ Only `main` exists. Every merge to `main` deploys to staging (Railway backend, V
 
 **Blocked on a decision?** `python3 scripts/afx.py block AFX-<n> "<the question>"`. It moves the ticket to Blocked, adds `needs-wilson` and posts the question once, however often it is retried. Then stop; don't guess.
 
+**Nothing needs changing after pickup?** Coding agents and the fleet PE run `python3 scripts/afx.py block AFX-<n> "<evidence and recommendation to close>"` and stop without a PR. Include what you checked and why it shows no change is needed. That hands the ticket back to Wilson in Blocked instead of leaving it In Progress with no PR. Wilson decides whether to close it.
+
 ### How the claim works
 
 Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claude Code on his laptop, standalone Claude or Devin sessions, the Devin Product Engineer bot's sessions, and the hosted fleet PE.
@@ -65,9 +67,12 @@ Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claud
 2. `CI required` passed on the PR's latest commit;
 3. the PR has no merge conflict with `main`;
 4. if the ticket has **Risk: Money-path** (code that places, sizes or closes orders, the kill switch, OANDA and user credentials, the validation and risk gates), Wilson has approved the PR's latest commit;
-5. if the PR changes pipeline paths, `agentfx-reviewer[bot]` or Wilson has approved the PR's latest commit.
+5. if the PR touches `migrations/`, its branch includes the latest `main`;
+6. if the PR changes pipeline paths, `agentfx-reviewer[bot]` or Wilson has approved the PR's latest commit.
 
 When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash) pinned to that commit. A new push re-runs everything.
+
+- **Migration PRs:** If `main` advances, merge `main` into your branch, resolve any divergent migrations, and push so CI tests the combined history. The fleet bot checks the pinned commit against live `main` again before squashing it; it does not leave migration PRs waiting for a later auto-merge. Other PRs don't need to be up to date.
 
 - **Normal risk:** auto-merges on green, no human review, unless the diff touches a path in `.github/CODEOWNERS`.
 - **Money-path code:** `.github/CODEOWNERS` lists the files that place, size and close orders, the kill switch, credentials, and the validation and risk gates (plus `CODEOWNERS` itself, so the list can't be dropped). Any PR touching them needs Wilson's code-owner review, whatever the ticket's Risk label.
@@ -99,6 +104,8 @@ The OANDA practice key never reaches unreviewed PR code: on PRs, the tests that 
 ## 6. Deploy and Done
 
 A merge to `main` starts `deploy.yml`: plan, Railway + Vercel deploys, staging verification, then the `deployed/staging` tag moves to the verified commit. Its "Sync tickets" job (deploy sync, `scripts/afx.py deploy-sync`) then reads every PR merged since the previous successful `deployed/staging` commit:
+
+Before either deployment can start, the plan checks that the target commit (including a manual retry's SHA) has exactly one Alembic migration head. If it has two heads, the workflow stops with "two migration heads" and lists the revisions. A rejected migration graph counts as a backend deploy failure in ticket sync. Fix the graph on `main` before deploying again.
 
 Railway's service settings for the backend (Dockerfile builder, `/health` check, restart policy) live in `.railway/railway.ts`. The backend deploy job plans that file against staging and applies any difference before `railway up`; a failed plan or apply fails the backend deploy like any other failure. Change those settings in the file through a PR, never in the Railway dashboard.
 

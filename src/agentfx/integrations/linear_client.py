@@ -68,6 +68,20 @@ def evidence_pnl_key(evidence_id: str) -> str:
     return evidence_id.removeprefix(TRADE_EXIT_EVIDENCE_PREFIX)
 
 
+def evidence_after(
+    evidence: tuple[FindingEvidence, ...], effective_at: datetime
+) -> tuple[bool, tuple[FindingEvidence, ...]]:
+    """Return whether any evidence was dated and the items after the decision."""
+    dated = {
+        item.id: (item, time)
+        for item in evidence
+        if (time := _parse_timestamp(item.observed_at)) is not None
+    }
+    return bool(dated), tuple(
+        item for item, time in dated.values() if time > effective_at
+    )
+
+
 def total_evidence_pnl(items: tuple[FindingEvidence, ...]) -> float | None:
     pnls: dict[str, float] = {}
     for item in items:
@@ -227,20 +241,13 @@ def file_case_finding(
                     raise RuntimeError(
                         f"Missing valid Linear completion date for {canonical}"
                     )
-                dated = {
-                    item.id: (item, time)
-                    for item in evidence
-                    if (time := _parse_timestamp(item.observed_at)) is not None
-                }
-                if not dated:
+                has_dated, post_fix_items = evidence_after(evidence, effective)
+                if not has_dated:
                     verdict = "undated_evidence"
                     return result(
                         "skipped:undated_evidence",
                         reason="No dated observation evidence to compare with the fix.",
                     )
-                post_fix_items = tuple(
-                    item for item, time in dated.values() if time > effective
-                )
                 if not post_fix_items:
                     verdict = "explained"
                     return result("skipped:explained")
@@ -692,6 +699,48 @@ def read_team_issues(client: requests.Session, team_key: str) -> list[dict]:
         lambda after: _gql(client, query, {"teamKey": team_key, "after": after})[
             "issues"
         ]
+    )
+
+
+def count_qa_closures(
+    client: requests.Session, team_key: str, *, since: datetime, through: datetime
+) -> tuple[int, int]:
+    """Return (Duplicate or Canceled, total closed) for QA-filed issues."""
+    query = """
+    query QAClosures($teamKey: String!, $since: DateTimeOrDuration!, $after: String) {
+      issues(first: 50, after: $after, includeArchived: true,
+             filter: { team: { key: { eq: $teamKey } }, updatedAt: { gte: $since },
+                       labels: { name: { in: ["agent-filed", "QA agent"] } } }) {
+        nodes { id completedAt canceledAt state { name type } labels { nodes { name } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+    """
+    issues = _paginated_nodes(
+        lambda after: _gql(
+            client,
+            query,
+            {"teamKey": team_key, "since": since.isoformat(), "after": after},
+        )["issues"]
+    )
+    closed: dict[str, str] = {}
+    for issue in issues:
+        labels = {label["name"] for label in issue["labels"]["nodes"]}
+        if not {"agent-filed", "QA agent"} <= labels:
+            continue
+        state = _issue_state(issue, allow_archived=True)
+        if state == "done":
+            closed_at = _parse_timestamp(issue.get("completedAt"))
+        elif state in {"canceled", "duplicate"}:
+            closed_at = _parse_timestamp(issue.get("canceledAt"))
+            if closed_at is None and state == "duplicate":
+                closed_at = _parse_timestamp(issue.get("completedAt"))
+        else:
+            continue
+        if closed_at is not None and since <= closed_at <= through:
+            closed[issue["id"]] = state
+    return sum(state in {"duplicate", "canceled"} for state in closed.values()), len(
+        closed
     )
 
 

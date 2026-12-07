@@ -642,6 +642,17 @@ class TestDispatchNarrative:
         assert "[NEEDS WILSON]" not in narrative
         assert "ambiguous" in narrative.lower()
 
+    def test_no_change_hands_the_ticket_back_with_evidence(self):
+        narrative = platform_engineer._render_dispatch_narrative(
+            issue=_issue(identifier="AFX-201")
+        )
+        assert "If nothing needs changing" in narrative
+        assert (
+            'python3 scripts/afx.py block AFX-201 "<evidence and recommendation to close>"'
+            in narrative
+        )
+        assert "stop without opening a PR" in narrative
+
     def test_comments_appear_oldest_first_after_description(self):
         iss = _issue()
         iss.comments = [

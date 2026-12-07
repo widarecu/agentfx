@@ -7,7 +7,8 @@ A PR passes when:
   3. it has no merge conflict with `main` (AFX-162),
   4. if the ticket carries the Money-path label, Wilson's latest review
      is an approval of the PR's current head commit, and
-  5. if it changes delivery pipeline paths, the independent reviewer App
+  5. if it touches migrations, its branch includes the current main, and
+  6. if it changes delivery pipeline paths, the independent reviewer App
      or Wilson has approved the current head commit.
 
 Anything missing, ambiguous, unknown or unreachable fails closed, and so
@@ -76,6 +77,7 @@ DEFAULT_APPROVER = "widarecu"
 REVIEW_PENDING_PHRASE = "independent review pending"
 REVIEW_CHANGES_PHRASE = "independent review requested changes"
 REVIEW_GAVE_UP_PHRASE = "independent reviewer gave up"
+MIGRATIONS_CURRENT_PHRASE = "migration branch includes main"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
 CODEOWNERS_ENTRY = "/.github/CODEOWNERS"
@@ -251,6 +253,25 @@ def evaluate_pipeline_review(
     return replace(decision, ok=False, reason=reason)
 
 
+def touches_migrations(files: list[dict], changed_files: object) -> bool:
+    """An incomplete file list cannot prove that the PR leaves migrations alone."""
+    if pipeline_paths.files_may_be_truncated(changed_files, len(files)):
+        return True
+    for file in files:
+        filename = file.get("filename")
+        previous = file.get("previous_filename")
+        if not isinstance(filename, str) or not filename:
+            return True
+        if previous is not None or file.get("status") == "renamed":
+            if not isinstance(previous, str) or not previous:
+                return True
+            if previous.startswith("migrations/"):
+                return True
+        if filename.startswith("migrations/"):
+            return True
+    return False
+
+
 @dataclass
 class MergeAction:
     """What the workflow does with auto-merge after a check."""
@@ -258,19 +279,31 @@ class MergeAction:
     enable: bool = False
     disable: bool = False
     sha: str = ""
+    migrations: bool = False
 
 
 def merge_action(
-    pr: dict, decision: Decision, repo: str, ci_passed: bool
+    pr: dict,
+    decision: Decision,
+    repo: str,
+    ci_passed: bool,
+    *,
+    migrations: bool = False,
 ) -> MergeAction:
     """Enable only on a fresh pass with CI already green and no review
     still requested, so the merge follows this check (an approval re-runs
     it via the review relay); turn off any auto-merge this check didn't
     grant."""
     awaiting_review = bool(pr.get("requested_reviewers") or pr.get("requested_teams"))
+    armed = bool(pr.get("auto_merge"))
     if auto_merge_eligible(pr, decision, repo) and ci_passed and not awaiting_review:
-        return MergeAction(enable=not pr.get("auto_merge"), sha=pr["head"]["sha"])
-    return MergeAction(disable=bool(pr.get("auto_merge")))
+        return MergeAction(
+            enable=migrations or not armed,
+            disable=migrations and armed,
+            sha=pr["head"]["sha"],
+            migrations=migrations,
+        )
+    return MergeAction(disable=armed)
 
 
 def auto_merge_eligible(pr: dict, decision: Decision, repo: str) -> bool:
@@ -357,11 +390,12 @@ class GitHub:
                 return out
             page += 1
 
-    def main_moved_at(self) -> str | None:
-        """When `main`'s latest commit landed (its committer date)."""
+    def main_tip(self) -> tuple[str | None, str | None]:
+        """The SHA and committer date of the same main commit."""
         body = self._call("GET", f"/branches/{TARGET_BRANCH}")
-        commit = ((body or {}).get("commit") or {}).get("commit") or {}
-        return (commit.get("committer") or {}).get("date")
+        tip = (body or {}).get("commit") or {}
+        commit = tip.get("commit") or {}
+        return tip.get("sha"), (commit.get("committer") or {}).get("date")
 
     def policy_status(self, sha: str) -> dict | None:
         """The latest `pr-policy` status on `sha`, if any."""
@@ -409,6 +443,27 @@ class GitHub:
             if p.get("state") == "open" and (p.get("head") or {}).get("sha") == sha
         ]
 
+    def migration_base_if_current(self, sha: str) -> str | None:
+        """Return the exact main SHA compared, or None if the PR is behind it."""
+        ref = urllib.parse.quote(sha, safe="")
+        body = self._call("GET", f"/compare/{TARGET_BRANCH}...{ref}?per_page=1")
+        if isinstance(body, dict):
+            status = body.get("status")
+            behind = body.get("behind_by")
+            if type(behind) is int:
+                if status in ("ahead", "identical") and behind == 0:
+                    base_commit = body.get("base_commit")
+                    base = (
+                        base_commit.get("sha")
+                        if isinstance(base_commit, dict)
+                        else None
+                    )
+                    if isinstance(base, str) and re.fullmatch(r"[0-9a-f]{40}", base):
+                        return base
+                if status in ("behind", "diverged") and behind > 0:
+                    return None
+        raise GitHubError(f"could not verify migration branch against {TARGET_BRANCH}")
+
     def ci_passed(self, sha: str) -> bool:
         """The latest `CI required` run on `sha` concluded success."""
         body = self._call(
@@ -446,21 +501,28 @@ def _has_review_after(github: GitHub, number: int, written: datetime | None) -> 
     return any(_after(r.get("submitted_at"), written) for r in github.reviews(number))
 
 
-def needs_recheck(github: GitHub, pr: dict, main_moved_at: str | None) -> bool:
+def needs_recheck(
+    github: GitHub, pr: dict, main_sha: str | None, main_moved_at: str | None
+) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
-    its conflict or pipeline-review state: never checked; says conflicted
-    but no longer is; clean with an unresolved pipeline-review
+    its migration base, conflict or pipeline-review state: never checked;
+    says conflicted but no longer is; clean with an unresolved pipeline-review
     status and a review submitted since (missed relay); conflicted, the
     status doesn't say so and `main` moved since it was written; or
     conflicted and reviewed since (the relay never ran). Each re-check
     writes a newer status, so none of these repeats by itself."""
     mergeable = pr.get("mergeable")
+    status = github.policy_status(pr["head"]["sha"])
+    description = (status or {}).get("description") or ""
+    if MIGRATIONS_CURRENT_PHRASE in description and (
+        not main_sha
+        or not description.endswith(f"{MIGRATIONS_CURRENT_PHRASE} {main_sha}")
+    ):
+        return True
     if mergeable is None:
         return False  # GitHub hasn't decided yet; the next sweep looks again
-    status = github.policy_status(pr["head"]["sha"])
     if status is None:
         return True
-    description = status.get("description") or ""
     says_conflict = dr.PR_CONFLICT_PHRASE in description
     written = _when(status.get("updated_at") or status.get("created_at"))
     if mergeable is True:
@@ -483,13 +545,13 @@ def sweep(github: GitHub) -> tuple[list[int], int]:
     again), so a sweep right after a push to `main` stays short; one
     unreadable PR is logged and the rest are still swept."""
     numbers = github.open_pulls()
-    main_moved_at = github.main_moved_at() if numbers else None
+    main_sha, main_moved_at = github.main_tip() if numbers else (None, None)
     due: list[int] = []
     failed = 0
     for number in numbers:
         try:
             pr = github.pull(number)
-            if _in_scope(pr) and needs_recheck(github, pr, main_moved_at):
+            if _in_scope(pr) and needs_recheck(github, pr, main_sha, main_moved_at):
                 due.append(number)
         except GitHubError as err:
             failed += 1
@@ -512,6 +574,7 @@ def check(
         return EXIT_OK, MergeAction()
     pr = github.settled_pull(number, pr)
     sha = pr["head"]["sha"]
+    migrations = False
     try:
         sharing = sorted(set(github.pulls_for_sha(sha)) - {number})
         if sharing:
@@ -521,9 +584,25 @@ def check(
             reviews = github.reviews(number)
             decision = evaluate(pr, reviews, linear, approver)
             if decision.ok:
-                decision = evaluate_pipeline_review(
-                    decision, pr, github.files(number), reviews, approver, reviewer
-                )
+                files = github.files(number)
+                migrations = touches_migrations(files, pr.get("changed_files"))
+                main_sha = github.migration_base_if_current(sha) if migrations else None
+                if migrations and main_sha is None:
+                    decision = replace(
+                        decision,
+                        ok=False,
+                        reason="Migration PR is behind main: merge main into your "
+                        "branch, resolve any migration heads, and push to rerun CI.",
+                    )
+                else:
+                    decision = evaluate_pipeline_review(
+                        decision, pr, files, reviews, approver, reviewer
+                    )
+                    if migrations and decision.ok:
+                        decision = replace(
+                            decision,
+                            reason=f"{decision.reason}; {MIGRATIONS_CURRENT_PHRASE} {main_sha}",
+                        )
         ci_passed = decision.ok and github.ci_passed(sha)
     except (ld.LinearError, GitHubError) as err:
         github.set_status(sha, "error", f"could not check, re-run: {err}")
@@ -531,7 +610,7 @@ def check(
         return EXIT_ERROR, MergeAction(disable=bool(pr.get("auto_merge")))
     github.set_status(sha, "success" if decision.ok else "failure", decision.reason)
     print(f"#{number}: {'pass' if decision.ok else 'FAIL'}: {decision.reason}")
-    action = merge_action(pr, decision, repo, ci_passed)
+    action = merge_action(pr, decision, repo, ci_passed, migrations=migrations)
     return (EXIT_OK if decision.ok else EXIT_FAILED), action
 
 
@@ -555,6 +634,9 @@ def main(
     target.add_argument("--pr", type=int)
     target.add_argument("--head-sha")
     target.add_argument(
+        "--migration-head", help="verify this pinned migration PR head includes main"
+    )
+    target.add_argument(
         "--sweep",
         action="store_true",
         help="re-check open PRs whose status is out of date with their conflict state",
@@ -577,6 +659,11 @@ def main(
         if not args.repo:
             raise GitHubError("--repo or GITHUB_REPOSITORY is required")
         github = github or GitHub(os.environ.get("GH_TOKEN", "").strip(), args.repo)
+        if args.migration_head:
+            if github.migration_base_if_current(args.migration_head) is None:
+                print("Migration PR is behind main: merge main into your branch.")
+                return EXIT_FAILED
+            return EXIT_OK
         linear = linear or ld.LinearClient.from_env()
         failed = 0
         if args.sweep:
@@ -590,6 +677,7 @@ def main(
         enable: list[str] = []
         shas: list[str] = []
         disable: list[str] = []
+        migration_prs: list[str] = []
         for number in numbers:
             try:
                 result, action = check(
@@ -605,6 +693,8 @@ def main(
             if action.enable:
                 enable.append(str(number))
                 shas.append(action.sha)
+                if action.migrations:
+                    migration_prs.append(str(number))
             if action.disable:
                 disable.append(str(number))
     except (ld.LinearError, GitHubError) as err:
@@ -622,6 +712,8 @@ def main(
         sha=" ".join(shas),
         disable=" ".join(disable),
     )
+    if migration_prs:
+        _write_outputs(args.output, migration_prs=" ".join(migration_prs))
     return code
 
 

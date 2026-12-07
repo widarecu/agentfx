@@ -8,6 +8,7 @@ name: Deploy
 # * Every push to main runs, docs-only included: `plan` compares the commit
 #   with the `deployed/staging` tag and deploys only the components whose
 #   source changed. Nothing to deploy is an explicit success after verify.
+#   Before any deployment, the target must have exactly one migration head.
 # * `verify` checks backend /health and the frontend's /source-sha.txt
 #   report the deployed source SHA (or, for an unchanged component, a SHA
 #   with the same component source) and that the frontend URL serves.
@@ -61,6 +62,7 @@ jobs:
       backend: ${{ steps.plan.outputs.backend }}
       frontend: ${{ steps.plan.outputs.frontend }}
       stale: ${{ steps.plan.outputs.stale }}
+      migration_check: ${{ steps.migration-check.outcome }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -72,6 +74,28 @@ jobs:
         run: python3 scripts/deploy_staging.py plan --sha "$TARGET_SHA"
         env:
           TARGET_SHA: ${{ inputs.sha || github.sha }}
+
+      - uses: actions/setup-python@v5
+        if: steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Install the migration check dependencies
+        if: steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'
+        run: |
+          mapfile -t pins < <(grep -E '^(alembic|sqlalchemy)==' requirements-api.txt)
+          python3 -m pip install "${pins[@]}"
+
+      - name: Check target has a single migration head
+        id: migration-check
+        if: steps.plan.outputs.backend == 'true' || steps.plan.outputs.frontend == 'true'
+        run: |
+          target_dir="$RUNNER_TEMP/migration-check"
+          git worktree add --detach "$target_dir" "$TARGET_SHA"
+          cd "$target_dir"
+          python3 "$GITHUB_WORKSPACE/scripts/deploy_staging.py" migration-heads
+        env:
+          TARGET_SHA: ${{ steps.plan.outputs.sha }}
 
   # ---------------------------------------------------------------------------
   # Deploy backend to Railway (only when its source changed)
@@ -317,6 +341,7 @@ jobs:
         run: >-
           python3 scripts/deploy_staging.py summary --sha "$TARGET_SHA"
           --plan-result "$PLAN_RESULT" --kind "$KIND" --base-sha "$BASE_SHA"
+          --migration-check-result "$MIGRATION_CHECK_RESULT"
           --backend-planned "$BACKEND_PLANNED" --frontend-planned "$FRONTEND_PLANNED"
           --backend-result "$BACKEND_RESULT" --frontend-result "$FRONTEND_RESULT"
           --verify-result "$VERIFY_RESULT" --backend-detail "$BACKEND_DETAIL"
@@ -326,6 +351,7 @@ jobs:
         env:
           TARGET_SHA: ${{ needs.plan.outputs.sha || inputs.sha || github.sha }}
           PLAN_RESULT: ${{ needs.plan.result }}
+          MIGRATION_CHECK_RESULT: ${{ needs.plan.outputs.migration_check }}
           KIND: ${{ needs.plan.outputs.kind }}
           BASE_SHA: ${{ needs.plan.outputs.base_sha }}
           BACKEND_PLANNED: ${{ needs.plan.outputs.backend }}

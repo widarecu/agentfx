@@ -2575,9 +2575,10 @@ def _render_outcome_comment(
         else:
             lines += ["", "It left no final message."]
         next_step = (
-            "Left In Progress and labelled `needs-wilson`: decide whether the "
-            "ticket is already done or needs another attempt. To retry, remove "
-            "the label and move it to Ready."
+            "Decide whether the ticket should be closed or needs another attempt. "
+            "A successful `afx block` has already handed it back to you; otherwise it may "
+            "still be In Progress. To retry, remove "
+            "the `needs-wilson` label and move it to Ready."
         )
     else:
         lines = [

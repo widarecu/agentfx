@@ -65,6 +65,9 @@ HARD RULES:
    Money-path means trading code (orders, sizing, kill switch, credentials,
    validation and risk gates); pipeline work and docs are Normal.
    Ask questions on the ticket with `afx.py block`, never in an empty PR.
+   If nothing needs changing, run `python3 scripts/afx.py block AFX-<n>
+   "<evidence and recommendation to close>"` for the claimed ticket,
+   then stop without opening a PR. Wilson decides whether to close it.
 
 5. Keep scope tight — only touch the files the kickoff message
    names, plus their tests. No drive-by refactors.
@@ -146,7 +149,7 @@ Every 10 minutes the backend reads each running session's status and its newest 
 | What the session reports | Outcome | What the backend does |
 |---|---|---|
 | The session has settled (idle, or terminated) and GitHub has a pull request whose head is the run's branch (`agent_branch`) | PR opened | Row `pr_open` with GitHub's link; closing `response` activity with PR link + summary (and follow-up findings filed into Triage); session stays unarchived while `CI required` is watched, then archived once CI passes, the PR closes, or fix attempts exhaust |
-| `session.status_idle`, stop reason `end_turn`, no PR | Completed without a PR | Row `completed_no_pr` (not a failure; `tests_failed` if the final message says tests still fail), summary starting `[session-outcome] completed_without_pr`; session archived; closing `response` activity (or one fallback PE comment if activity delivery fails) with the final message (trimmed, secrets removed); follow-up findings filed into Triage; ticket stays In Progress with `needs-wilson` |
+| `session.status_idle`, stop reason `end_turn`, no PR | Completed without a PR | Row `completed_no_pr` (not a failure; `tests_failed` if the final message says tests still fail), summary starting `[session-outcome] completed_without_pr`; session archived; closing `response` activity (or one fallback PE comment if activity delivery fails) with the final message (trimmed, secrets removed); follow-up findings filed into Triage; no status change by the backend (a successful `afx block` has already set Blocked) |
 | `session.error` with retry status `terminal` or `exhausted`, or idle with `retries_exhausted` | Failed | Row `workspace_failed` with summary starting `[session-outcome] failed <error type>`; session archived; closing `error` activity (or one fallback PE comment) with the reason in plain words; In Progress with `needs-wilson` |
 | Idle with `requires_action` | Waiting | Row stays `running`; one `elicitation` activity is sent on the Linear agent session (`elicitation_sent_at` prevents repeats); session stays unarchived so Wilson's `prompted` reply resumes the same session |
 | Running, rescheduled, an error still `retrying`, or anything the backend does not recognise | Still working | Row stays `running`; the 4-hour sweeper reclaims it with a closing `error` activity if it never settles |

@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+from agentfx.integrations.deploy_sync import classify
+
 _REPO = Path(__file__).resolve().parents[3]
 _SCRIPT = _REPO / "scripts" / "deploy_staging.py"
 
@@ -1004,6 +1006,30 @@ def test_summary_plan_failure_reports_nothing_run():
         "not-run",
         "not-run",
     )
+
+
+def test_migration_check_failure_is_a_backend_failure_for_ticket_sync():
+    result = _summary(
+        plan_result="failure",
+        migration_check_result="failure",
+        backend_result="skipped",
+        frontend_result="skipped",
+        verify_result="skipped",
+        record_result="skipped",
+        recorded=False,
+    )
+    assert result["tag"] == "unchanged"
+    assert result["outcome"] == "failure"
+    assert result["backend"] == "failed"
+    assert "Migration head check failed" in result["backend_detail"]
+    assert result["frontend"] == result["verify"] == "not-run"
+    verdict = classify(
+        ds.ticket_outcomes(
+            result["outcome"], result["backend"], result["frontend"], result["verify"]
+        )
+    )
+    assert verdict.kind == "failure"
+    assert verdict.failed == ("backend",)
 
 
 def test_summary_stale_sha_is_not_a_failure_and_keeps_the_tag():
