@@ -602,6 +602,11 @@ Zero-trade silence IS a divergence:
 Output must be a QADivergenceReport. Headline + 2-5 sentence
 summary + classifications list + work_orders list.
 
+Before confirming a paper-trading finding, verify it against the evidence
+service and cite the evidence IDs. The snapshot comes from that service.
+If the evidence shows designed behaviour, say so and do not propose a fix.
+If the evidence is insufficient, say what remains unverified.
+
 If the snapshot is not enough, request more evidence by setting evidence_question
 to one of trades, orders, equity, runner_decisions or agent_decisions for this run.
 For example, request trades with exit_reason "stop" to review stop exits; do not

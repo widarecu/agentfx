@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Agent-facing Linear commands (AFX-118, AFX-122).
+"""Agent-facing delivery and evidence commands.
 
     python scripts/afx.py start AFX-123 --taker "Devin" --link <session-url>
     python scripts/afx.py block AFX-123 "Which pair should this use?"
@@ -10,6 +10,7 @@
     python scripts/afx.py deploy-sync recover
     python scripts/afx.py reconcile --previous previous/digest.json \
         --state-out digest.json
+    python scripts/afx.py evidence whoami
 
 `start` is the one shared claim (AFX-142): of all takers racing for a
 Ready ticket exactly one wins (Ready -> In Progress, one comment naming
@@ -47,7 +48,11 @@ import sys
 import time
 import uuid
 from datetime import UTC, datetime
+from http.client import HTTPException
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -61,6 +66,7 @@ EXIT_REFUSED = 1
 EXIT_ERROR = 2
 
 OUTCOMES = ("success", "failure", "skipped", "cancelled", "")
+_STAGING_EVIDENCE_URL = "https://agentfx-staging.up.railway.app"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -95,7 +101,99 @@ def _parser() -> argparse.ArgumentParser:
     request.add_argument("action", choices=("run",))
     _add_deploy_sync(sub)
     _add_reconcile(sub)
+    _add_evidence(sub)
     return parser
+
+
+def _add_evidence(sub) -> None:
+    evidence = sub.add_parser("evidence", help="Read staging paper-run evidence")
+    actions = evidence.add_subparsers(dest="action", required=True)
+    whoami = actions.add_parser("whoami", help="Identify the current evidence agent")
+    whoami.set_defaults(path="/whoami")
+    runs = actions.add_parser("runs", help="List paper runs")
+    runs.set_defaults(path="/runs")
+    runs.add_argument("--status")
+    runs.add_argument("--pair")
+    trade = actions.add_parser("trade", help="Read one trade")
+    trade.add_argument("trade_id")
+    trade.set_defaults(path="/trades/{id}")
+    for name in ("run", "trades", "orders", "equity", "decisions"):
+        action = actions.add_parser(name)
+        action.add_argument("run_id")
+        suffix = "" if name == "run" else f"/{name}"
+        action.set_defaults(path="/runs/{id}" + suffix)
+        if name in ("trades", "equity"):
+            action.add_argument("--from", metavar="DATETIME")
+            action.add_argument("--to", metavar="DATETIME")
+        if name == "trades":
+            action.add_argument("--exit-reason")
+        if name == "decisions":
+            action.add_argument("--source", choices=("runner", "agents"), required=True)
+        if name != "run":
+            _add_evidence_pagination(action)
+    _add_evidence_pagination(runs)
+
+
+def _add_evidence_pagination(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--cursor")
+
+
+class _NoEvidenceRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _read_evidence(args: argparse.Namespace) -> int:
+    key = os.environ.get("AFX_EVIDENCE_KEY", "").strip()
+    if not key:
+        print("afx evidence: error: set AFX_EVIDENCE_KEY", file=sys.stderr)
+        return EXIT_ERROR
+
+    base_url = os.environ.get("AFX_EVIDENCE_URL") or _STAGING_EVIDENCE_URL
+    item_id = getattr(args, "run_id", None) or getattr(args, "trade_id", None)
+    path = args.path.format(id=quote(item_id, safe="") if item_id else "")
+    filters = {
+        name: value
+        for name in (
+            "status",
+            "pair",
+            "exit_reason",
+            "from",
+            "to",
+            "source",
+            "limit",
+            "cursor",
+        )
+        if (value := getattr(args, name, None)) is not None
+    }
+    url = f"{base_url.rstrip('/')}/api/v1/evidence{path}"
+    if filters:
+        url += "?" + urlencode(filters)
+    try:
+        base = urlsplit(base_url)
+        if (
+            base.scheme not in ("http", "https")
+            or not base.hostname
+            or base.username is not None
+            or base.query
+            or base.fragment
+        ):
+            raise ValueError
+        request = Request(url, headers={"X-AFX-Evidence-Key": key}, method="GET")
+        with build_opener(_NoEvidenceRedirects()).open(request, timeout=15) as response:
+            answer = json.dumps(json.load(response), ensure_ascii=False)
+        if key in answer:
+            raise ValueError
+    except HTTPError as exc:
+        exc.close()
+        print(f"afx evidence: error: HTTP {exc.code}", file=sys.stderr)
+        return EXIT_ERROR
+    except (URLError, OSError, HTTPException, ValueError):
+        print("afx evidence: error: could not read evidence response", file=sys.stderr)
+        return EXIT_ERROR
+    print(answer)
+    return EXIT_OK
 
 
 def _add_reconcile(sub) -> None:
@@ -449,6 +547,8 @@ def main(
     claims: claim_store.ClaimStore | None = None,
 ) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "evidence":
+        return _read_evidence(args)
     if args.command == "deploy-sync":
         return deploy_sync(args)
     if args.command == "reconcile":

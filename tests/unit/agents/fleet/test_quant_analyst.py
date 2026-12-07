@@ -326,6 +326,12 @@ def test_trade_free_run_cites_when_silence_threshold_was_crossed(evidence_db):
     assert qa._snapshot_run(db, run_id=run.id, now=deadline)["run_silence"] is None
 
 
+def test_qa_verifies_paper_trading_findings_before_confirming():
+    assert "verify it against the evidence" in qa._SYSTEM_PROMPT
+    assert "cite the evidence IDs" in qa._SYSTEM_PROMPT
+    assert "designed behaviour, say so and do not propose a fix" in qa._SYSTEM_PROMPT
+
+
 def test_qa_asks_for_stop_exits_outside_snapshot_and_cites_them(evidence_db):
     from agentfx.agents.fleet.llm import LLMCallResult
     from agentfx.api.models import EvidenceCall, Run, RunEnvironment, Trade
