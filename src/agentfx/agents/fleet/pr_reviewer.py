@@ -1468,23 +1468,25 @@ def _review_one(
     estimate = llm.estimate_max_call_cost(
         model, len(user), MAX_OUTPUT_TOKENS, system_chars=len(SYSTEM_PROMPT)
     )
+    if estimate > daily_budget:
+        row.verdict, row.review_body = "COMMENT", COST_NOTICE
+        db.commit()
+        _publish(db, gh, row, pr, reviewer)
+        return
     if daily_pauses_to_recheck and cost + estimate > daily_budget:
         row.attempts -= 1
+        pause_reason = next(iter(daily_pauses_to_recheck.values()))
         _pause(
             db,
             gh,
             row,
             pr,
             now,
-            next(iter(daily_pauses_to_recheck.values())),
+            pause_reason,
             reviewer,
             starts_pause=False,
         )
-        return
-    if estimate > daily_budget:
-        row.verdict, row.review_body = "COMMENT", COST_NOTICE
-        db.commit()
-        _publish(db, gh, row, pr, reviewer)
+        daily_pauses_to_recheck[row.id] = pause_reason
         return
     if cost + estimate > daily_budget:
         row.attempts -= 1
