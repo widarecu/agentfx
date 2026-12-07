@@ -82,6 +82,7 @@ class FakeGitHub:
         self.posts.append((number, sha, event, body))
         self.pr_reviews[number].append(
             {
+                "id": len(self.posts),
                 "commit_id": sha,
                 "state": {
                     "APPROVE": "APPROVED",
@@ -92,6 +93,13 @@ class FakeGitHub:
                 "body": body,
             }
         )
+
+    def update_review(self, number, review_id, body):
+        for review in self.pr_reviews[number]:
+            if review.get("id") == review_id:
+                review["body"] = body
+                return
+        raise AssertionError("No such review")
 
 
 def _result(output=None, *, cost=0.2, reason=None):
@@ -618,6 +626,186 @@ def test_daily_caps_pause_before_next_model_call(sweep, monkeypatch, limit):
         assert cap in body
         assert "2026-11-30 00:00 UTC" in body
         assert "Wilson can approve" in body
+
+
+@pytest.mark.parametrize(
+    ("reason", "budget", "count", "raised_budget", "raised_count"),
+    [
+        (reviewer.DAILY_BUDGET, 0.2, 3, 0.4, 3),
+        (reviewer.DAILY_REVIEW_CAP, 1.0, 1, 1.0, 2),
+        (reviewer.DAILY_BUDGET, 0.2, 1, 0.4, 2),
+    ],
+)
+def test_daily_cap_recovers_only_with_room_for_review(
+    sweep, monkeypatch, reason, budget, count, raised_budget, raised_count
+):
+    db, gh, _, call, comment = sweep
+    gh.add(8)
+    usd_setting = "AGENT_REVIEWER_MAX_USD_PER_DAY"
+    count_setting = "AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, usd_setting, budget)
+    monkeypatch.setattr(reviewer.settings, count_setting, count)
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    _, paused = _rows(db)
+    assert paused.last_error == reason
+    assert paused.pause_notified
+
+    # Positive remaining spend is not enough; an unchanged count cap also holds.
+    if raised_budget > budget:
+        monkeypatch.setattr(reviewer.settings, usd_setting, 0.25)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert paused.pause_day == NOW.date()
+    assert paused.pause_notified
+    assert [post[2] for post in gh.posts] == ["APPROVE", "COMMENT"]
+    call.assert_called_once()
+    comment.assert_called_once()
+
+    monkeypatch.setattr(reviewer.settings, usd_setting, raised_budget)
+    monkeypatch.setattr(reviewer.settings, count_setting, raised_count)
+    gh.add(9)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert paused.status == "approved"
+    assert paused.pause_day is None
+    assert paused.pause_notified
+    assert [post[2] for post in gh.posts] == [
+        "APPROVE",
+        "COMMENT",
+        "APPROVE",
+        "COMMENT",
+    ]
+    assert [review["state"] for review in gh.pr_reviews[8]] == ["COMMENTED", "APPROVED"]
+    assert "paused" not in gh.pr_reviews[8][0]["body"]
+    assert call.call_count == 2
+    assert _rows(db)[2].pause_day == NOW.date()
+    assert comment.call_count == 2
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert len(gh.posts) == 4
+    assert call.call_count == comment.call_count == 2
+
+
+def test_daily_budget_recheck_finds_a_review_that_fits(sweep, monkeypatch):
+    db, gh, _, call, comment = sweep
+    gh.add(8)
+    gh.add(9)
+    budget_setting = "AGENT_REVIEWER_MAX_USD_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, budget_setting, 0.2)
+    estimate = Mock(side_effect=[0.1, 0.3, 0.1])
+    monkeypatch.setattr(llm, "estimate_max_call_cost", estimate)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert [row.status for row in _rows(db)] == ["approved", "paused", "paused"]
+
+    monkeypatch.setattr(reviewer.settings, budget_setting, 0.35)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert [row.status for row in _rows(db)] == ["approved", "paused", "approved"]
+    assert [row.pause_day for row in _rows(db)] == [None, None, None]
+    assert [(number, event) for number, _, event, _ in gh.posts] == [
+        (7, "APPROVE"),
+        (8, "COMMENT"),
+        (9, "COMMENT"),
+        (9, "APPROVE"),
+    ]
+    assert call.call_count == 2
+    comment.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("new_estimate", "new_status"),
+    [(0.3, "paused"), (0.4, "skipped_too_large")],
+)
+def test_daily_budget_recheck_continues_past_new_unaffordable_pr(
+    sweep, monkeypatch, new_estimate, new_status
+):
+    db, gh, _, call, comment = sweep
+    gh.add(8)
+    budget_setting = "AGENT_REVIEWER_MAX_USD_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, budget_setting, 0.2)
+    monkeypatch.setattr(
+        llm, "estimate_max_call_cost", Mock(side_effect=[0.1, new_estimate, 0.1])
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    _, paused = _rows(db)
+    assert paused.pause_day == NOW.date()
+
+    gh.add(9)
+    monkeypatch.setattr(gh, "open_pulls", lambda: iter([gh.pulls[9], gh.pulls[8]]))
+    monkeypatch.setattr(reviewer.settings, budget_setting, 0.35)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    _, resumed, new = _rows(db)
+    assert resumed.status == "approved"
+    assert resumed.pause_day is new.pause_day is None
+    assert new.status == new_status
+    _, _, new_event, new_body = gh.posts[2]
+    assert gh.posts[2][0] == 9
+    assert new_event == "COMMENT"
+    if new_status == "skipped_too_large":
+        assert new_body == reviewer.COST_NOTICE
+    else:
+        assert reviewer.DAILY_BUDGET in new_body
+    assert gh.posts[3][:3] == (8, HEAD, "APPROVE")
+    assert call.call_count == 2
+    comment.assert_called_once()
+
+
+def test_skipping_daily_pause_origin_does_not_leave_a_stale_pause(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    gh.add(8)
+    count_setting = "AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, count_setting, 1)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    _, paused = _rows(db)
+    assert paused.pause_day == NOW.date()
+
+    monkeypatch.setattr(reviewer.settings, count_setting, 3)
+    gh.diff.side_effect = [reviewer.ReviewTooLarge, DIFF]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert paused.status == "skipped_too_large"
+    assert paused.pause_day is None
+
+    gh.add(9)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert _rows(db)[2].status == "approved"
+    assert call.call_count == 2
+
+
+@pytest.mark.parametrize("diff_too_large", [False, True])
+def test_daily_pause_origin_moving_during_recheck_does_not_pause_queue(
+    sweep, monkeypatch, diff_too_large
+):
+    db, gh, _, call, comment = sweep
+    gh.add(8)
+    count_setting = "AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, count_setting, 1)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    _, paused = _rows(db)
+    assert paused.pause_day == NOW.date()
+    assert paused.last_error == reviewer.DAILY_REVIEW_CAP
+
+    def move_head(number, _limit):
+        gh.pulls[number] = {
+            **gh.pulls[number],
+            "head": {**gh.pulls[number]["head"], "sha": NEW},
+        }
+        if diff_too_large:
+            raise reviewer.ReviewTooLarge
+        return DIFF
+
+    monkeypatch.setattr(reviewer.settings, count_setting, 3)
+    gh.diff.side_effect = move_head
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert paused.status == "pending"
+    assert paused.last_error == "PR changed during review"
+
+    gh.diff.side_effect = None
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][:3] == (8, NEW, "APPROVE")
+    assert paused.pause_day is None
+    assert paused.pause_notified
+    assert call.call_count == 2
+    comment.assert_called_once()
 
 
 @pytest.mark.parametrize(
