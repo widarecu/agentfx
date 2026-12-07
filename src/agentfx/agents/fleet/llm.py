@@ -145,7 +145,7 @@ class LLMCallResult:
     output_tokens: int
     cache_read_tokens: int
     usd_cost: float
-    skipped_reason: str | None = None  # "no_api_key" | "api_failure" | None
+    skipped_reason: str | None = None
     retryable: bool = False
 
 
@@ -217,9 +217,9 @@ def structured_call(
         # `ValueError: Streaming is required...` pre-flight (seen in
         # Railway logs 2026-10-27T10:41Z). `.stream()` is a context
         # manager that returns the final completed message via
-        # `.get_final_message()`, with the same shape as
-        # `.parse()` returned — so `_extract_parsed` / `_extract_reasoning`
-        # continue to work unchanged downstream.
+        # `.get_final_message()`. Pass the JSON schema without SDK-side
+        # parsing: a cut-off JSON block can end before the stop reason
+        # and usage arrive, and parsing it early would discard both.
         with client.messages.stream(
             model=model,
             max_tokens=max_tokens,
@@ -231,7 +231,12 @@ def structured_call(
                 }
             ],
             messages=[{"role": "user", "content": user}],
-            output_format=schema,
+            output_config={
+                "format": {
+                    "type": "json_schema",
+                    "schema": anthropic.transform_schema(schema),
+                }
+            },
         ) as stream:
             resp = stream.get_final_message()
     except Exception as exc:  # noqa: BLE001 — logged + wrapped
@@ -262,15 +267,17 @@ def structured_call(
     output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
     cache_read = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
     usd = _price_call(model, usage) if usage is not None else 0.0
+    truncated = getattr(resp, "stop_reason", None) == "max_tokens"
 
     return LLMCallResult(
         output=_extract_parsed(resp, schema, output_tokens=output_tokens),
-        reasoning=_extract_reasoning(resp),
+        reasoning="" if truncated else _extract_reasoning(resp),
         model=model,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read,
         usd_cost=usd,
+        skipped_reason="max_tokens" if truncated else None,
     )
 
 
