@@ -217,6 +217,52 @@ def test_evidence_requires_a_key(monkeypatch, capsys):
     assert "set AFX_EVIDENCE_KEY" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("base_url", ["http://evidence.example", "ftp://localhost"])
+def test_evidence_rejects_insecure_remote_urls_before_sending(
+    monkeypatch, capsys, base_url
+):
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "evidence-test-key")
+    monkeypatch.setenv("AFX_EVIDENCE_URL", base_url)
+    monkeypatch.setattr(afx, "Request", pytest.fail)
+    monkeypatch.setattr(afx, "build_opener", pytest.fail)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_ERROR
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "AFX_EVIDENCE_URL must use HTTPS" in err
+
+
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://evidence.example",
+        "http://localhost:8000",
+        "http://127.0.0.1",
+        "http://[::1]",
+    ],
+)
+def test_evidence_allows_https_and_loopback_http(monkeypatch, capsys, base_url):
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "evidence-test-key")
+    monkeypatch.setenv("AFX_EVIDENCE_URL", base_url)
+
+    class Opener:
+        def open(self, request, *, timeout):
+            assert request.full_url == base_url + "/api/v1/evidence/whoami"
+            assert request.get_header("X-afx-evidence-key") == "evidence-test-key"
+            return BytesIO(b'{"items":[]}')
+
+    def build_opener(redirect_handler, *handlers):
+        if base_url.startswith("http:"):
+            (proxy_handler,) = handlers
+            assert proxy_handler.proxies == {}
+        else:
+            assert not handlers
+        return Opener()
+
+    monkeypatch.setattr(afx, "build_opener", build_opener)
+    assert afx.main(["evidence", "whoami"]) == afx.EXIT_OK
+    assert json.loads(capsys.readouterr().out) == {"items": []}
+
+
 @pytest.mark.parametrize(
     ("failure", "diagnostic"),
     [

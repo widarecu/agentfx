@@ -52,7 +52,7 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -173,15 +173,31 @@ def _read_evidence(args: argparse.Namespace) -> int:
     try:
         base = urlsplit(base_url)
         if (
-            base.scheme not in ("http", "https")
-            or not base.hostname
+            not base.hostname
             or base.username is not None
             or base.query
             or base.fragment
         ):
             raise ValueError
+        local_http = base.scheme == "http" and base.hostname in (
+            "localhost",
+            "127.0.0.1",
+            "::1",
+        )
+        if base.scheme != "https" and not local_http:
+            print(
+                "afx evidence: error: AFX_EVIDENCE_URL must use HTTPS "
+                "(HTTP is allowed only for localhost, 127.0.0.1, or ::1)",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         request = Request(url, headers={"X-AFX-Evidence-Key": key}, method="GET")
-        with build_opener(_NoEvidenceRedirects()).open(request, timeout=15) as response:
+        opener = (
+            build_opener(_NoEvidenceRedirects(), ProxyHandler({}))
+            if local_http
+            else build_opener(_NoEvidenceRedirects())
+        )
+        with opener.open(request, timeout=15) as response:
             answer = json.dumps(json.load(response), ensure_ascii=False)
         if key in answer:
             raise ValueError
