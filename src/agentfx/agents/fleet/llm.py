@@ -130,6 +130,7 @@ class LLMCallResult:
     failed (SDK exception). Callers must branch on that and either
     retry later or fall back to a deterministic alternative — the
     orchestrator loop must never crash because of an LLM error.
+    `retryable` identifies API failures eligible for backoff.
 
     Typed as a BaseModel subclass at the call site via `structured_call`'s
     `schema=` argument; the attribute itself is untyped on the
@@ -145,6 +146,7 @@ class LLMCallResult:
     cache_read_tokens: int
     usd_cost: float
     skipped_reason: str | None = None  # "no_api_key" | "api_failure" | None
+    retryable: bool = False
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -253,7 +255,7 @@ def structured_call(
                 type(exc).__name__,
                 exc,
             )
-        return _skipped_result(model, "api_failure")
+        return _skipped_result(model, "api_failure", retryable=_is_retryable(exc))
 
     usage = getattr(resp, "usage", None)
     input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
@@ -283,7 +285,18 @@ def _is_billing_error(exc: Exception) -> bool:
     )
 
 
-def _skipped_result(model: str, reason: str) -> LLMCallResult:
+def _is_retryable(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    return (
+        not isinstance(status, int)
+        or not 400 <= status < 500
+        or status in (408, 409, 429)
+    )
+
+
+def _skipped_result(
+    model: str, reason: str, *, retryable: bool = False
+) -> LLMCallResult:
     return LLMCallResult(
         output=None,
         reasoning="",
@@ -293,6 +306,7 @@ def _skipped_result(model: str, reason: str) -> LLMCallResult:
         cache_read_tokens=0,
         usd_cost=0.0,
         skipped_reason=reason,
+        retryable=retryable,
     )
 
 
@@ -320,14 +334,13 @@ def structured_call_with_backoff(
     API failure.
 
     The SDK already retries 429/5xx inside each call (max_retries=4).
-    This wrapper adds an outer loop that retries the WHOLE call on
-    `skipped_reason="api_failure"` with escalating backoff, so a
-    short Anthropic outage doesn't push callers into deterministic
-    fallback.
+    This wrapper retries the whole call on retryable API failures
+    with escalating backoff, so a short Anthropic outage doesn't push
+    callers into deterministic fallback.
 
     - `no_api_key` is NOT retried (config is unlikely to change
       inside the call window).
-    - `api_failure` IS retried.
+    - HTTP 4xx failures are not retried except 408, 409, and 429.
     - `extract_none` (model returned 200 but malformed output) is
       only retried if `retry_on_extract_none=True` — defaults to
       False because a schema-mismatch is deterministic, retrying
@@ -348,7 +361,7 @@ def structured_call_with_backoff(
     )
     while attempt < len(backoff_seconds):
         reason = result.skipped_reason
-        retryable = reason == "api_failure" or (
+        retryable = result.retryable or (
             retry_on_extract_none and reason == "extract_none"
         )
         if result.output is not None or not retryable:
