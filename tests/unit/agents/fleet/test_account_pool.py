@@ -350,7 +350,9 @@ class TestPoolHealthFlags:
         assert [f.kind for f in flags] == ["in_use_past_lease"]
         assert flags[0].account_ids == ["STUCK"]
         assert "crashed_run" in flags[0].detail
-        assert list(flags[0].events.values()) == [now - timedelta(hours=2)]
+        assert [e.observed_at for e in flags[0].events.values()] == [
+            now - timedelta(hours=2)
+        ]
         tomorrow = account_pool.pool_health_flags(db, now=now + timedelta(days=1))
         assert tomorrow[0].events == flags[0].events
 
@@ -381,7 +383,7 @@ class TestPoolHealthFlags:
         flags = account_pool.pool_health_flags(db)
         assert [f.kind for f in flags] == ["cooling_down_backlog"]
         assert sorted(flags[0].account_ids) == ["C0", "C1", "C2", "C3"]
-        assert set(flags[0].events.values()) == {ended, None}
+        assert {e.observed_at for e in flags[0].events.values()} == {ended, None}
 
     def test_cooling_down_at_default_threshold_not_flagged(self, db):
         creds = _mk_creds(db)

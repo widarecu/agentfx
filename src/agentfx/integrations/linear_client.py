@@ -50,6 +50,10 @@ _OPEN_STATES = {"triage", "backlog", "unstarted", "started"}
 _EVIDENCE_MARKER = "**Evidence IDs:**"
 _EVIDENCE_ID = re.compile(r"[a-zA-Z0-9_-]+")
 TRADE_EXIT_EVIDENCE_PREFIX = "trade_exit_"
+# Tickets filed before evidence IDs cited an expired pool lease by this text.
+_LEGACY_POOL_LEASE = re.compile(
+    r"(?<![\w-])(account_id=[^\s;`]+ run_id=[^\s;`]+ lease_expires_at=[^\s;`]+)"
+)
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ class FindingEvidence:
     id: str
     observed_at: str | None
     pnl: float | None = None
+    detail: str = ""
 
 
 def evidence_pnl_key(evidence_id: str) -> str:
@@ -981,9 +986,16 @@ def _read_comments(client: requests.Session, issue_id: str) -> list[dict]:
 
 def _cited_evidence_ids(spec: FindingSpec, history: list[str]) -> set[str]:
     cited = set()
+    by_detail: dict[str, set[str]] = {}
+    for item in spec.evidence_items:
+        if item.detail:
+            by_detail.setdefault(item.detail, set()).add(item.id)
     for body in history:
         tokens = set(_EVIDENCE_ID.findall(body))
         cited.update(tokens)
+        if by_detail:
+            for lease in _LEGACY_POOL_LEASE.findall(body):
+                cited.update(by_detail.get(lease, ()))
         if spec.source_label == "PE agent" and spec.evidence:
             note = " ".join(spec.evidence.split())
             if any(
@@ -1293,6 +1305,7 @@ def _render_evidence_ids(items: tuple[FindingEvidence, ...]) -> str:
                 if (timestamp := _parse_timestamp(item.observed_at))
                 else ""
             )
+            + (f" — {item.detail}" if item.detail else "")
             for item in items
         )
     )

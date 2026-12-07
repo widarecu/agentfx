@@ -429,6 +429,12 @@ def pool_summary(db: Session, *, now: datetime | None = None) -> dict:
     }
 
 
+@dataclass(frozen=True)
+class PoolHealthEvent:
+    observed_at: datetime | None
+    detail: str
+
+
 @dataclass
 class PoolHealthFlag:
     """One pool-health problem surfaced to the QA tech-health report.
@@ -440,7 +446,7 @@ class PoolHealthFlag:
     headline: str
     account_ids: list[str] = field(default_factory=list)
     detail: str = ""
-    events: dict[str, datetime | None] = field(default_factory=dict)
+    events: dict[str, PoolHealthEvent] = field(default_factory=dict)
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -478,6 +484,16 @@ def pool_health_flags(
     )
     expired = [r for r in in_use_rows if _as_utc(r.lease_expires_at) <= now]
     if expired:
+        events = {}
+        for r in expired:
+            expiry = _as_utc(r.lease_expires_at)
+            events[f"{r.id}:{r.current_run_id}:{expiry.isoformat()}"] = PoolHealthEvent(
+                observed_at=expiry,
+                detail=(
+                    f"account_id={r.oanda_account_id} run_id={r.current_run_id} "
+                    f"lease_expires_at={expiry.isoformat()}"
+                ),
+            )
         flags.append(
             PoolHealthFlag(
                 kind="in_use_past_lease",
@@ -486,17 +502,8 @@ def pool_health_flags(
                     "IN_USE past lease expiry"
                 ),
                 account_ids=[r.oanda_account_id for r in expired],
-                detail="; ".join(
-                    f"account_id={r.oanda_account_id} run_id={r.current_run_id} "
-                    f"lease_expires_at={_as_utc(r.lease_expires_at).isoformat()}"
-                    for r in expired
-                ),
-                events={
-                    f"{r.id}:{r.current_run_id}:{_as_utc(r.lease_expires_at).isoformat()}": _as_utc(
-                        r.lease_expires_at
-                    )
-                    for r in expired
-                },
+                detail="; ".join(event.detail for event in events.values()),
+                events=events,
             )
         )
 
@@ -506,6 +513,18 @@ def pool_health_flags(
         .all()
     )
     if len(cooling_rows) > cooling_down_threshold:
+        events = {}
+        for r in cooling_rows:
+            ended_at = (
+                _as_utc(r.last_run_ended_at)
+                if r.last_run_ended_at is not None
+                else None
+            )
+            timestamp = ended_at.isoformat() if ended_at is not None else ""
+            events[f"{r.id}:{r.last_run_id}:{timestamp}"] = PoolHealthEvent(
+                observed_at=ended_at,
+                detail=f"account_id={r.oanda_account_id}",
+            )
         flags.append(
             PoolHealthFlag(
                 kind="cooling_down_backlog",
@@ -516,14 +535,7 @@ def pool_health_flags(
                 account_ids=[r.oanda_account_id for r in cooling_rows],
                 detail="account_ids="
                 + ", ".join(r.oanda_account_id for r in cooling_rows),
-                events={
-                    f"{r.id}:{r.last_run_id}:{_as_utc(r.last_run_ended_at).isoformat() if r.last_run_ended_at else ''}": _as_utc(
-                        r.last_run_ended_at
-                    )
-                    if r.last_run_ended_at
-                    else None
-                    for r in cooling_rows
-                },
+                events=events,
             )
         )
     return flags

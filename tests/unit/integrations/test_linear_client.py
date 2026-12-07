@@ -1283,6 +1283,122 @@ class TestEvidenceGates:
         assert "**Recurrence of:** [AFX-115]" in description
         assert later.id in description
 
+    def test_pool_comment_names_new_account_when_another_expiry_was_cited(self, linear):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.user_credentials import UserOandaAccount
+
+        expiry = datetime(2026, 11, 28, tzinfo=UTC)
+        db = MagicMock()
+        in_use = db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [
+            UserOandaAccount(
+                id=f"pool_row_{suffix}",
+                oanda_account_id=f"paper_account_{suffix}",
+                current_run_id=f"run_{suffix}",
+                lease_expires_at=expiry,
+            )
+            for suffix in ("old", "new")
+        ]
+        anomalies = qa._pool_health_anomalies(db, now=expiry)
+        old, new = anomalies[0]._observed_evidence
+        case = _issue(
+            "AFX-115",
+            "started",
+            "In Progress",
+            description=f"**Evidence IDs:** `{old.id}`",
+        )
+        linear.issues[case["id"]] = case
+        linear.open_matches = [case]
+
+        [result] = qa._file_tech_anomalies_to_linear(
+            report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+        )
+
+        assert result.action == "commented"
+        [(kind, fields)] = linear.writes
+        assert kind == "commentCreate"
+        assert new.id in fields["body"]
+        assert "paper_account_new" in fields["body"]
+        assert old.id not in fields["body"]
+        assert "paper_account_old" not in fields["body"]
+
+    @pytest.mark.parametrize("history_location", ["description", "comment"])
+    def test_pool_lease_documented_before_evidence_ids_is_not_reposted(
+        self, linear, history_location
+    ):
+        from agentfx.agents.fleet import quant_analyst as qa
+        from agentfx.api.models.user_credentials import UserOandaAccount
+
+        legacy_body = (
+            "## Evidence\n\n```\n"
+            "account_id=other run_id=run_0 lease_expires_at=2026-11-27T00:00:00+00:00; "
+            "account_id=paper_account run_id=run_1 lease_expires_at=2026-11-28T00:00:00+00:00\n"
+            "```"
+        )
+        case = _issue("AFX-115", "started", "In Progress")
+        linear.issues[case["id"]] = case
+        linear.open_matches = [case]
+        if history_location == "description":
+            case["description"] = legacy_body
+        else:
+            linear.comments[case["id"]] = [
+                {"id": "legacy-comment", "body": legacy_body}
+            ]
+        expiry = datetime(2026, 11, 28, tzinfo=UTC)
+        account = UserOandaAccount(
+            id="account_1",
+            oanda_account_id="paper_account",
+            current_run_id="run_1",
+            lease_expires_at=expiry,
+        )
+        db = MagicMock()
+        in_use = db.query.return_value.filter.return_value.filter.return_value
+        in_use.all.return_value = [account]
+
+        def submit(now):
+            anomalies = qa._pool_health_anomalies(db, now=now)
+            return qa._file_tech_anomalies_to_linear(
+                report=qa.TechnicalHealthReport(anomalies=anomalies), snapshot={}
+            )[0]
+
+        assert submit(expiry).action == "skipped:no_new_evidence"
+        assert not linear.writes
+        account.lease_expires_at = expiry.replace(day=29)
+        assert submit(account.lease_expires_at).action == "commented"
+        [(kind, fields)] = linear.writes
+        assert kind == "commentCreate"
+        assert "lease_expires_at=2026-11-29T00:00:00+00:00" in fields["body"]
+
+    @pytest.mark.parametrize(
+        ("history", "cited"),
+        [
+            (lambda lease: f"  Sample: `{lease}`", True),
+            (
+                lambda lease: (
+                    f"```\naccount_id=other run_id=r lease_expires_at=x; {lease}\n```"
+                ),
+                True,
+            ),
+            (lambda lease: lease[:-6], False),
+            (lambda lease: f"sub_{lease}", False),
+            (lambda lease: lease.replace("paper_account", "paper_account_2"), False),
+        ],
+        ids=["symptom", "code-block", "truncated", "prefixed", "other-account"],
+    )
+    def test_legacy_pool_lease_citation_requires_the_exact_lease(self, history, cited):
+        lease = (
+            "account_id=paper_account run_id=run_1 "
+            "lease_expires_at=2026-11-28T00:00:00+00:00"
+        )
+        item = linear_client.FindingEvidence("pool_abc", None, detail=lease)
+        other = linear_client.FindingEvidence("pool_def", None, detail="account_id=C0")
+        spec = _spec(evidence_items=(item, other))
+
+        found = linear_client._cited_evidence_ids(spec, [history(lease)])
+
+        assert ("pool_abc" in found) is cited
+        assert "pool_def" not in found
+
     def test_trade_free_run_recurs_at_its_silence_deadline(self, linear, evidence_db):
         from agentfx.agents.fleet import quant_analyst as qa
         from agentfx.api.models.run import Run, RunEnvironment, RunStatus
