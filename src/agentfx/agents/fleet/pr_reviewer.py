@@ -1128,6 +1128,7 @@ def _failed(db: Session, row: PRReviewRun, reason: str) -> None:
     row.status = (
         "error" if row.attempts >= settings.AGENT_REVIEWER_MAX_ATTEMPTS else "pending"
     )
+    row.pause_day = None
     row.last_error = reason
     db.commit()
 
@@ -1231,6 +1232,7 @@ def _publish(
     if _sha(current) != row.head_sha or not _eligible(current, reviewer):
         row.status = "pending"
         row.verdict = row.review_body = None
+        row.pause_day = None
         row.last_error = "PR changed during review"
         db.commit()
         return
@@ -1242,8 +1244,7 @@ def _publish(
             row.verdict
         ]
     )
-    if row.last_error in DAILY_PAUSE_REASONS:
-        row.pause_day = None
+    row.pause_day = None
     row.last_error = None
     db.commit()
     _supersede_pause_comments(gh, row, reviewer)
@@ -1328,6 +1329,7 @@ def _review_one(
     ]
     if len(prior_rejections) >= MAX_REJECTIONS_PER_PR:
         row.status = "escalated"
+        row.pause_day = None
         row.last_error = f"stopped after {len(prior_rejections)} rejections"
         db.commit()
         _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)

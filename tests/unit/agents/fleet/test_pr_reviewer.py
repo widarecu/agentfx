@@ -712,6 +712,44 @@ def test_skipping_daily_pause_origin_does_not_leave_a_stale_pause(sweep, monkeyp
     assert call.call_count == 2
 
 
+@pytest.mark.parametrize("diff_too_large", [False, True])
+def test_daily_pause_origin_moving_during_recheck_does_not_pause_queue(
+    sweep, monkeypatch, diff_too_large
+):
+    db, gh, _, call, comment = sweep
+    gh.add(8)
+    count_setting = "AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
+    monkeypatch.setattr(reviewer.settings, count_setting, 1)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    _, paused = _rows(db)
+    assert paused.pause_day == NOW.date()
+    assert paused.last_error == reviewer.DAILY_REVIEW_CAP
+
+    def move_head(number, _limit):
+        gh.pulls[number] = {
+            **gh.pulls[number],
+            "head": {**gh.pulls[number]["head"], "sha": NEW},
+        }
+        if diff_too_large:
+            raise reviewer.ReviewTooLarge
+        return DIFF
+
+    monkeypatch.setattr(reviewer.settings, count_setting, 3)
+    gh.diff.side_effect = move_head
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_called_once()
+    assert paused.status == "pending"
+    assert paused.last_error == "PR changed during review"
+
+    gh.diff.side_effect = None
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert gh.posts[-1][:3] == (8, NEW, "APPROVE")
+    assert paused.pause_day is None
+    assert paused.pause_notified
+    assert call.call_count == 2
+    comment.assert_called_once()
+
+
 @pytest.mark.parametrize(
     ("setting", "restored"),
     [
