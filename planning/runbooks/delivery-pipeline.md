@@ -27,6 +27,8 @@ Only `main` exists. Every merge to `main` deploys to staging (Railway backend, V
 
 **Blocked on a decision?** `python3 scripts/afx.py block AFX-<n> "<the question>"`. It moves the ticket to Blocked, adds `needs-wilson` and posts the question once, however often it is retried. Then stop; don't guess.
 
+**Nothing needs changing after pickup?** Coding agents and the fleet PE run `python3 scripts/afx.py block AFX-<n> "<evidence and recommendation to close>"` and stop without a PR. Include what you checked and why it shows no change is needed. That hands the ticket back to Wilson in Blocked instead of leaving it In Progress with no PR. Wilson decides whether to close it.
+
 ### How the claim works
 
 Every taker uses the same `afx start` / `afx block` (AFX-142): Wilson with Claude Code on his laptop, standalone Claude or Devin sessions, the Devin Product Engineer bot's sessions, and the hosted fleet PE.

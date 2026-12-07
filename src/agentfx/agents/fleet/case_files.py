@@ -6,7 +6,7 @@ import json
 import logging
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -415,14 +415,25 @@ def _updated_at(issue: dict) -> datetime:
     return updated
 
 
-def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
-    closed = {case.identifier: case for case in cases if case.effective_at is not None}
+@dataclass
+class CaseSightings:
+    count: int = 0
+    last_seen_at: datetime | None = None
+    cost_pnl: float | None = None
+    latest_example: str = ""
+
+
+def read_case_sightings(
+    db: Session, cases: Sequence[QACaseFile]
+) -> dict[str, CaseSightings]:
+    closed = {
+        case.identifier: effective
+        for case in cases
+        if (effective := timestamp(case.effective_at)) is not None
+    }
     if not closed:
-        return
-    for case in cases:
-        case.seen_since_closed_count = 0
-        case.last_seen_at = case.seen_cost_pnl = None
-    since = min(case.effective_at for case in closed.values())
+        return {}
+    since = min(closed.values())
     decisions = (
         db.query(AgentDecision)
         .filter(
@@ -432,9 +443,14 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
         )
         .order_by(AgentDecision.created_at, AgentDecision.id)
     )
+    sightings: dict[str, CaseSightings] = {}
     counted_evidence: dict[str, set[str]] = defaultdict(set)
     for decision in decisions:
-        for finding in (decision.outputs_json or {}).get("findings", []):
+        observed_at = timestamp(decision.created_at)
+        if observed_at is None:
+            continue
+        output = decision.outputs_json or {}
+        for index, finding in enumerate(output.get("findings", [])):
             if finding.get("grouped_under_index") is not None:
                 continue
             identifiers = {
@@ -445,27 +461,67 @@ def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
                     "matched_identifier",
                 )
             }
-            for identifier in identifiers & closed.keys():
-                case = closed[identifier]
-                if decision.created_at <= case.effective_at:
+            matching_cases = identifiers & closed.keys()
+            if not matching_cases:
+                continue
+            evidence = tuple(
+                linear_client.FindingEvidence(
+                    item["id"], item.get("observed_at"), item.get("pnl")
+                )
+                for item in finding.get("evidence_items", ())
+                if item.get("id")
+            )
+            for identifier in matching_cases:
+                if observed_at <= closed[identifier]:
                     continue
-                case.seen_since_closed_count += 1
-                if case.last_seen_at is None or decision.created_at > case.last_seen_at:
-                    case.last_seen_at = decision.created_at
-                evidence_pnl = [
-                    (item["id"], item["pnl"])
-                    for item in finding.get("evidence_items", ())
-                    if item.get("id") and item.get("pnl") is not None
-                ]
-                if evidence_pnl:
-                    seen = counted_evidence[identifier]
-                    for evidence_id, pnl in evidence_pnl:
-                        key = linear_client.evidence_pnl_key(evidence_id)
-                        if key not in seen:
-                            seen.add(key)
-                            case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + pnl
-                elif (cost_pnl := finding.get("cost_pnl")) is not None:
-                    case.seen_cost_pnl = (case.seen_cost_pnl or 0.0) + cost_pnl
+                _, recent_evidence = linear_client.evidence_after(
+                    evidence, closed[identifier]
+                )
+                if not recent_evidence:
+                    continue
+                sighting = sightings.setdefault(identifier, CaseSightings())
+                sighting.count += 1
+                if (
+                    sighting.last_seen_at is None
+                    or observed_at >= sighting.last_seen_at
+                ):
+                    sighting.last_seen_at = observed_at
+                    sighting.latest_example = _sighting_example(
+                        output, index, recent_evidence
+                    )
+                seen = counted_evidence[identifier]
+                for item in recent_evidence:
+                    key = linear_client.evidence_pnl_key(item.id)
+                    if item.pnl is not None and key not in seen:
+                        seen.add(key)
+                        sighting.cost_pnl = (sighting.cost_pnl or 0.0) + item.pnl
+    return sightings
+
+
+def _sighting_example(
+    output: dict, index: int, items: tuple[linear_client.FindingEvidence, ...]
+) -> str:
+    report = output.get("report") or {}
+    observations = report.get("work_orders") or report.get("anomalies") or []
+    title = ""
+    if index < len(observations):
+        observation = observations[index]
+        title = observation.get("title") or observation.get("headline") or ""
+    evidence = max(
+        items,
+        key=lambda item: timestamp(item.observed_at)
+        or datetime.min.replace(tzinfo=UTC),
+    )
+    return f"{title} — {evidence.id}" if title else evidence.id
+
+
+def _refresh_sightings(db: Session, cases: list[QACaseFile]) -> None:
+    sightings = read_case_sightings(db, cases)
+    for case in cases:
+        sighting = sightings.get(case.identifier, CaseSightings())
+        case.seen_since_closed_count = sighting.count
+        case.last_seen_at = sighting.last_seen_at
+        case.seen_cost_pnl = sighting.cost_pnl
 
 
 def _stale_cases(
