@@ -9,6 +9,7 @@ The PM agent is read-only in Phase A — tests focus on:
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -701,6 +702,26 @@ def _send_brief_and_capture_email(brief, state=None) -> dict:
 
     from agentfx.agents.fleet import portfolio_manager as pm
     from agentfx.agents.fleet.llm import LLMCallResult
+    from agentfx.api.models.run import Run, RunStatus
+
+    state = state or _afx38_state()
+    active = state["paper_runs"].get("active", [])
+    active_ids = {row["genome_id"] for row in active}
+    db = MagicMock()
+    query = db.query.return_value.filter.return_value
+    query.count.return_value = 0
+    query.filter.return_value.count.return_value = 0
+    query.join.return_value.join.return_value.filter.return_value.count.return_value = 0
+    query.filter.return_value.order_by.return_value.all.return_value = [
+        Run(
+            id=row["run_id"],
+            strategy_genome_id=row["genome_id"],
+            pair=row["pair"],
+            status=RunStatus.RUNNING,
+            parameters={"name": "Range Rebound"},
+        )
+        for row in active
+    ]
 
     llm = LLMCallResult(
         output=brief,
@@ -712,22 +733,33 @@ def _send_brief_and_capture_email(brief, state=None) -> dict:
         usd_cost=0.0,
     )
     with (
-        patch.object(
-            pm, "_snapshot_platform_state", return_value=state or _afx38_state()
-        ),
+        patch.object(pm, "_snapshot_platform_state", return_value=state),
         patch.object(pm, "_recent_pm_summaries", return_value=[]),
         patch.object(pm, "_call_haiku", return_value=llm),
         patch.object(pm, "record_decision"),
-        patch.object(pm, "write_memory_file"),
+        patch.object(pm, "write_memory_file") as write,
+        patch.object(pm, "_resolve_owner_user_id", return_value=123),
+        patch.object(
+            pm,
+            "list_approval_queue_for_user",
+            return_value=SimpleNamespace(
+                items=[
+                    SimpleNamespace(id=gid, dsl_json={"name": "Range Rebound"})
+                    for gid in (_GENOME_A, _GENOME_B, _GENOME_C)
+                    if gid not in active_ids
+                ]
+            ),
+        ),
         patch(
             "agentfx.notifications.email._infer_portal_base_url",
             return_value=_PORTAL,
         ),
         patch("agentfx.notifications.email.send_agent_message") as send,
+        patch("agentfx.api.services.paper.evaluate_paper_run_forward_test"),
     ):
-        pm._write_morning_brief(db=MagicMock(), today=date(2026, 10, 27))
+        pm._write_morning_brief(db=db, today=date(2026, 10, 27))
     send.assert_called_once()
-    return send.call_args.kwargs
+    return dict(send.call_args.kwargs, scoreboard=write.call_args.args[1])
 
 
 def _state_with_a_trading_and_b_waiting() -> dict:
@@ -750,16 +782,15 @@ def _state_with_a_trading_and_b_waiting() -> dict:
 
 
 class TestGenomeIdInBriefEmail:
-    """AFX-38 done-when: a "deploy X" recommendation renders the
-    genome_id plus a direct link to its approval row in the email."""
+    """Specific decisions preserve the exact approval link without raw IDs in prose."""
 
     def _deploy_brief(self, **rec_overrides):
         from agentfx.agents.fleet.portfolio_manager import PMBrief, PMRecommendation
 
         rec = dict(
             priority="now",
-            headline="Deploy AUD_USD/M30 genome (fitness 1.264) to paper immediately",
-            rationale="Clears Gate B with the best fitness of the AUD_USD M30 cohort.",
+            headline="Try this strategy on paper",
+            rationale=f"{_GENOME_A} clears Gate B with fitness 1.2640123456789012.",
             genome_id=_GENOME_A,
         )
         rec.update(rec_overrides)
@@ -769,31 +800,28 @@ class TestGenomeIdInBriefEmail:
             recommendations=[PMRecommendation(**rec)],
         )
 
-    def test_deploy_recommendation_renders_genome_id_and_approval_link(self):
+    def test_deploy_recommendation_has_name_and_approval_link_not_raw_facts(self):
         email = _send_brief_and_capture_email(self._deploy_brief())
         html, body = email["html_body"], email["body"]
         url_a = f"{_PORTAL}/paper/approvals/{_GENOME_A}"
 
-        # HTML part: full id + deep link to the approval row.
-        assert _GENOME_A in html
         assert f'href="{url_a}"' in html
-        # DB-sourced facts next to the id so Wilson can sanity-check
-        # that the id matches PM's prose.
-        assert "AUD_USD M30" in html
-        assert "fitness 1.264" in html
+        for visible in (re.sub(r"<[^>]+>", "", html), body):
+            assert "AUD/USD 30-minute — Range Rebound" in visible
+            assert _GENOME_A not in visible
+            assert "fitness" not in visible
+            assert "1.2640123456789012" not in visible
+            assert "Gate B" not in visible
         # The other AUD_USD M30 candidates are never offered as the action.
         assert _GENOME_B not in html
         assert _GENOME_C not in html
 
-        # Plain-text part (also the scoreboard) carries the same link.
-        assert f"_Genome:_ `{_GENOME_A}`" in body
-        assert url_a in body
+        assert f"Open approvals: {_PORTAL}/paper/approvals" in body
         assert f"/paper/approvals/{_GENOME_B}" not in body
         assert f"/paper/approvals/{_GENOME_C}" not in body
 
     def test_genome_id_quoted_only_in_rationale_still_resolves(self):
-        """Haiku may skip the structured field but follow the prompt's
-        'quote the full id in the rationale' rule — still linkable."""
+        """A misplaced reference can still identify the exact approval row."""
         email = _send_brief_and_capture_email(
             self._deploy_brief(
                 genome_id="",
@@ -802,30 +830,29 @@ class TestGenomeIdInBriefEmail:
         )
         url_a = f"{_PORTAL}/paper/approvals/{_GENOME_A}"
         assert f'href="{url_a}"' in email["html_body"]
-        assert url_a in email["body"]
+        assert _GENOME_A not in email["body"]
 
-    def test_genome_id_not_in_snapshot_is_flagged_not_trusted(self):
-        """An id PM was never shown (hallucinated / stale) still renders
-        — dropping it would hide what PM said — but with a warning and
-        no DB facts attached."""
+    def test_genome_id_not_in_queue_is_not_offered_as_a_decision(self):
         ghost = "genome_gen_evorun_20261001_deadbeef_000_000"
         email = _send_brief_and_capture_email(self._deploy_brief(genome_id=ghost))
-        html, body = email["html_body"], email["body"]
-        assert ghost in html
-        assert "not in today's snapshot" in html
-        assert "not in today's snapshot" in body
-        assert f"{_PORTAL}/paper/approvals/{ghost}" in body
+        assert email["subject"] == "Morning brief, 27 Oct: nothing for you today"
+        for part in (email["body"], email["html_body"]):
+            assert ghost not in part
+            assert "No decisions for you today." in part
 
-    def test_recommendation_without_a_genome_gets_no_approval_link(self):
+    def test_recommendation_without_a_genome_links_to_where_wilson_acts(self):
         email = _send_brief_and_capture_email(
             self._deploy_brief(
                 headline="Halt losing paper run",
-                rationale="Draw-down past backtest tolerance.",
+                rationale="It has been losing money for a week.",
+                destination="paper",
                 genome_id="",
             )
         )
         assert "/paper/approvals/" not in email["html_body"]
         assert "/paper/approvals/" not in email["body"]
+        assert f'href="{_PORTAL}/paper"' in email["html_body"]
+        assert f"Open paper trading: {_PORTAL}/paper" in email["body"]
 
     @pytest.mark.parametrize(
         ("genome_id", "headline", "rationale"),
@@ -845,7 +872,9 @@ class TestGenomeIdInBriefEmail:
             genome_id=genome_id, headline=headline, rationale=rationale
         )
         brief.recommendations.append(
-            PMRecommendation(headline="Approve the runner-up", genome_id=_GENOME_B)
+            PMRecommendation(
+                priority="now", headline="Approve the runner-up", genome_id=_GENOME_B
+            )
         )
         email = _send_brief_and_capture_email(brief, state)
 
@@ -853,10 +882,10 @@ class TestGenomeIdInBriefEmail:
             assert headline not in part
             assert f"/paper/approvals/{_GENOME_A}" not in part
             assert "Approve the runner-up" in part
-            assert f"/paper/approvals/{_GENOME_B}" in part
-            assert "2 closed trades" in part
-            assert "+72.80" in part
-            assert "started 2026-10-25 UTC" in part
+        assert f"/paper/approvals/{_GENOME_B}" in email["html_body"]
+        assert "2 closed trades" in email["scoreboard"]
+        assert "+72.80" in email["scoreboard"]
+        assert "started 2026-10-25 UTC" in email["scoreboard"]
 
     @pytest.mark.parametrize(
         ("genome_id", "headline", "rationale"),
@@ -884,14 +913,17 @@ class TestGenomeIdInBriefEmail:
         email = _send_brief_and_capture_email(
             brief, _state_with_a_trading_and_b_waiting()
         )
-        assert headline in email["body"]
-        assert headline in email["html_body"]
+        expected = "Review this strategy" if "genome_" in headline else headline
+        assert expected in email["body"]
+        assert expected in email["html_body"]
+        path = (
+            "paper/paper-run"
+            if genome_id == _GENOME_A
+            else f"paper/approvals/{_GENOME_B}"
+        )
+        assert f'href="{_PORTAL}/{path}"' in email["html_body"]
 
-    def test_evolution_action_naming_a_genome_gets_approval_link(self):
-        """Ticket scope covers `evolution_actions` too: a (skipped)
-        action whose rationale says to deploy a specific genome must
-        surface that genome + link — today a skipped action's rationale
-        isn't rendered at all."""
+    def test_evolution_action_details_stay_in_the_scoreboard(self):
         from agentfx.agents.fleet.pm_scheduler import PMEvolutionAction
         from agentfx.agents.fleet.portfolio_manager import PMBrief
 
@@ -913,9 +945,58 @@ class TestGenomeIdInBriefEmail:
         )
         email = _send_brief_and_capture_email(brief)
         url_a = f"{_PORTAL}/paper/approvals/{_GENOME_A}"
-        assert f'href="{url_a}"' in email["html_body"]
-        assert url_a in email["body"]
+        assert url_a in email["scoreboard"]
+        assert _GENOME_A not in email["html_body"]
+        assert _GENOME_A not in email["body"]
         assert f"/paper/approvals/{_GENOME_B}" not in email["body"]
+
+    @pytest.mark.parametrize("active", [False, True])
+    def test_search_decision_links_to_search_even_if_it_names_a_strategy(self, active):
+        brief = self._deploy_brief(
+            headline="Start a fresh search using this strategy as a starting point",
+            destination="search",
+        )
+        state = _state_with_a_trading_and_b_waiting() if active else _afx38_state()
+        email = _send_brief_and_capture_email(brief, state)
+        for part in (email["body"], email["html_body"]):
+            assert "Start a fresh search" in part
+            assert "AUD/USD 30-minute — Range Rebound" in part
+            assert f"{_PORTAL}/evolution" in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+            assert "/paper/paper-run" not in part
+
+    def test_several_decisions_are_capped_and_have_action_links(self):
+        from agentfx.agents.fleet.portfolio_manager import PMBrief, PMRecommendation
+
+        brief = PMBrief(
+            recommendations=[
+                PMRecommendation(
+                    priority=priority, headline=headline, destination=destination
+                )
+                for priority, headline, destination in [
+                    ("watch", "Keep watching", "paper"),
+                    ("now", "An item with nowhere to act", ""),
+                    ("now", "Review the waiting strategies", "approvals"),
+                    ("this_week", "Stop the losing paper run", "paper"),
+                    ("this_week", "Start a fresh search", "search"),
+                    ("this_week", "A fourth decision", "search"),
+                ]
+            ]
+        )
+        email = _send_brief_and_capture_email(brief)
+
+        assert email["subject"] == "Morning brief, 27 Oct: 3 decisions for you"
+        assert email["body"].startswith("DECISIONS FOR YOU\n1. Recommended:")
+        assert "<ol><li>" in email["html_body"]
+        for part in (email["body"], email["html_body"]):
+            assert "Keep watching" not in part
+            assert "nowhere to act" not in part
+            assert "A fourth decision" not in part
+            assert "Review the waiting strategies" in part
+            assert "Stop the losing paper run" in part
+            assert "Start a fresh search" in part
+        for path in ("paper/approvals", "paper", "evolution"):
+            assert f'href="{_PORTAL}/{path}"' in email["html_body"]
 
     @pytest.mark.parametrize("accepted", [True, False])
     def test_evolution_outcomes_do_not_render_duplicate_deploy_advice(self, accepted):
@@ -954,7 +1035,9 @@ class TestGenomeIdInBriefEmail:
         for part in (email["body"], email["html_body"]):
             assert rationale not in part
             assert f"/paper/approvals/{_GENOME_A}" not in part
-            assert ("evo-123" if accepted else "rate_limited") in part
+            assert "evo-123" not in part
+            assert "rate_limited" not in part
+        assert ("evo-123" if accepted else "rate_limited") in email["scoreboard"]
 
     def test_active_genome_reference_does_not_link_to_approval_queue(self):
         from agentfx.agents.fleet.portfolio_manager import PMBrief
@@ -975,7 +1058,7 @@ class TestGenomeIdInBriefEmail:
             brief, _state_with_a_trading_and_b_waiting()
         )
         for part in (email["body"], email["html_body"]):
-            assert _GENOME_A in part
+            assert _GENOME_A not in part
             assert f"/paper/approvals/{_GENOME_A}" not in part
 
     def test_queued_champion_outside_shortlist_keeps_approval_advice(self):
@@ -1000,7 +1083,7 @@ class TestGenomeIdInBriefEmail:
         )
         for part in (email["body"], email["html_body"]):
             assert "Approve the EUR/USD H1 champion" in part
-            assert f"/paper/approvals/{_GENOME_B}" in part
+        assert f"/paper/approvals/{_GENOME_B}" in email["html_body"]
 
 
 class TestGenomeIdResolution:
@@ -1066,13 +1149,14 @@ class TestPromptAndSchemaNameGenomes:
         # tolerance) — omitting it must not sink the brief.
         assert PMRecommendation.model_validate({"headline": "x"}).genome_id == ""
 
-    def test_system_prompt_requires_full_verbatim_genome_id(self):
+    def test_system_prompt_keeps_genome_reference_out_of_prose(self):
         from agentfx.agents.fleet.portfolio_manager import _SYSTEM_PROMPT
 
         assert "genome_id" in _SYSTEM_PROMPT
         assert "current_best_genome_id" in _SYSTEM_PROMPT
         assert "validated_genomes" in _SYSTEM_PROMPT
-        assert "verbatim" in _SYSTEM_PROMPT
+        assert "never in the headline or rationale" in _SYSTEM_PROMPT
+        assert "quote the same full" not in _SYSTEM_PROMPT
 
 
 class TestSnapshotNamesGenomes:
@@ -1269,6 +1353,281 @@ class TestSnapshotNamesGenomes:
         (coverage,) = state["evolution_scheduling_context"]["per_pair_coverage"]
         assert coverage["days_since_last_completed_evolution"] == 4
         assert coverage["current_best_genome_id"] == _GENOME_B
+
+    def test_search_decision_names_a_manually_stopped_strategy(self, db):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import (
+            PMRecommendation,
+            _approval_queue,
+            _snapshot_genome_index,
+            _snapshot_platform_state,
+        )
+        from agentfx.api import models
+        from agentfx.notifications.email import render_pm_brief_html
+
+        self._seed(db)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.created_by = 123
+        genome = db.get(models.StrategyGenome, _GENOME_A)
+        genome.dsl_json = {"name": "Range Rebound"}
+        db.add(
+            models.Run(
+                id="stopped-paper",
+                strategy_genome_id=_GENOME_A,
+                user_id=123,
+                pair="AUD_USD",
+                parameters={"name": "Range Rebound", "granularity": "M30"},
+                environment=models.RunEnvironment.PAPER,
+                status=models.RunStatus.HALTED_MANUAL,
+            )
+        )
+        db.commit()
+        queues = {}
+        state = _snapshot_platform_state(db, approval_queues=queues)
+        queue = _approval_queue(db, 123, queues)
+        assert _GENOME_A not in queue
+        assert state["paper_runs"]["active"] == []
+        now = datetime.now(UTC)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=state,
+            recommendations=[
+                PMRecommendation(
+                    priority="now",
+                    genome_id=_GENOME_A,
+                    headline="Use this strategy to start a fresh search",
+                    destination="search",
+                )
+            ],
+            genome_facts=_snapshot_genome_index(state),
+            owner_id=123,
+            queue=queue,
+            previous_brief_at=None,
+            actions_through=now,
+        )
+        body = brief.markdown()
+        for part in (body, render_pm_brief_html(brief, plaintext_body=body)):
+            assert "AUD/USD 30-minute — Range Rebound" in part
+            assert "Use this strategy to start a fresh search" in part
+            assert _GENOME_A not in part
+        assert brief.decisions[0].url.endswith("/evolution")
+
+    def test_brief_without_decisions_or_paper_trading(self, db):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import _snapshot_platform_state
+        from agentfx.notifications.email import render_pm_brief_html
+
+        now = datetime.now(UTC)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=_snapshot_platform_state(db),
+            recommendations=[],
+            genome_facts={},
+            owner_id=123,
+            queue={},
+            previous_brief_at=None,
+            actions_through=now,
+        )
+        body = brief.markdown()
+        assert brief.subject.endswith(": nothing for you today")
+        assert body.startswith("DECISIONS FOR YOU\nNo decisions for you today.")
+        for part in (body, render_pm_brief_html(brief, plaintext_body=body)):
+            assert "Trading on paper: 0 (0 up, 0 down)" in part
+            assert "Closest to live: nothing trading on paper" in part
+            assert "Waiting for approval: 0" in part
+            assert "Live: 0" in part
+
+    @pytest.mark.parametrize("owner_id", [None, 123])
+    def test_imported_passes_do_not_count_as_new_passes(self, db, owner_id):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import _snapshot_platform_state
+        from agentfx.api import models
+
+        self._seed(db)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.created_by = 123
+        evolution.imported_from_run_id = "already-validated-search"
+        db.commit()
+        now = datetime.now(UTC)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=_snapshot_platform_state(db),
+            recommendations=[],
+            genome_facts={},
+            owner_id=owner_id,
+            queue={},
+            previous_brief_at=None,
+            actions_through=now,
+        )
+        assert brief.factory[0] == (
+            "Searching: 0 strategy searches in the past 7 days; 0 new strategies passed testing"
+        )
+        assert "No new strategy has passed testing in the past 7 days." in brief.worries
+
+    def test_brief_uses_queue_forward_test_and_logged_actions(self, db, monkeypatch):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import (
+            _approval_queue,
+            _snapshot_platform_state,
+        )
+        from agentfx.api import models
+        from agentfx.api.models.agent_decision import AgentDecision
+        from agentfx.api.services import paper as paper_service
+
+        self._seed(db)
+        now = datetime.now(UTC)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.created_by = 123
+        for run_id, name, pnl, status, owner in [
+            ("closest", "RSI Stoch Swing", 10, models.RunStatus.RUNNING, 123),
+            ("failed", "Failed test", -1, models.RunStatus.RUNNING, 123),
+            ("early", "Early test", -2, models.RunStatus.ERROR, 123),
+            ("other", "Other user's test", 3, models.RunStatus.RUNNING, 456),
+        ]:
+            db.add(
+                models.Run(
+                    id=run_id,
+                    user_id=owner,
+                    pair="GBP_USD",
+                    parameters={"name": name, "granularity": "H4"},
+                    environment=models.RunEnvironment.PAPER,
+                    status=status,
+                    pnl=pnl,
+                )
+            )
+        db.add(
+            models.Run(
+                id="live",
+                user_id=123,
+                pair="GBP_USD",
+                parameters={},
+                environment=models.RunEnvironment.LIVE,
+                status=models.RunStatus.RUNNING,
+            )
+        )
+        for index, (action, hours_ago) in enumerate(
+            [
+                ("started_evolution_run", 1),
+                ("started_evolution_run", 2),
+                ("started_evolution_run", 28),
+                ("evolution_filler", 1),
+            ]
+        ):
+            db.add(
+                AgentDecision(
+                    id=str(index),
+                    agent_role="PM",
+                    action=action,
+                    decision_key=str(index),
+                    created_at=now - timedelta(hours=hours_ago),
+                )
+            )
+        db.commit()
+
+        evaluations = {
+            "closest": ("in_progress", 23),
+            "failed": ("failed", 100),
+            "early": ("in_progress", 4),
+        }
+
+        def evaluate(db, run):
+            status, trades = evaluations[run.id]
+            return SimpleNamespace(
+                status=status,
+                eligible_for_live=False,
+                progress_pct=trades,
+                trades_remaining=100 - trades,
+                closed_trades=trades,
+                min_closed_trades=100,
+            )
+
+        monkeypatch.setattr(paper_service, "evaluate_paper_run_forward_test", evaluate)
+        queues = {}
+        state = _snapshot_platform_state(db, approval_queues=queues)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=state,
+            recommendations=[],
+            genome_facts={},
+            owner_id=123,
+            queue=_approval_queue(db, 123, queues),
+            previous_brief_at=now - timedelta(hours=24),
+            actions_through=now,
+        )
+        assert brief.factory == (
+            "Searching: 1 strategy search in the past 7 days; 2 new strategies passed testing",
+            "Waiting for approval: 2",
+            "Trading on paper: 3 (1 up, 2 down; 1 not running)",
+            "Closest to live: GBP/USD 4-hour — RSI Stoch Swing, 23 of 100 trades",
+            "Live: 1",
+        )
+        assert brief.actions == "I started 2 strategy searches since the last brief."
+        assert brief.worries == (
+            "1 paper run is not running.",
+            "2 paper runs have lost money so far.",
+        )
+
+    def test_consecutive_briefs_count_each_search_start_once(self, db, monkeypatch):
+        from agentfx.agents.fleet import portfolio_manager as pm
+        from agentfx.api.models.agent_decision import AgentDecision
+
+        first_cutoff = datetime.now(UTC) + timedelta(minutes=5)
+        clock = first_cutoff
+
+        class BriefClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock
+
+        def log_start(key, when):
+            db.add(
+                AgentDecision(
+                    id=key,
+                    agent_role="PM",
+                    action="started_evolution_run",
+                    decision_key=key,
+                    created_at=when,
+                )
+            )
+            db.commit()
+
+        def schedule(**kwargs):
+            if clock == first_cutoff:
+                log_start("morning-start", first_cutoff - timedelta(minutes=1))
+            return []
+
+        monkeypatch.setattr(pm, "datetime", BriefClock)
+        monkeypatch.setattr(
+            pm,
+            "_call_haiku",
+            lambda *args: SimpleNamespace(output=None, skipped_reason="test"),
+        )
+        monkeypatch.setattr(pm, "_execute_evolution_actions", schedule)
+        monkeypatch.setattr(pm, "write_memory_file", MagicMock())
+        email = MagicMock()
+        monkeypatch.setattr(pm, "_email_brief", email)
+
+        pm._write_morning_brief(db=db, today=clock.date())
+        assert (
+            email.call_args.args[0].actions
+            == "I started 1 strategy search in the past day."
+        )
+        assert (
+            pm._recent_pm_summaries(db)[0]["actions_through_utc"]
+            == first_cutoff.isoformat()
+        )
+
+        log_start("first-unreported-start", first_cutoff)
+        clock += timedelta(days=1)
+        pm._write_morning_brief(db=db, today=clock.date())
+        assert (
+            email.call_args.args[0].actions
+            == "I started 1 strategy search since the last brief."
+        )
 
     def test_snapshot_includes_queue_for_owners_outside_shortlist(
         self, db, monkeypatch

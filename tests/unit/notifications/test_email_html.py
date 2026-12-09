@@ -19,61 +19,37 @@ pytestmark = pytest.mark.unit
 
 
 class TestPMBriefHTML:
-    def _brief(self, **overrides):
-        from agentfx.agents.fleet.portfolio_manager import (
-            PMBrief,
-            PMConcern,
-            PMRecommendation,
+    def _brief(self, *, decisions=()):
+        from agentfx.agents.fleet.pm_brief import BriefLine, MorningEmail
+
+        return MorningEmail(
+            subject="Morning brief, 9 Dec: nothing for you today",
+            decisions=decisions,
+            factory=("Searching: 0 this week", "Trading on paper: 0"),
+            actions="I started 0 strategy searches since the last brief.",
+            worries=("No new strategy passed testing.",),
+            details=BriefLine("", "Details in the portal", "https://example.com/"),
         )
 
-        defaults = dict(
-            headline="Fleet is healthy",
-            summary="All systems nominal.",
-            recommendations=[
-                PMRecommendation(
-                    priority="now",
-                    headline="Halt losing paper run",
-                    rationale="Draw-down past backtest tolerance.",
-                )
-            ],
-            concerns=[
-                PMConcern(severity="noted", description="Spread wider than expected.")
-            ],
+    def test_includes_all_sections_in_order_even_without_decisions(self):
+        brief = self._brief()
+        html = email_module.render_pm_brief_html(brief, plaintext_body=brief.markdown())
+        headings = [
+            "DECISIONS FOR YOU",
+            "WHERE THE FACTORY STANDS",
+            "WHAT I DID",
+            "WHAT WORRIES ME",
+        ]
+        assert [html.index(x) for x in headings] == sorted(
+            html.index(x) for x in headings
         )
-        defaults.update(overrides)
-        return PMBrief(**defaults)
-
-    def test_includes_headline_and_summary(self):
-        html = email_module.render_pm_brief_html(self._brief(), plaintext_body="")
-        assert "Fleet is healthy" in html
-        assert "All systems nominal" in html
-
-    def test_recommendations_render_with_priority_badge(self):
-        html = email_module.render_pm_brief_html(self._brief(), plaintext_body="")
-        assert "now" in html  # priority chip
-        assert "Halt losing paper run" in html
-        assert "Draw-down past backtest tolerance" in html
-
-    def test_concerns_render_with_severity_badge(self):
-        html = email_module.render_pm_brief_html(self._brief(), plaintext_body="")
-        assert "noted" in html
-        assert "Spread wider than expected" in html
-
-    def test_empty_sections_hidden_when_no_data(self):
-        brief = self._brief(recommendations=[], concerns=[])
-        html = email_module.render_pm_brief_html(brief, plaintext_body="")
-        assert "Recommendations" not in html
-        assert "Concerns" not in html
+        assert "No decisions for you today." in html
+        assert 'href="https://example.com/"' in html
+        assert "No new strategy passed testing." in html
 
     def test_rendering_failure_falls_back_to_pre_block(self):
-        """A busted brief must not break the email send. We simulate a
-        real template failure by making an attribute access raise;
-        the function must swallow the exception and return the
-        <pre>-wrapped plaintext fallback."""
-
         class _ExplodingBrief:
-            @property
-            def headline(self):
+            def sections(self):
                 raise RuntimeError("renderer bug")
 
         html = email_module.render_pm_brief_html(
@@ -82,133 +58,27 @@ class TestPMBriefHTML:
         assert "<pre" in html
         assert "raw body" in html
 
-    def test_escapes_html_special_chars(self):
-        brief = self._brief(headline="<script>alert(1)</script>")
+    def test_escapes_decision_and_link(self):
+        from agentfx.agents.fleet.pm_brief import BriefLine
+
+        brief = self._brief(
+            decisions=(
+                BriefLine(
+                    "<script>alert(1)</script>",
+                    "Open <approval>",
+                    'https://example.com/?a=1&b="2"',
+                ),
+            )
+        )
         html = email_module.render_pm_brief_html(brief, plaintext_body="")
         assert "<script>" not in html
         assert "&lt;script&gt;" in html
+        assert "Open &lt;approval&gt;" in html
+        assert 'href="https://example.com/?a=1&amp;b=&quot;2&quot;"' in html
 
 
 _GENOME_ID = "genome_gen_evorun_20261027_ab12cd34_003_017"
 _APPROVAL_URL = f"https://agentfx-liart.vercel.app/paper/approvals/{_GENOME_ID}"
-
-
-def _genome_ref(**overrides):
-    """Resolved genome reference as PM hands it to the renderer."""
-    ref = {
-        "id": _GENOME_ID,
-        "verified": True,
-        "pair": "AUD_USD",
-        "granularity": "M30",
-        "fitness": 1.264,
-        "approval_url": _APPROVAL_URL,
-    }
-    ref.update(overrides)
-    return ref
-
-
-class TestPMBriefGenomeRefsHTML:
-    """AFX-38: a recommendation / evolution action that names a genome
-    renders the full id, DB-sourced facts and a deep link to the
-    approval row."""
-
-    def _brief(self, *headlines):
-        from agentfx.agents.fleet.portfolio_manager import PMBrief, PMRecommendation
-
-        return PMBrief(
-            headline="h",
-            summary="s",
-            recommendations=[
-                PMRecommendation(priority="now", headline=h, rationale="r")
-                for h in headlines
-            ],
-        )
-
-    def test_renders_full_id_facts_and_approval_link(self):
-        html = email_module.render_pm_brief_html(
-            self._brief("Deploy AUD_USD/M30 genome"),
-            plaintext_body="",
-            recommendation_genome_refs=[[_genome_ref()]],
-        )
-        assert _GENOME_ID in html
-        assert f'href="{_APPROVAL_URL}"' in html
-        assert "Open approval row" in html
-        assert "AUD_USD M30" in html
-        assert "fitness 1.264" in html
-
-    def test_refs_attach_to_the_matching_recommendation(self):
-        html = email_module.render_pm_brief_html(
-            self._brief("Halt losing run", "Deploy AUD_USD/M30 genome"),
-            plaintext_body="",
-            recommendation_genome_refs=[[], [_genome_ref()]],
-        )
-        assert html.index("Halt losing run") < html.index("Deploy AUD_USD/M30")
-        assert html.index("Deploy AUD_USD/M30") < html.index(_APPROVAL_URL)
-
-    def test_unverified_ref_warns_instead_of_showing_facts(self):
-        html = email_module.render_pm_brief_html(
-            self._brief("Deploy something"),
-            plaintext_body="",
-            recommendation_genome_refs=[
-                [_genome_ref(verified=False, pair=None, granularity=None, fitness=None)]
-            ],
-        )
-        assert _GENOME_ID in html
-        assert "not in today's snapshot" in html
-        assert "AUD_USD M30" not in html
-
-    def test_relative_path_renders_as_text_not_a_broken_link(self):
-        """No portal base URL known (dev/test) → a relative href would be
-        dead in a mail client; show the path as text instead."""
-        path = f"/paper/approvals/{_GENOME_ID}"
-        html = email_module.render_pm_brief_html(
-            self._brief("Deploy AUD_USD/M30 genome"),
-            plaintext_body="",
-            recommendation_genome_refs=[[_genome_ref(approval_url=path)]],
-        )
-        assert path in html
-        assert 'href="/paper' not in html
-
-    def test_ref_values_are_escaped(self):
-        evil = '"><script>alert(1)</script>'
-        html = email_module.render_pm_brief_html(
-            self._brief("Deploy"),
-            plaintext_body="",
-            recommendation_genome_refs=[
-                [_genome_ref(id=evil, pair=evil, verified=True)]
-            ],
-        )
-        assert "<script>" not in html
-
-    def test_no_refs_renders_exactly_as_before(self):
-        brief = self._brief("Deploy AUD_USD/M30 genome")
-        assert email_module.render_pm_brief_html(
-            brief, plaintext_body=""
-        ) == email_module.render_pm_brief_html(
-            brief, plaintext_body="", recommendation_genome_refs=[[]]
-        )
-        assert "approval row" not in email_module.render_pm_brief_html(
-            brief, plaintext_body=""
-        )
-
-    def test_scheduling_result_genome_refs_render_link(self):
-        results = [
-            {
-                "pair": "AUD_USD",
-                "granularity": "M30",
-                "priority": "watch",
-                "rationale": f"Champion {_GENOME_ID} already clears Gate B.",
-                "expected_profit_impact": "Paper P&L within 7d.",
-                "accepted": False,
-                "evo_run_id": None,
-                "reason": "wrong_priority:watch",
-                "genome_refs": [_genome_ref()],
-            }
-        ]
-        html = email_module.render_pm_brief_html(
-            self._brief(), plaintext_body="", scheduling_results=results
-        )
-        assert f'href="{_APPROVAL_URL}"' in html
 
 
 class TestApprovalRowUrl:
