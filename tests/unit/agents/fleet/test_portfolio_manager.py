@@ -1379,6 +1379,34 @@ class TestSnapshotNamesGenomes:
             assert "Waiting for approval: 0" in part
             assert "Live: 0" in part
 
+    @pytest.mark.parametrize("owner_id", [None, 123])
+    def test_imported_passes_do_not_count_as_new_passes(self, db, owner_id):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import _snapshot_platform_state
+        from agentfx.api import models
+
+        self._seed(db)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.created_by = 123
+        evolution.imported_from_run_id = "already-validated-search"
+        db.commit()
+        now = datetime.now(UTC)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=_snapshot_platform_state(db),
+            recommendations=[],
+            genome_facts={},
+            owner_id=owner_id,
+            queue={},
+            previous_brief_at=None,
+            actions_through=now,
+        )
+        assert brief.factory[0] == (
+            "Searching: 0 strategy searches in the past 7 days; 0 new strategies passed testing"
+        )
+        assert "No new strategy has passed testing in the past 7 days." in brief.worries
+
     def test_brief_uses_queue_forward_test_and_logged_actions(self, db, monkeypatch):
         from agentfx.agents.fleet.pm_brief import build_morning_email
         from agentfx.agents.fleet.portfolio_manager import (

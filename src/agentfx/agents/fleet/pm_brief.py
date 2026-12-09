@@ -183,19 +183,22 @@ def build_morning_email(
     searches = db.query(EvolutionRun).filter(
         EvolutionRun.created_at >= week_ago, EvolutionRun.imported_from_run_id.is_(None)
     )
-    passed = db.query(StrategyGenome).filter(
-        StrategyGenome.validator_passed.is_(True), StrategyGenome.created_at >= week_ago
+    passed = (
+        db.query(StrategyGenome)
+        .join(Generation, Generation.id == StrategyGenome.generation_id)
+        .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
+        .filter(
+            StrategyGenome.validator_passed.is_(True),
+            StrategyGenome.created_at >= week_ago,
+            EvolutionRun.imported_from_run_id.is_(None),
+        )
     )
     live = db.query(Run).filter(
         Run.environment == RunEnvironment.LIVE, Run.status == RunStatus.RUNNING
     )
     if owner_id is not None:
         searches = searches.filter(EvolutionRun.created_by == owner_id)
-        passed = (
-            passed.join(Generation, Generation.id == StrategyGenome.generation_id)
-            .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
-            .filter(EvolutionRun.created_by == owner_id)
-        )
+        passed = passed.filter(EvolutionRun.created_by == owner_id)
         live = live.filter(Run.user_id == owner_id)
 
     paper_rows = {row["run_id"]: row for row in state["paper_runs"].get("active", [])}
