@@ -815,17 +815,34 @@ def _render_scheduling_results_html(
     )
 
 
-def _not_filed_reason(action: str) -> str:
+_QA_FILING_ERROR = "QA hit an unexpected error while filing (see the QA logs)"
+_LINEAR_FAILURES = {
+    "skipped:create_failed",
+    "skipped:dedupe_comment_failed",
+    "skipped:linear_read_failed",
+    "skipped:reopen_failed",
+}
+
+
+def _not_filed_reason(action: str, reason: str = "") -> str:
     evidence_reasons = {
         "skipped:declined": "finding matches a declined ticket",
         "skipped:explained": "no verified evidence after the fix",
         "skipped:no_new_evidence": "no new evidence",
         "skipped:nightly_comment_limit": "already commented this UTC day",
         "skipped:recurrence_exists": "a recurrence ticket already exists",
+        "skipped:undated_evidence": "no dated evidence to compare with the fix",
         "skipped:unresolved_match": "matched ticket could not be verified",
     }
     if action in evidence_reasons:
         return evidence_reasons[action]
+    if action == "skipped:case_unavailable":
+        # The memory check, a stale case file or a failed Linear check; the
+        # filer states which one in its reason.
+        reason = " ".join(reason.split()).rstrip(".")
+        if len(reason) > 300:
+            reason = reason[:299] + "…"
+        return reason or "QA's memory check failed"
     if action == "skipped:cap_hit":
         return "daily ticket limit reached"
     if action == "skipped:flag_off":
@@ -834,13 +851,17 @@ def _not_filed_reason(action: str) -> str:
         return "Linear filing is switched off (QA credentials not set)"
     if action == "skipped:token_error":
         return "Linear filing failed (could not get a QA token)"
-    return "Linear error"
+    if action in _LINEAR_FAILURES:
+        return "Linear error"
+    if action == "skipped:error":
+        return _QA_FILING_ERROR
+    return f"unrecognised filing outcome ({action or 'none'})"
 
 
 def format_filing_result_text(result: Any | None) -> str:
     """Plain-text / Markdown one-liner for a Linear filing result (AFX-149)."""
     if result is None:
-        return "Not filed: Linear error"
+        return f"Not filed: {_QA_FILING_ERROR}"
     action = (getattr(result, "action", "") or "").strip()
     ident = (getattr(result, "identifier", None) or "").strip()
     url = (getattr(result, "url", None) or "").strip()
@@ -859,13 +880,14 @@ def format_filing_result_text(result: Any | None) -> str:
     if action in ("benign", "skipped:benign"):
         return "No ticket needed (benign)"
     ticket_part = f" ({ref})" if ident else ""
-    return f"Not filed: {_not_filed_reason(action)}{ticket_part}"
+    reason = _not_filed_reason(action, getattr(result, "reason", "") or "")
+    return f"Not filed: {reason}{ticket_part}"
 
 
 def format_filing_result_html(result: Any | None) -> str:
     """Styled HTML one-liner for a Linear filing result (AFX-149)."""
     if result is None:
-        return '<span style="color:#6b7280;">Not filed: Linear error</span>'
+        return f'<span style="color:#6b7280;">Not filed: {_escape(_QA_FILING_ERROR)}</span>'
     action = (getattr(result, "action", "") or "").strip()
     ident = (getattr(result, "identifier", None) or "").strip()
     url = (getattr(result, "url", None) or "").strip()
@@ -890,7 +912,7 @@ def format_filing_result_html(result: Any | None) -> str:
         return f"Reopened: {ref_html}{status_part}, evidence added"
     if action in ("benign", "skipped:benign"):
         return '<span style="color:#6b7280;">No ticket needed (benign)</span>'
-    reason = _escape(_not_filed_reason(action))
+    reason = _escape(_not_filed_reason(action, getattr(result, "reason", "") or ""))
     ticket_part = f" ({ref_html})" if ident else ""
     return f'<span style="color:#6b7280;">Not filed: {reason}{ticket_part}</span>'
 

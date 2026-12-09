@@ -22,7 +22,7 @@ from agentfx.agents.fleet.case_files import (
 )
 from agentfx.agents.fleet.memory import DecisionRecord, record_decision
 from agentfx.api.core.config import settings
-from agentfx.api.models import AgentRole, QACaseFile
+from agentfx.api.models import AgentDecision, AgentRole, QACaseFile
 from agentfx.integrations import linear_client
 from agentfx.integrations.linear_client import (
     CaseLink,
@@ -32,6 +32,23 @@ from agentfx.integrations.linear_client import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Thinking counts toward max_tokens, and Sonnet 5 thinks by default, so a
+# small allowance can be spent before any answer is written (AFX-228).
+SELECTION_MAX_TOKENS = 32_768
+JUDGMENT_MAX_TOKENS = 32_768
+# Most case-file text one judgment call may carry; the API refuses prompts
+# over 1,000,000 tokens, and cost grows with every case sent.
+JUDGMENT_CASE_TOKEN_BUDGET = 200_000
+# Consecutive failed memory checks before Wilson gets one notice.
+LOOKUP_FAILURE_NOTICE_AFTER = 3
+_LOOKUP_ACTION = "case_lookup"
+_PLAIN_LLM_FAILURES = {
+    "max_tokens": "the model's answer was cut off before it was complete",
+    "api_failure": "the Anthropic API call failed",
+    "billing_error": "the Anthropic account has a billing problem",
+    "no_api_key": "no Anthropic API key is set",
+}
 
 
 class CaseSelection(BaseModel):
@@ -97,6 +114,13 @@ def select_cases(
     observations: Sequence[Observation],
     model_identifiers: Sequence[str],
 ) -> tuple[QACaseFile, ...]:
+    """Return the relevant cases, most relevant first.
+
+    A case is found directly when the model chose it from the index or it
+    shares a run, genome or file identifier with an observation; cases
+    found both ways come first. Linked cases (related or duplicate) follow,
+    one link away before two. Ties go to the most recently updated case.
+    """
     by_identifier = {case.identifier: case for case in cases}
     graph = defaultdict(set)
     for case in cases:
@@ -105,20 +129,55 @@ def select_cases(
         for linked in links & by_identifier.keys():
             graph[case.identifier].add(linked)
             graph[linked].add(case.identifier)
-    selected = set(model_identifiers) & by_identifier.keys()
+    chosen = set(model_identifiers) & by_identifier.keys()
+    matched = set()
     for key in ("run_ids", "genome_ids", "files"):
         observed = {v for obs in observations for v in obs.identifiers.get(key, ())}
-        selected.update(
+        matched.update(
             c.identifier
             for c in cases
             if observed.intersection(c.identifiers.get(key, ()))
         )
-    pending = list(selected)
-    while pending:
-        related = graph[pending.pop()] - selected
-        selected.update(related)
-        pending.extend(related)
-    return tuple(c for c in cases if c.identifier in selected)
+    rank = {
+        identifier: 0 if identifier in chosen & matched else 1
+        for identifier in chosen | matched
+    }
+    frontier, hop = set(rank), 1
+    while frontier:
+        hop += 1
+        frontier = {
+            linked for identifier in frontier for linked in graph[identifier]
+        } - rank.keys()
+        rank.update(dict.fromkeys(frontier, hop))
+    return tuple(
+        sorted(
+            (by_identifier[identifier] for identifier in rank),
+            key=lambda c: (rank[c.identifier], -c.linear_updated_at.timestamp()),
+        )
+    )
+
+
+def within_budget(
+    cases: Sequence[QACaseFile], tokens: Callable[[str], int]
+) -> tuple[QACaseFile, ...]:
+    """Keep the longest leading run of `cases` whose case text fits the budget."""
+    if tokens(_json([_full_case(c) for c in cases])) <= JUDGMENT_CASE_TOKEN_BUDGET:
+        return tuple(cases)
+    fits, too_big = 0, len(cases)
+    while too_big - fits > 1:
+        middle = (fits + too_big) // 2
+        text = _json([_full_case(c) for c in cases[:middle]])
+        if tokens(text) <= JUDGMENT_CASE_TOKEN_BUDGET:
+            fits = middle
+        else:
+            too_big = middle
+    logger.warning(
+        "QA case judgment: %d relevant cases exceed the %d-token budget; kept the %d most relevant",
+        len(cases),
+        JUDGMENT_CASE_TOKEN_BUDGET,
+        fits,
+    )
+    return tuple(cases[:fits])
 
 
 def first_evidence_time(*values: str | None) -> str | None:
@@ -252,6 +311,56 @@ def _record_call(db: Session, call: llm.LLMCallResult, action: str, key: str) ->
     )
 
 
+def _record_lookup(db: Session, key: str, failure: str) -> None:
+    """Log the memory check's outcome; notify Wilson once per failure streak."""
+    try:
+        record_decision(
+            db,
+            DecisionRecord(
+                agent_role=AgentRole.QA,
+                action=_LOOKUP_ACTION,
+                decision_key=f"{_LOOKUP_ACTION}:{key}",
+                outputs={"failed": bool(failure), "reason": failure},
+            ),
+        )
+        if not failure:
+            return
+        recent = (
+            db.query(AgentDecision.outputs_json)
+            .filter(
+                AgentDecision.agent_role == AgentRole.QA.value,
+                AgentDecision.action == _LOOKUP_ACTION,
+            )
+            .order_by(AgentDecision.created_at.desc())
+            .limit(LOOKUP_FAILURE_NOTICE_AFTER + 1)
+            .all()
+        )
+        streak = 0
+        for (outputs,) in recent:
+            if not (outputs or {}).get("failed"):
+                break
+            streak += 1
+        if streak != LOOKUP_FAILURE_NOTICE_AFTER:
+            return
+        from agentfx.notifications.email import send_agent_message
+
+        send_agent_message(
+            agent_role="QA",
+            subject=f"QA is not filing tickets: its memory check failed {streak} runs in a row",
+            body=(
+                f"QA's memory check has failed on its last {streak} runs, so QA filed none "
+                "of the work orders it found in those runs. Nothing it found reached Triage.\n\n"
+                f"Latest reason: {failure}\n\n"
+                "Each QA email lists those work orders as not filed with this reason. "
+                "You get this notice once; the next one comes only if the check works "
+                "again and then fails another "
+                f"{LOOKUP_FAILURE_NOTICE_AFTER} times in a row."
+            ),
+        )
+    except Exception:
+        logger.exception("QA case lookup outcome could not be recorded")
+
+
 def prepare_case_filer(
     db: Session,
     readiness: CaseReadiness,
@@ -282,15 +391,18 @@ def prepare_case_filer(
         return blocked(readiness.reason)
     if not observations:
         return blocked("")[0], ""
+    failure = ""
     try:
         observed = _json([asdict(obs) for obs in observations])
         cases = readiness.cases
-        full = _json([_full_case(c) for c in cases])
+
+        def tokens(text: str) -> int:
+            return llm.count_input_tokens(settings.AGENT_QA_MODEL, text)
+
         # Anthropic's count endpoint gives the model's tokenizer count, not an
         # English characters-per-token estimate (case text can contain code).
-        if (
-            llm.count_input_tokens(settings.AGENT_QA_MODEL, full)
-            > settings.AGENT_QA_MEMORY_MAX_TOKENS
+        if tokens(_json([_full_case(c) for c in cases])) > (
+            settings.AGENT_QA_MEMORY_MAX_TOKENS
         ):
             selection = llm.structured_call(
                 model=settings.AGENT_QA_MODEL,
@@ -302,15 +414,22 @@ def prepare_case_filer(
                 ),
                 user=f"Observations:\n{observed}",
                 schema=CaseSelection,
-                max_tokens=2048,
+                max_tokens=SELECTION_MAX_TOKENS,
             )
             _record_call(db, selection, "case_recall", key)
+            chosen: Sequence[str] = ()
             if selection.output is None:
-                return blocked(
-                    f"QA case recall could not read the complete index ({selection.skipped_reason or 'no model output'})."
+                # Cases sharing a run, genome or file, and their links, still
+                # give the judgment something to match against.
+                logger.warning(
+                    "QA case selection unavailable (%s); judging against identifier matches only",
+                    selection.skipped_reason or "no model output",
                 )
-            cases = select_cases(cases, observations, selection.output.identifiers)
-            full = _json([_full_case(c) for c in cases])
+            else:
+                chosen = selection.output.identifiers
+            cases = select_cases(cases, observations, chosen)
+        cases = within_budget(cases, tokens)
+        full = _json([_full_case(c) for c in cases])
         judgment = llm.structured_call(
             model=settings.AGENT_QA_MODEL,
             system=(
@@ -325,23 +444,29 @@ def prepare_case_filer(
             ),
             user=f"Observations:\n{observed}",
             schema=VerdictBatch,
-            max_tokens=4096,
+            max_tokens=JUDGMENT_MAX_TOKENS,
         )
         _record_call(db, judgment, "case_judgment", key)
         if judgment.output is None:
-            return blocked(
-                f"QA case judgment unavailable ({judgment.skipped_reason or 'no model output'})."
+            cause = judgment.skipped_reason or "no model output"
+            failure = (
+                f"QA's memory check failed: {_PLAIN_LLM_FAILURES.get(cause, cause)}."
             )
-        rows = judgment.output.verdicts
-        verdicts = {verdict.observation_index: verdict for verdict in rows}
-        if len(rows) != len(by_index) or verdicts.keys() != by_index.keys():
-            return blocked(
-                "QA case judgment did not return exactly one verdict per observation."
-            )
+        else:
+            rows = judgment.output.verdicts
+            verdicts = {verdict.observation_index: verdict for verdict in rows}
+            if len(rows) != len(by_index) or verdicts.keys() != by_index.keys():
+                failure = (
+                    "QA's memory check failed: the model did not give exactly one "
+                    "answer per finding."
+                )
         known = {c.identifier: CaseLink(c.issue_id, c.identifier) for c in cases}
     except Exception:
         logger.exception("QA case recall or judgment failed")
-        return blocked("QA case recall or judgment could not be completed.")
+        failure = "QA's memory check failed: an unexpected error stopped it (see the QA logs)."
+    _record_lookup(db, key, failure)
+    if failure:
+        return blocked(failure)
 
     created_by_fingerprint: dict[str, CaseLink] = {}
 
@@ -363,7 +488,7 @@ def prepare_case_filer(
             or (evidence and not ids)
         ):
             filer, _ = blocked(
-                "QA case judgment named an unknown case or unsupported evidence."
+                "QA's memory check named a past ticket or evidence that QA could not confirm."
             )
             return filer(spec, index)
         result = linear_client.file_case_finding(

@@ -340,6 +340,20 @@ class TestQADivergenceHTML:
             ("skipped:create_failed", "Not filed: Linear error"),
             ("skipped:dedupe_comment_failed", "Not filed: Linear error"),
             ("skipped:reopen_failed", "Not filed: Linear error"),
+            ("skipped:linear_read_failed", "Not filed: Linear error"),
+            (
+                "skipped:error",
+                "Not filed: QA hit an unexpected error while filing (see the QA logs)",
+            ),
+            (
+                "skipped:undated_evidence",
+                "Not filed: no dated evidence to compare with the fix",
+            ),
+            ("skipped:case_unavailable", "Not filed: QA's memory check failed"),
+            (
+                "skipped:new_outcome",
+                "Not filed: unrecognised filing outcome (skipped:new_outcome)",
+            ),
             ("benign", "No ticket needed (benign)"),
         ],
     )
@@ -352,6 +366,32 @@ class TestQADivergenceHTML:
             self._report(), plaintext_body="", filing_results=[res]
         )
         assert expected_text in html
+
+    @pytest.mark.parametrize(
+        "reason",
+        [
+            "QA's memory check failed: the model's answer was cut off before it was complete.",
+            "Linear ticket AFX-116 has no current case file",
+        ],
+    )
+    def test_case_unavailable_shows_the_real_reason_not_linear_error(self, reason):
+        # AFX-228: every blocked work order read "Not filed: Linear error".
+        from agentfx.integrations.linear_client import FilingResult
+
+        res = FilingResult(
+            filed=False, action="skipped:case_unavailable", reason=f"{reason}  "
+        )
+        expected = f"Not filed: {reason.rstrip('.')}"
+        text = email_module.format_filing_result_text(res)
+        assert text == expected
+        assert "Linear error" not in text
+        html = email_module.format_filing_result_html(res)
+        assert email_module._escape(expected) in html
+        assert "Linear error" not in html
+
+    def test_missing_result_is_not_blamed_on_linear(self):
+        assert "Linear error" not in email_module.format_filing_result_text(None)
+        assert "Linear error" not in email_module.format_filing_result_html(None)
 
 
 class TestSendAgentMessageHTML:
