@@ -74,3 +74,48 @@ def test_attribute_stop(changes, verdict):
     result = attribute_stop(**(facts | changes))
     assert result.stop_applied == verdict
     assert result.explanation
+
+
+@pytest.mark.parametrize("exit_reason", ["max_hold", "target", "opposite_flip"])
+def test_walk_exit_counts_the_bar_on_which_the_rule_is_evaluated(exit_reason):
+    result = attribute_stop(
+        exit_reason=exit_reason,
+        bars_held=9,
+        min_hold_bars=10,
+        max_hold_bars=10,
+        target_pips=12,
+        opposite_signal=True,
+        stop_mode="close",
+        walk_exit=True,
+    )
+    assert result.follows_configuration is True
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_wick_fill_past_the_trigger_requires_a_logged_strategy_stop(logged):
+    result = attribute_stop(
+        exit_reason="stop",
+        configured_stop_pips=9,
+        min_hold_bars=0,
+        stop_mode="wick",
+        bars_held=0,
+        exit_distance_pips=42,
+        strategy_stop_replaced=logged,
+    )
+    assert result.follows_configuration is logged
+    assert "42 pips against entry" in result.explanation
+
+
+@pytest.mark.parametrize("exit_reason", ["stop", "target"])
+def test_zero_hold_wick_market_close_before_exit_orders_attach(exit_reason):
+    result = attribute_stop(
+        exit_reason=exit_reason,
+        configured_stop_pips=9,
+        min_hold_bars=0,
+        stop_mode="wick",
+        bars_held=0,
+        exit_distance_pips=42 if exit_reason == "stop" else -42,
+        hold_end_market_close=True,
+    )
+    assert result.follows_configuration is True
+    assert result.stop_applied == ("strategy" if exit_reason == "stop" else "none")

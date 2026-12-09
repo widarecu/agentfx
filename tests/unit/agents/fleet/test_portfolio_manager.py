@@ -298,6 +298,7 @@ class TestMarkdownRendering:
         assert "ERROR=2" in md
         assert "2 paper run(s) in non-terminal non-RUNNING state" in md
         assert "## Concerns" in md
+        assert "can request evolution runs; trading recommendations are advisory" in md
 
     def test_renders_cleanly_when_no_paper_activity(self):
         from datetime import date

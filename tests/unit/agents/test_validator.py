@@ -722,6 +722,16 @@ class TestEveryOosFoldProfitable:
         failed_fold = result.oos_evaluations[2]
         assert failed_fold.passed_gate_b is False
         assert failed_fold.gate_b_failures == ["CAGR -1.0% is not profitable"]
+        aggregate, *floors = result.walk_forward_checks
+        assert aggregate["name"] == "aggregate_oos_gate_b"
+        assert aggregate["passed"] is True
+        assert floors[2] == {
+            "name": "oos_fold_floor",
+            "fold_index": failed_fold.fold.index,
+            "passed": False,
+            "failures": failed_fold.gate_b_failures,
+            "thresholds": {"cagr_strictly_above": 0, "max_drawdown": 0.10},
+        }
 
     def test_fails_when_one_oos_fold_breaches_drawdown_cap(self) -> None:
         oos = [_passing_metrics() for _ in range(4)]
@@ -832,6 +842,7 @@ class TestSealedHoldout:
 
         backtest.assert_called_once()
         assert evidence.min_trades == 112
+        assert evidence.thresholds["min_trades"] == 112
         assert evidence.passed and evidence.status == "passed"
         assert evidence.failures == []
         assert evidence.metrics == metrics

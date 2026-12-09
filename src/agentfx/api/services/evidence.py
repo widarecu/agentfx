@@ -10,15 +10,17 @@ from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Generic, Literal, TypeVar
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import String, cast, func, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from agentfx.api.models import (
     AgentDecision,
     DecisionLog,
     EvidenceCall,
+    EvolutionRun,
+    Generation,
     Order,
     PaperEquitySnapshot,
     Run,
@@ -44,6 +46,7 @@ Endpoint = Literal[
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_RANGE = timedelta(days=90)
 _CLOSE_LOG_WINDOW = timedelta(minutes=1)
+_FOLD_FLOOR_FLAG_START = datetime(2026, 12, 6, tzinfo=UTC)
 _EXIT_REASONS = (
     "stop",
     "target",
@@ -103,6 +106,7 @@ class DeployedStrategy(EvidenceItem):
     min_hold_bars: int | None
     max_hold_bars: int | None
     stop_mode: Literal["close", "wick"] | None
+    opposite_signal: bool | None
     risk_pct: float | None
 
 
@@ -116,7 +120,42 @@ class FoldEvidence(EvidenceItem):
     max_drawdown: float | None
     hit_rate: float | None
     n_trades: int | None
+    cagr: float | None
     passed_gate_b: bool
+    flag_rule: Literal[
+        "earlier_rule_not_comparable", "oos_fold_floor", "training_only", "unknown"
+    ]
+    recorded_at: datetime | None
+
+
+class ValidationCheck(EvidenceItem):
+    name: Literal[
+        "aggregate_oos_gate_b",
+        "oos_fold_floor",
+        "deflated_sharpe",
+        "parameter_robustness",
+        "sealed_holdout",
+    ]
+    status: Literal["passed", "failed", "not_run", "not_recorded"]
+    fold_index: int | None = None
+    reason: str | None = None
+    failures: list[str] = Field(default_factory=list)
+    thresholds: dict[str, float] = Field(default_factory=dict)
+    metrics: dict[str, float] = Field(default_factory=dict)
+
+
+class ValidationOverride(EvidenceItem):
+    passed: bool
+    reason: str | None
+    recorded_at: datetime | None
+
+
+class ValidationRecord(EvidenceItem):
+    validated_at: datetime | None
+    passed: bool | None
+    failures: list[str]
+    checks: list[ValidationCheck]
+    override: ValidationOverride | None = None
 
 
 class RunDetail(RunSummary):
@@ -125,6 +164,7 @@ class RunDetail(RunSummary):
     initial_balance: float | None
     current_balance: float | None
     strategy: DeployedStrategy
+    validation: ValidationRecord
     validation_folds: list[FoldEvidence]
 
 
@@ -147,6 +187,7 @@ class TradeEvidence(EvidenceItem):
     exit_distance_pips: float | None
     stop_applied: StopApplied
     explanation: str
+    follows_configuration: bool | None
     evidence_ids: list[str]
     log_timestamps: dict[str, datetime]
 
@@ -472,7 +513,7 @@ def _walk_close_reason(outputs: dict) -> ExitReason | None:
     return walk_exit[2] if walk_exit else "opposite_flip"
 
 
-def _hold_close_log(
+def _strategy_close_log(
     db: Session, trade: Trade, exit_time: datetime
 ) -> DecisionLog | None:
     # The market-close event has no trade ID; only use a unique single-trade
@@ -493,16 +534,10 @@ def _hold_close_log(
             DecisionLog.created_at.between(start, end),
             cast(DecisionLog.outputs_json["closed_trade_count"].as_string(), String)
             == "1",
-            DecisionLog.outputs_json["close_reason"]
-            .as_string()
-            .like("min_hold ended with price % already past stop level %"),
         )
         .limit(2)
     ).all()
-    if (
-        len(matches) == 1
-        and _hold_close_reason(_mapping(matches[0].outputs_json)) == "stop"
-    ):
+    if len(matches) == 1:
         return matches[0]
     return None
 
@@ -571,18 +606,19 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
             if entry_log
             else (None, None)
         )
-        hold_log = (
-            _hold_close_log(db, trade, exit_time)
+        close_log = (
+            _strategy_close_log(db, trade, exit_time)
             if exit_time
-            and trade.exit_reason == "stop"
             and exit_rules
-            and exit_rules.eval_mode == "wick"
-            and exit_rules.min_hold_bars > 0
+            and trade.exit_reason in ("stop", "target", "max_hold", "opposite_flip")
             else None
         )
+        outputs = _mapping(close_log.outputs_json) if close_log else {}
+        hold_end = bool(outputs and _hold_close_reason(outputs) == trade.exit_reason)
+        walk_exit = bool(outputs and _walk_close_reason(outputs) == trade.exit_reason)
         replacement = None
         if (
-            not hold_log
+            not hold_end
             and exit_rules
             and exit_rules.eval_mode == "wick"
             and trade.exit_reason == "stop"
@@ -597,7 +633,15 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
                 ),
                 None,
             )
-        logs = [log for log in (entry_log, hold_log, replacement) if log is not None]
+        logs = [
+            log
+            for log in (
+                entry_log,
+                close_log if hold_end or walk_exit else None,
+                replacement,
+            )
+            if log is not None
+        ]
         facts = dict(
             configured_stop_pips=exit_rules.stop_pips if exit_rules else None,
             min_hold_bars=exit_rules.min_hold_bars if exit_rules else None,
@@ -610,8 +654,12 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
         attribution = attribute_stop(
             exit_reason=trade.exit_reason,
             is_closed=exit_time is not None,
-            hold_end_market_close=hold_log is not None,
+            hold_end_market_close=hold_end,
             strategy_stop_replaced=replacement is not None,
+            walk_exit=walk_exit,
+            target_pips=exit_rules.target_pips if exit_rules else None,
+            max_hold_bars=exit_rules.max_hold_bars if exit_rules else None,
+            opposite_signal=exit_rules.opposite_signal if exit_rules else None,
             **facts,
         )
         items.append(
@@ -629,6 +677,7 @@ def _trade_items(db: Session, run: Run, trades: list[Trade]) -> list[TradeEviden
                 else None,
                 stop_applied=attribution.stop_applied,
                 explanation=attribution.explanation,
+                follows_configuration=attribution.follows_configuration,
                 evidence_ids=[trade.id, *(log.id for log in logs)],
                 log_timestamps={
                     log.id: _utc(log.created_at) for log in logs if log.created_at
@@ -654,18 +703,225 @@ def _replacement_matches_exit(
     )
 
 
+def _messages(value: object) -> list[str]:
+    return [message for message in _list(value) if isinstance(message, str)]
+
+
+def _measurements(value: object, keys: tuple[str, ...]) -> dict[str, float]:
+    data = _mapping(value)
+    return {
+        key: number for key in keys if (number := _number(data.get(key))) is not None
+    }
+
+
+_GATE_B_FIELDS = (
+    "sharpe_min",
+    "max_drawdown",
+    "hit_rate_min",
+    "min_trades",
+    "min_cagr",
+)
+_OOS_METRICS = ("sharpe", "max_drawdown", "hit_rate", "n_trades", "cagr")
+
+
+def _validation_record(
+    db: Session,
+    genome: StrategyGenome | None,
+    folds: list[ValidationFold],
+    *,
+    native_run: str | None,
+) -> ValidationRecord:
+    validated_at = max(
+        (_utc(f.created_at) for f in folds if f.created_at), default=None
+    )
+    if genome is None:
+        return ValidationRecord(
+            validated_at=validated_at, passed=None, failures=[], checks=[]
+        )
+
+    record = _mapping(genome.validation_walk_forward)
+    if isinstance(record.get("validated_at"), str):
+        try:
+            validated_at = _utc(datetime.fromisoformat(record["validated_at"]))
+        except ValueError:
+            pass
+
+    persisted_passed = record.get("passed")
+    passed = (
+        persisted_passed if type(persisted_passed) is bool else genome.validator_passed
+    )
+    override = None
+    if native_run is not None:
+        overrides = select(DecisionLog).where(
+            DecisionLog.run_id == native_run,
+            DecisionLog.generation_id == genome.generation_id,
+            DecisionLog.agent_type == "USER",
+            DecisionLog.action == "USER_VALIDATOR_OVERRIDE",
+            DecisionLog.outputs_json["genome_id"].as_string() == genome.id,
+        )
+        if validated_at is not None:
+            overrides = overrides.where(DecisionLog.created_at >= validated_at)
+        order = (DecisionLog.created_at, DecisionLog.id)
+        latest = db.scalar(
+            overrides.order_by(*(column.desc() for column in order)).limit(1)
+        )
+        if latest is not None:
+            outputs = _mapping(latest.outputs_json)
+            effective = outputs.get("new_value")
+            if type(effective) is bool and effective == genome.validator_passed:
+                if type(persisted_passed) is not bool:
+                    first = db.scalar(overrides.order_by(*order).limit(1))
+                    previous = _mapping(first.outputs_json).get("previous_value")
+                    passed = previous if type(previous) is bool else None
+                reason = outputs.get("reason")
+                override = ValidationOverride(
+                    passed=effective,
+                    reason=reason if isinstance(reason, str) else None,
+                    recorded_at=_utc(latest.created_at),
+                )
+    if passed is None and not record:
+        return ValidationRecord(
+            validated_at=validated_at,
+            passed=None,
+            failures=[],
+            checks=[],
+            override=override,
+        )
+    checks = []
+    for item in _list(record.get("checks")):
+        check = _mapping(item)
+        name, result = check.get("name"), check.get("passed")
+        if (
+            name not in ("aggregate_oos_gate_b", "oos_fold_floor")
+            or type(result) is not bool
+        ):
+            continue
+        index = check.get("fold_index")
+        checks.append(
+            ValidationCheck(
+                name=name,
+                status="passed" if result else "failed",
+                fold_index=index if type(index) is int else None,
+                failures=_messages(check.get("failures")),
+                thresholds=_measurements(
+                    check.get("thresholds"), (*_GATE_B_FIELDS, "cagr_strictly_above")
+                ),
+                metrics=_measurements(check.get("metrics"), _OOS_METRICS),
+            )
+        )
+    has_walk_forward = bool(checks)
+    if not has_walk_forward:
+        for name in ("aggregate_oos_gate_b", "oos_fold_floor"):
+            checks.append(ValidationCheck(name=name, status="not_recorded"))
+
+    for name, persisted in (
+        ("deflated_sharpe", genome.validation_dsr),
+        ("parameter_robustness", genome.validation_robustness),
+        ("sealed_holdout", genome.validation_holdout),
+    ):
+        data = _mapping(persisted)
+        result = (
+            data.get("passed")
+            if name == "deflated_sharpe"
+            else (
+                data["status"] == "passed"
+                if data.get("status")
+                in ("passed", "failed", "error", "blocked", "unavailable")
+                else None
+            )
+        )
+        if type(result) is not bool:
+            checks.append(
+                ValidationCheck(
+                    name=name,
+                    status="not_run"
+                    if has_walk_forward and not data
+                    else "not_recorded",
+                )
+            )
+            continue
+        reason = data.get("reason")
+        thresholds, metrics = {}, {}
+        if name == "deflated_sharpe":
+            thresholds = _measurements(data, ("threshold", "sharpe_bar"))
+            metrics = _measurements(data, ("trial_count", "probability", "raw_sharpe"))
+        elif name == "parameter_robustness":
+            thresholds = _measurements(
+                data, ("perturbation", "min_retention", "max_drawdown_cap")
+            )
+        else:
+            thresholds = _measurements(
+                data.get("thresholds"), _GATE_B_FIELDS
+            ) or _measurements(data, ("min_trades",))
+            metrics = _measurements(data.get("metrics"), _OOS_METRICS)
+        checks.append(
+            ValidationCheck(
+                name=name,
+                status="passed" if result else "failed",
+                reason=reason if isinstance(reason, str) else None,
+                failures=_messages(data.get("failures")),
+                thresholds=thresholds,
+                metrics=metrics,
+            )
+        )
+    return ValidationRecord(
+        validated_at=validated_at,
+        passed=passed,
+        failures=_messages(genome.validation_failures)
+        if native_run is not None
+        else [],
+        checks=checks,
+        override=override,
+    )
+
+
+def _fold_evidence(fold: ValidationFold) -> FoldEvidence:
+    recorded_at = _utc(fold.created_at)
+    if recorded_at is None:
+        flag_rule = "unknown"
+    elif recorded_at < _FOLD_FLOOR_FLAG_START:
+        flag_rule = "earlier_rule_not_comparable"
+    else:
+        flag_rule = "oos_fold_floor" if fold.is_oos else "training_only"
+    return FoldEvidence(
+        id=fold.id,
+        fold_index=fold.fold_index,
+        fold_start=_utc(fold.fold_start),
+        fold_end=_utc(fold.fold_end),
+        is_oos=fold.is_oos,
+        sharpe=_number(fold.sharpe),
+        max_drawdown=_number(fold.max_drawdown),
+        hit_rate=_number(fold.hit_rate),
+        n_trades=fold.n_trades,
+        cagr=_number(fold.cagr),
+        passed_gate_b=fold.passed_gate_b,
+        flag_rule=flag_rule,
+        recorded_at=recorded_at,
+    )
+
+
 def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
     spec = _strategy_spec(run)
     name = _mapping(run.parameters).get("name")
     genome_id = run.strategy_genome_id
     genome = (
-        db.execute(
-            select(
-                StrategyGenome.fitness,
-                StrategyGenome.validator_passed,
-                StrategyGenome.created_at,
-            ).where(StrategyGenome.id == genome_id)
-        ).one_or_none()
+        db.get(
+            StrategyGenome,
+            genome_id,
+            options=[
+                load_only(
+                    StrategyGenome.created_at,
+                    StrategyGenome.generation_id,
+                    StrategyGenome.fitness,
+                    StrategyGenome.validator_passed,
+                    StrategyGenome.validation_failures,
+                    StrategyGenome.validation_walk_forward,
+                    StrategyGenome.validation_dsr,
+                    StrategyGenome.validation_robustness,
+                    StrategyGenome.validation_holdout,
+                )
+            ],
+        )
         if genome_id
         else None
     )
@@ -678,19 +934,32 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
         if genome_id
         else []
     )
+    native_run = (
+        db.scalar(
+            select(EvolutionRun.id)
+            .join(Generation, Generation.run_id == EvolutionRun.id)
+            .where(
+                Generation.id == genome.generation_id,
+                EvolutionRun.imported_from_email.is_(None),
+                EvolutionRun.imported_from_run_id.is_(None),
+            )
+        )
+        if genome
+        else None
+    )
+    validation = _validation_record(db, genome, folds, native_run=native_run)
     strategy = DeployedStrategy(
         genome_id=genome_id,
         genome_created_at=_utc(genome.created_at) if genome else None,
         fitness=_number(genome.fitness) if genome else None,
         validator_passed=genome.validator_passed if genome else None,
-        validation_time=max(
-            (_utc(f.created_at) for f in folds if f.created_at), default=None
-        ),
+        validation_time=validation.validated_at,
         stop_pips=spec.exit.stop_pips if spec else None,
         target_pips=spec.exit.target_pips if spec else None,
         min_hold_bars=spec.exit.min_hold_bars if spec else None,
         max_hold_bars=spec.exit.max_hold_bars if spec else None,
         stop_mode=spec.exit.eval_mode if spec else None,
+        opposite_signal=spec.exit.opposite_signal if spec else None,
         risk_pct=spec.size.risk_pct if spec else None,
     )
     return RunDetail(
@@ -700,21 +969,8 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
         initial_balance=_number(run.initial_balance),
         current_balance=_number(run.current_balance),
         strategy=strategy,
-        validation_folds=[
-            FoldEvidence(
-                id=f.id,
-                fold_index=f.fold_index,
-                fold_start=_utc(f.fold_start),
-                fold_end=_utc(f.fold_end),
-                is_oos=f.is_oos,
-                sharpe=_number(f.sharpe),
-                max_drawdown=_number(f.max_drawdown),
-                hit_rate=_number(f.hit_rate),
-                n_trades=f.n_trades,
-                passed_gate_b=f.passed_gate_b,
-            )
-            for f in folds
-        ],
+        validation=validation,
+        validation_folds=[_fold_evidence(fold) for fold in folds],
     )
 
 

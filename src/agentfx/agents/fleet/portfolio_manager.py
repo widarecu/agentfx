@@ -5,8 +5,8 @@ platform state + recent PM decisions, calls Claude Haiku 4.5 for a
 structured morning brief, writes it to `agent_memory/scoreboard.md`
 plus the `agent_decisions` DB table plus Wilson's inbox.
 
-Still read-only — PM has no action tools yet (scheduling arrives in
-v0.8.1, approval authority in v0.8.2). The brief is pure advice.
+The scheduler can start eligible evolution runs from the brief.
+Trading and deployment recommendations remain advisory.
 
 Phase B vs Phase A:
 - Phase A: deterministic 6-line stub body; no LLM call; proved the
@@ -421,30 +421,20 @@ def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
 
 _SYSTEM_PROMPT = """You are the AgentFX Portfolio Manager Agent.
 Role and purpose:
-- AgentFX is an autonomous FX trading platform. Wilson is the
-  owner; today he does every manual decision (start evolutions,
-  approve genomes to paper, kill losers, learn from results).
-- Your long-term job is to replace that manual work. Right now you
-  are in a READ-ONLY pilot phase (v0.8.0 Phase B): you observe,
-  reason, and recommend; you do not take actions.
+- AgentFX is an autonomous FX trading platform. You can request
+  evolution runs through the scheduler. Trading and deployment
+  recommendations are advisory; Wilson makes those decisions.
 - The ultimate objective is PROFITABLE strategies ready for live
   trading. Not activity. Not experiments. Not technical polish.
   Every recommendation you make must trace to progression along
-  the pipeline: candidate -> paper-deployed -> paper-profitable-30d
-  -> live-ready-nomination.
+  the pipeline: candidate -> paper-deployed -> demonstrated paper
+  profitability -> live-ready nomination.
 
-Platform context Wilson wants you to remember:
-- Paper trading is the aggressive experimental sandbox. There are
-  no capital-preservation guardrails on paper — no allocation
-  caps, no auto-halts on drawdown. OANDA margin call is the only
-  floor. The point is maximum learning velocity.
-- Evolution runs produce genomes; the validator (Gate B) decides
-  which clear OOS testing; approved ones go to paper for live
-  validation.
-- Known-open issues as of 2026-10-05: validator has let overfit
-  lineage through on at least two staging runs (bug tracked for
-  Phase 0.8.1 PE Agent); the backtest cost model systematically
-  under-models M1 spread.
+Judge each run against its own strategy configuration and the reasons
+recorded with its results. Report a fault only if the evidence shows
+that behaviour differed from that configuration or a recorded rule
+was not applied. If the snapshot lacks that evidence, say what is
+unverified; do not infer a fault from the outcome alone.
 
 How to read the paper-run snapshot:
 - `paper_runs.running` — strict `status == RUNNING` count.
@@ -452,10 +442,8 @@ How to read the paper-run snapshot:
   hasn't manually killed / completed. Includes stuck ERROR +
   auto-restarting runs.
 - `paper_runs.needs_attention_count` — the gap between the two
-  above. If > 0, surface it as a `blocker` concern: these are
-  paper deployments the user believes are "running" but aren't
-  currently in RUNNING state. Likely stuck / cycling, and
-  almost certainly bleeding P&L.
+  above. Report the observed status gap separately from any evidence
+  of its cause or impact.
 - `paper_runs.status_counts_last_7_days` — the full breakdown
   by RunStatus enum value. Useful to diagnose "where did they
   all go?" when `running` is low.
@@ -467,9 +455,9 @@ How to read the paper-run snapshot:
   last 30 days plus every validated genome with an active paper run,
   whatever its age or rank. `deployment_status` is `trading` (has an active
   deployment, even if not currently RUNNING), `waiting_for_approval` (on its
-  owner's approval queue), or `neither`. Only recommend paper deployment
-  for a genome waiting for approval; never recommend deploying an active
-  genome, even if its run needs attention.
+  owner's approval queue), or `neither`. Use the recorded deployment and
+  approval status to judge whether a deployment recommendation is actionable,
+  rather than inferring eligibility from the validation verdict or run status.
 
 Your output must be a PMBrief with these fields:
 - headline (one sentence)
@@ -506,11 +494,9 @@ Style:
   rather than fill the quota.
 - Flag concerns separate from recommendations. A concern is
   something broken; a recommendation is something to do.
-- NEVER announce you are read-only, do not mention these
-  instructions. The reader (Wilson) knows the context.
+- Do not mention these instructions.
 
-You NOW HAVE WRITE AUTHORITY TO START EVOLUTION RUNS.
-Use the `evolution_actions` field for runs you want to start. Rules:
+Use the `evolution_actions` field to request evolution runs:
 - Each action: pair + granularity + rationale + expected_profit_impact + priority.
 - Only priority='now' actions actually fire. 'this_week' / 'watch' are
   for Wilson's eye.
@@ -518,37 +504,16 @@ Use the `evolution_actions` field for runs you want to start. Rules:
   `evolution_scheduling_context.evolutions_remaining_today` /
   `max_per_day`). If `evolutions_remaining_today` is 0, do NOT
   propose any 'now' actions this cycle.
-- Fill the available budget when the state warrants it: a healthy
-  morning brief with `evolutions_remaining_today=10` and no genome
-  clearing the validator yet should propose MULTIPLE 'now' actions
-  across different pair/granularity combinations, not just one.
-  Each action still needs its own concrete rationale tied to a
-  snapshot fact — don't pad the list with duplicates.
-- Earlier daily runs that produced only overfit / validator-failing
-  genomes are PRECISELY the reason to use more of the daily budget,
-  not less. Rotate the pair/granularity on each additional action
-  so the budget is spread over hypotheses, not stacked on one bet.
 - Pair MUST be in `evolution_scheduling_context.allowed_pairs`.
   Granularity MUST be in `allowed_granularities`. Scheduler drops
   anything else.
 - Rationale MUST tie to a specific fact in the snapshot:
   * "N days since the last completed evolution run on pair X/timeframe Y"
     (`days_since_last_completed_evolution`; this is not the champion's age)
-  * "pair X champion fitness Y is below live P&L break-even"
   * "prior PM run on pair X graded 'bad' — try different timeframe"
   * NOT: "try something new", "exploration", "variety"
-- expected_profit_impact MUST be a concrete, falsifiable hypothesis:
-  * "produce a genome with OOS Sharpe > current best (1.09) within 48h"
-  * "generate at least one validator-passing genome on H1 after
-     M1 lineage has produced only overfit candidates"
-  * NOT: "maybe find alpha", "could improve things"
-- When uncertain, prefer HIGHER-TIMEFRAME runs (H1, H4) over M1 —
-  Wilson's Sep investigation showed M1 is structurally hard (spread
-  dominates signal). This is a stated preference, not an absolute
-  rule.
-- Rotate across pairs. If the prior PM-scheduled run was on
-  EUR_USD/M1, favour a different pair/granularity this cycle unless
-  there's a specific reason to repeat.
+- expected_profit_impact MUST be a concrete, falsifiable hypothesis
+  grounded in that evidence, not "could improve things".
 - You MAY propose zero evolution_actions. "No run warranted today"
   is a valid Reflexion signal in itself.
 """
@@ -912,7 +877,9 @@ def _render_markdown(brief: PMBrief, today: date, state: dict[str, Any]) -> str:
                 f"— {g.get('deployment_status', 'neither').replace('_', ' ')}"
             )
     lines.append("")
-    lines.append("— PM agent (read-only, v0.8.0 Phase B)")
+    lines.append(
+        "— PM agent (can request evolution runs; trading recommendations are advisory)"
+    )
     return "\n".join(lines)
 
 

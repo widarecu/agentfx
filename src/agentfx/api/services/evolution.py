@@ -1290,6 +1290,7 @@ class SqlAlchemyPersister:
         validation_dsr: dict[str, Any] | None = None,
         validation_holdout: dict[str, Any] | None = None,
         validation_robustness: dict[str, Any] | None = None,
+        walk_forward_checks: list[dict[str, Any]] | None = None,
     ) -> None:
         # Persist each fold row
         for fe in folds:
@@ -1340,6 +1341,15 @@ class SqlAlchemyPersister:
             genome.validation_dsr = validation_dsr
             genome.validation_holdout = validation_holdout
             genome.validation_robustness = validation_robustness
+            genome.validation_walk_forward = (
+                {
+                    "validated_at": datetime.now(UTC).isoformat(),
+                    "passed": validator_passed,
+                    "checks": walk_forward_checks,
+                }
+                if walk_forward_checks is not None
+                else None
+            )
 
         # Close this genome's holdout claim with the verdict. A claim whose
         # backtest crashed stays open (passed NULL): spent, no verdict.

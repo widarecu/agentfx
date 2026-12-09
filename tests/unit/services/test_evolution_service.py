@@ -832,6 +832,15 @@ class TestSqlAlchemyPersisterSaveValidation:
             validator_passed=True,
             validation_failures=[],
             validation_dsr=evidence,
+            walk_forward_checks=[
+                {
+                    "name": "aggregate_oos_gate_b",
+                    "passed": True,
+                    "failures": [],
+                    "thresholds": {"min_trades": 300},
+                    "metrics": {"n_trades": 500},
+                }
+            ],
         )
 
         fold_rows = db.scalars(select(models.ValidationFold)).all()
@@ -846,6 +855,10 @@ class TestSqlAlchemyPersisterSaveValidation:
         assert _orm_genome.validator_passed is True
         assert _orm_genome.validation_failures == []
         assert _orm_genome.validation_dsr == evidence
+        walk_forward = _orm_genome.validation_walk_forward
+        assert datetime.fromisoformat(walk_forward["validated_at"]).tzinfo is not None
+        assert walk_forward["passed"] is True
+        assert walk_forward["checks"][0]["passed"] is True
         detail = evolution_service.get_genome_with_lineage(db, run.id, genome.id)
         assert (
             schemas.StrategyGenomePublic.model_validate(

@@ -10,13 +10,18 @@ from agentfx.api.models import (
     Candle,
     DecisionLog,
     EvidenceCall,
+    EvolutionRun,
+    Generation,
     Order,
     PaperEquitySnapshot,
     Run,
     RunEnvironment,
     RunStatus,
+    StrategyGenome,
     Trade,
+    ValidationFold,
 )
+from agentfx.api.models.evolution import GenomeOrigin
 from agentfx.api.services.evidence import (
     EvidenceQueries,
     InvalidEvidenceQuery,
@@ -73,6 +78,108 @@ def _runner_log(log_id, run_id, action="USER_ORDER_PLACED", **outputs):
         created_at=NOW + timedelta(hours=5, seconds=1),
         outputs_json={"paper_run_id": run_id, "secret": "RUNNER_SECRET", **outputs},
     )
+
+
+@pytest.mark.parametrize(
+    ("imported", "overridden"), [(False, False), (True, False), (False, True)]
+)
+def test_run_details_show_recorded_checks_separately_from_fold_flags(
+    evidence_db, imported, overridden
+):
+    run = _run()
+    run.strategy_genome_id = "genome"
+    cutoff = datetime(2026, 12, 6, tzinfo=UTC)
+    evidence_db.add_all(
+        [
+            run,
+            EvolutionRun(
+                id="evolution",
+                instrument="AUD_USD",
+                granularity="M30",
+                config_json={},
+                stop_conditions_json={},
+                imported_from_run_id="source" if imported else None,
+            ),
+            Generation(id="generation", run_id="evolution", index=0),
+            StrategyGenome(
+                id="genome",
+                generation_id="generation",
+                origin=GenomeOrigin.SEED,
+                dsl_json={},
+                validator_passed=overridden,
+                validation_failures=["A fold lost money"],
+                validation_walk_forward={
+                    "validated_at": (cutoff + timedelta(minutes=1)).isoformat(),
+                    "checks": [
+                        {"name": "aggregate_oos_gate_b", "passed": True},
+                        {
+                            "name": "oos_fold_floor",
+                            "fold_index": 3,
+                            "passed": False,
+                            "failures": ["A fold lost money"],
+                            "thresholds": {"cagr_strictly_above": 0},
+                        },
+                    ],
+                },
+                validation_dsr={"passed": True, "reason": "DSR met the requirement"},
+            ),
+            ValidationFold(
+                id="fold",
+                genome_id="genome",
+                fold_index=3,
+                fold_start=NOW,
+                fold_end=cutoff,
+                is_oos=True,
+                passed_gate_b=False,
+                cagr=-0.05,
+                created_at=cutoff,
+            ),
+        ]
+    )
+    if overridden:
+        for index, (previous, effective, reason) in enumerate(
+            [(False, True, "Initial approval"), (True, True, "Approval reaffirmed")]
+        ):
+            evidence_db.add(
+                DecisionLog(
+                    id=f"override-{index}",
+                    run_id="evolution",
+                    generation_id="generation",
+                    agent_type="USER",
+                    action="USER_VALIDATOR_OVERRIDE",
+                    created_at=cutoff + timedelta(minutes=2 + index),
+                    outputs_json={
+                        "genome_id": "genome",
+                        "previous_value": previous,
+                        "new_value": effective,
+                        "reason": reason,
+                    },
+                )
+            )
+    evidence_db.commit()
+
+    [detail] = EvidenceQueries(evidence_db.get_bind(), agent="qa").run(run.id).items
+    assert detail.validation.validated_at == cutoff + timedelta(minutes=1)
+    assert detail.validation.passed is False
+    assert detail.strategy.validator_passed is overridden
+    if overridden:
+        assert detail.validation.override.passed is True
+        assert detail.validation.override.reason == "Approval reaffirmed"
+    assert detail.validation.failures == ([] if imported else ["A fold lost money"])
+    aggregate, floor, dsr, robustness, holdout = detail.validation.checks
+    assert (aggregate.name, aggregate.status) == ("aggregate_oos_gate_b", "passed")
+    assert (floor.name, floor.status, floor.fold_index) == (
+        "oos_fold_floor",
+        "failed",
+        3,
+    )
+    assert floor.failures == ["A fold lost money"]
+    assert floor.thresholds == {"cagr_strictly_above": 0}
+    assert (dsr.status, dsr.reason) == ("passed", "DSR met the requirement")
+    assert robustness.status == holdout.status == "not_run"
+    [fold] = detail.validation_folds
+    assert fold.flag_rule == "oos_fold_floor"
+    assert fold.cagr == -0.05
 
 
 @pytest.mark.parametrize("bars_held", [8, 9, 10])
@@ -154,6 +261,7 @@ def test_trade_attribution_uses_deployed_strategy_completed_bars_and_scoped_logs
         42,
     )
     assert item.stop_applied == "strategy_at_hold_end"
+    assert item.follows_configuration is True
     assert (
         item.evidence_ids == answer.evidence_ids == ["tr_stop", "correct", "hold_end"]
     )
