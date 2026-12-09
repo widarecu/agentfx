@@ -25,6 +25,7 @@ from agentfx.agents.fleet import (
     pe_workspace,
     platform_engineer,
     portfolio_manager,
+    qa_digest,
     quant_analyst,
 )
 from agentfx.services import agent_orchestrator
@@ -312,6 +313,7 @@ async def test_fleet_tick_keeps_event_loop_responsive(
     monkeypatch.setattr(
         quant_analyst, "scan_for_technical_anomalies", lambda *, db: False
     )
+    monkeypatch.setattr(qa_digest, "deliver_qa_emails", lambda *, db: 0)
 
     async def idle():
         return None

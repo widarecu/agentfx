@@ -1,0 +1,845 @@
+"""One plain-language QA email a day (AFX-235).
+
+QA still analyses each paper run and stores one report per run per day
+(plus the daily technical-health report). Wilson no longer gets an email
+per report. Instead QA sends:
+
+- one digest a day covering every active paper run, and
+- an immediate email, in the same layout cut down to one run (or to the
+  platform), only when a run halts, a finding is a confirmed fault, or the
+  platform has a problem after that day's digest went out.
+
+Every number in these emails (days, trades, money, percent, readiness,
+counts) is worked out here from the data. The model writes only the
+one-line summary and the wording of the findings.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+from pydantic import Field
+from sqlalchemy.orm import Session
+
+from agentfx.agents.fleet.llm import LLMCallResult, structured_call_with_backoff
+from agentfx.agents.fleet.log_buffer import get_global_buffer
+from agentfx.agents.fleet.memory import DecisionRecord, record_decision
+from agentfx.agents.fleet.quant_analyst import (
+    _MIN_TRADES_FOR_ANALYSIS,
+    TechnicalAnomaly,
+    _AllRequiredModel,
+    _area_label_for,
+    _is_benign_anomaly,
+    _report_key_for,
+    _tech_health_key_for,
+    _work_order_fingerprint,
+)
+from agentfx.api.core.config import settings
+from agentfx.api.models.agent_decision import AgentDecision, AgentRole
+from agentfx.api.models.run import Run, RunStatus
+from agentfx.api.services.evidence import active_paper_deployments, run_granularity
+from agentfx.core.forward_test import ForwardTestEvaluation, compute_sharpe_divergence
+
+logger = logging.getLogger(__name__)
+
+MAX_FINDINGS = 3
+
+_GRANULARITY_WORDS = {
+    "S5": "5-sec",
+    "S10": "10-sec",
+    "S15": "15-sec",
+    "S30": "30-sec",
+    "M1": "1-min",
+    "M2": "2-min",
+    "M4": "4-min",
+    "M5": "5-min",
+    "M10": "10-min",
+    "M15": "15-min",
+    "M30": "30-min",
+    "H1": "1-hour",
+    "H2": "2-hour",
+    "H3": "3-hour",
+    "H4": "4-hour",
+    "H6": "6-hour",
+    "H8": "8-hour",
+    "H12": "12-hour",
+    "D": "daily",
+    "W": "weekly",
+    "M": "monthly",
+}
+
+
+def digest_key_for(today: date) -> str:
+    return f"qa_daily_digest_{today.isoformat()}"
+
+
+def immediate_key_for(subject: str, today: date) -> str:
+    return f"qa_immediate_{subject}_{today.isoformat()}"
+
+
+# ─────────────────────────────────────────────────────────────────────
+# What the email shows
+# ─────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class RunBlock:
+    run_id: str
+    market: str
+    strategy: str
+    days: int
+    pnl: float
+    pnl_pct: float | None
+    closed_trades: int
+    verdict: str
+    readiness: str
+    ready: bool
+    halted_reason: str | None
+    trading: bool
+
+
+@dataclass
+class Finding:
+    title: str
+    observation: str
+    run_ids: list[str] = field(default_factory=list)
+    follows_configuration: bool | None = None
+    cost: float | None = None
+    filings: list[dict[str, Any]] = field(default_factory=list)
+    headline: str = ""
+    explanation: str = ""
+
+    @property
+    def label(self) -> str:
+        if self.follows_configuration is False:
+            return "This is a fault: it did not follow the strategy's configuration."
+        if self.follows_configuration is True:
+            return "This is how the strategy is configured, not a fault."
+        return (
+            "Not confirmed as a fault: the data does not show whether it "
+            "followed the strategy's configuration."
+        )
+
+    @property
+    def cost_text(self) -> str:
+        if self.cost is None:
+            return "Cost: not measured."
+        runs = len(self.run_ids)
+        across = f" across {runs} runs" if runs > 1 else ""
+        amount = "$" + f"{abs(round(self.cost)):,}"
+        if round(self.cost) < 0:
+            return f"The trades involved lost {amount}{across}."
+        return f"The trades involved made {amount}{across}."
+
+    @property
+    def ticket_text(self) -> str:
+        return _ticket_note(_main_filing(self)) or "No ticket."
+
+
+@dataclass(frozen=True)
+class PlatformProblem:
+    headline: str
+    filing: dict[str, Any] | None
+
+
+@dataclass
+class QADigest:
+    today: date
+    runs: list[RunBlock]
+    findings: list[Finding]
+    platform_problems: list[PlatformProblem]
+    warnings_24h: int
+    trading: int = 0
+    halts: int = 0
+    summary: str = ""
+    more_findings: int = 0
+    filings: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    def ticket_lines(self) -> list[tuple[str, str, str | None, str]]:
+        """(prefix, ticket, url, suffix) per line of the TICKETS section."""
+        from agentfx.notifications.email import format_filing_result_text
+
+        created, known, not_filed, seen = [], [], [], set()
+        for title, filing in self.filings:
+            ident = filing.get("identifier") or ""
+            url = filing.get("url") or ""
+            url = url if url.startswith(("https://", "http://")) else None
+            action = filing.get("action") or ""
+            if ident and ident in seen:
+                continue
+            if ident and action == "created":
+                created.append(("Filed today: ", ident, url, f" · {plain(title)}"))
+            elif ident and (filing.get("filed") or action in ("commented", "reopened")):
+                known.append(("Evidence added: ", ident, url, f" · {plain(title)}"))
+            elif action not in ("benign", "skipped:benign"):
+                reason = format_filing_result_text(SimpleNamespace(**filing))
+                not_filed.append(
+                    (f"{_sentence(plain(title))} {_sentence(reason)}", "", None, "")
+                )
+                continue
+            else:
+                continue
+            seen.add(ident)
+        if not created:
+            nothing = not self.filings and not self.findings
+            created = [
+                (
+                    "Filed today: none."
+                    + (" Nothing new was found." if nothing else ""),
+                    "",
+                    None,
+                    "",
+                )
+            ]
+        return created + known + not_filed
+
+    @property
+    def actions(self) -> list[str]:
+        items = [
+            f"Platform problem: {_sentence(p.headline)} {_ticket_note(p.filing)}".strip()
+            for p in self.platform_problems
+        ]
+        items += [
+            f"{run.market} · {run.strategy} has stopped ({run.halted_reason}). "
+            "Check it in the portal and resume or stop it."
+            for run in self.runs
+            if run.halted_reason
+        ]
+        items += [
+            f"{run.market} · {run.strategy} is ready for live. "
+            "Decide whether to nominate it."
+            for run in self.runs
+            if run.ready
+        ]
+        items += [
+            f"Read finding {index}: it is a fault. {_ticket_note(_main_filing(f))}".strip()
+            for index, f in enumerate(self.findings, start=1)
+            if f.follows_configuration is False
+        ]
+        return items
+
+    @property
+    def platform_line(self) -> str:
+        trading, halts = self.trading, self.halts
+        problems = len(self.platform_problems)
+        health = (
+            "Healthy."
+            if not problems
+            else f"Not healthy: {problems} problem{'s' if problems > 1 else ''}."
+        )
+        return (
+            f"{health} {_count(trading, 'run')} trading, "
+            f"{_count(halts, 'halt') if halts else 'no halts'}, "
+            f"{_count(self.warnings_24h, 'warning')} in 24h."
+        )
+
+    @property
+    def subject(self) -> str:
+        day = f"{self.today.day} {self.today:%b}"
+        action = "action needed" if self.actions else "no action needed"
+        if not self.runs:
+            rest = (
+                "Platform problem found."
+                if self.platform_problems
+                else "No runs active."
+            )
+            return f"Paper trading, {day}: {action}. {rest}"
+        up = sum(round(run.pnl) > 0 for run in self.runs)
+        down = sum(round(run.pnl) < 0 for run in self.runs)
+        flat = len(self.runs) - up - down
+        counts = f"{_count(up, 'run')} up, {down} down"
+        if flat:
+            counts += f", {flat} flat"
+        return f"Paper trading, {day}: {action}. {counts}."
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def _sentence(text: str) -> str:
+    text = text.strip()
+    return text if not text or text[-1] in ".!?" else f"{text}."
+
+
+def money(value: float) -> str:
+    amount = round(value)
+    sign = "+" if amount > 0 else "-" if amount < 0 else ""
+    return f"{sign}${abs(amount):,}"
+
+
+def percent(value: float) -> str:
+    return f"{value:+.1f}%"
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Runs: worked out from the data
+# ─────────────────────────────────────────────────────────────────────
+
+
+def market_words(pair: str | None, granularity: str | None) -> str:
+    pair_words = (pair or "Unknown pair").replace("_", "/")
+    timeframe = _GRANULARITY_WORDS.get(granularity or "", granularity or "")
+    return f"{pair_words} {timeframe}".strip()
+
+
+def verdict(evaluation: ForwardTestEvaluation) -> str:
+    """Paper Sharpe against the backtest Sharpe locked at the run's start.
+
+    Uses the forward test's own tolerance (its locked `max_divergence`)
+    in both directions, and QA's minimum trades for analysis.
+    """
+    contract = evaluation.contract or {}
+    paper = evaluation.metrics.get("sharpe")
+    backtest = contract.get("backtest_oos_sharpe")
+    tolerance = contract.get("max_divergence")
+    if (
+        evaluation.closed_trades < _MIN_TRADES_FOR_ANALYSIS
+        or paper is None
+        or backtest is None
+        or backtest <= 0
+        or tolerance is None
+    ):
+        return "too early to judge"
+    shortfall = compute_sharpe_divergence(paper, backtest)
+    if shortfall is not None and shortfall > tolerance:
+        return "worse than its backtest"
+    if paper > backtest * (1 + tolerance):
+        return "better than its backtest"
+    return "as expected"
+
+
+def _failed_reason(criterion: Any, min_trades: int) -> str:
+    actual, threshold = criterion.actual, criterion.threshold
+    match criterion.name:
+        case "max_drawdown" if actual is not None:
+            return (
+                f"it fell {actual * 100:.1f}% from its peak; "
+                f"the limit is {threshold * 100:.0f}%"
+            )
+        case "max_drawdown":
+            return "its largest fall could not be measured"
+        case "net_positive_pnl":
+            return f"it did not make a profit over its first {min_trades} trades"
+        case "min_sharpe" if actual is not None:
+            return (
+                f"its returns were too uneven (Sharpe {actual:.2f}, "
+                f"needs at least {threshold:.2f})"
+            )
+        case "backtest_divergence" if actual is not None:
+            return (
+                f"it did {actual * 100:.0f}% worse than its backtest; "
+                f"the limit is {threshold * 100:.0f}%"
+            )
+    return criterion.message
+
+
+def _still_missing(criterion: Any) -> str | None:
+    actual, threshold = criterion.actual, criterion.threshold
+    if criterion.status != "pending" or actual is None:
+        return None
+    match criterion.name:
+        case "net_positive_pnl" if actual <= threshold:
+            return "a profit"
+        case "min_sharpe" if actual < threshold:
+            return f"steadier returns (Sharpe {actual:.2f}, needs {threshold:.2f})"
+        case "backtest_divergence" if actual > threshold:
+            return "results closer to its backtest"
+    return None
+
+
+def readiness(evaluation: ForwardTestEvaluation) -> str:
+    """Plain words for the existing forward-test verdict (AFX-154)."""
+    if evaluation.status == "passed":
+        return "READY"
+    if evaluation.status == "failed":
+        reasons = [
+            _failed_reason(c, evaluation.min_closed_trades)
+            for c in evaluation.criteria
+            if c.status == "failed"
+        ]
+        return f"FAILED. {_sentence('; '.join(reasons)).capitalize()}"
+    missing = []
+    if evaluation.status == "no_contract":
+        missing.append("a locked forward test (redeploy the run to start one)")
+    if evaluation.trades_remaining:
+        missing.append(_count(evaluation.trades_remaining, "more trade"))
+    missing += [m for c in evaluation.criteria if (m := _still_missing(c))]
+    return f"NOT YET. Missing: {', '.join(missing)}."
+
+
+def _evaluate(db: Session, run: Run) -> ForwardTestEvaluation:
+    from agentfx.api.services.paper import evaluate_paper_run_forward_test
+
+    return evaluate_paper_run_forward_test(db, run)
+
+
+def _aware(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def build_run_block(db: Session, run: Run, now: datetime) -> RunBlock:
+    evaluation = _evaluate(db, run)
+    params = run.parameters if isinstance(run.parameters, dict) else {}
+    name = params.get("name")
+    started = _aware(run.approved_at or run.started_at or run.created_at)
+    start_balance = run.initial_balance or run.snapshot_balance
+    pnl = run.pnl
+    if pnl is None:
+        pnl = (run.current_balance or 0.0) - (start_balance or 0.0)
+    status = run.status
+    halted = None
+    if status != RunStatus.RUNNING and run.stop_reason:
+        halted = run.stop_reason.replace("_", " ").lower()
+    return RunBlock(
+        run_id=str(run.id),
+        market=market_words(run.pair, run_granularity(run)),
+        strategy=name.strip()
+        if isinstance(name, str) and name.strip()
+        else "Unnamed strategy",
+        days=max(0, (now - started).days) if started else 0,
+        pnl=float(pnl),
+        pnl_pct=float(pnl) / start_balance * 100 if start_balance else None,
+        closed_trades=evaluation.closed_trades,
+        verdict=verdict(evaluation),
+        readiness=readiness(evaluation),
+        ready=evaluation.eligible_for_live,
+        halted_reason=halted,
+        trading=status == RunStatus.RUNNING,
+    )
+
+
+def _active_runs(db: Session) -> list[Run]:
+    ids = [deployment.run_id for deployment in active_paper_deployments(db)]
+    return [run for run in (db.get(Run, run_id) for run_id in ids) if run is not None]
+
+
+def _fleet_counts(db: Session) -> tuple[int, int]:
+    """Runs trading and runs halted, across every active paper run."""
+    deployments = active_paper_deployments(db)
+    trading = sum(d.status == RunStatus.RUNNING for d in deployments)
+    halts = sum(
+        d.status != RunStatus.RUNNING and bool(d.stop_reason) for d in deployments
+    )
+    return trading, halts
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Findings: QA's stored reports for the day, one entry per problem
+# ─────────────────────────────────────────────────────────────────────
+
+
+def _qa_decision(db: Session, key: str) -> AgentDecision | None:
+    return (
+        db.query(AgentDecision)
+        .filter(AgentDecision.agent_role == AgentRole.QA.value)
+        .filter(AgentDecision.decision_key == key)
+        .first()
+    )
+
+
+def _main_filing(finding: Finding) -> dict[str, Any] | None:
+    for filing in finding.filings:
+        if filing.get("identifier"):
+            return filing
+    return finding.filings[0] if finding.filings else None
+
+
+def _ticket_note(filing: dict[str, Any] | None) -> str:
+    if not filing:
+        return ""
+    ident = filing.get("identifier")
+    action = filing.get("action") or ""
+    if ident and action == "created":
+        return f"New ticket: {ident}."
+    if ident and (filing.get("filed") or action in ("commented", "reopened")):
+        return f"Tracked: {ident}."
+    from agentfx.notifications.email import format_filing_result_text
+
+    return _sentence(format_filing_result_text(SimpleNamespace(**filing)))
+
+
+def _merge_follows(values: list[bool | None]) -> bool | None:
+    if any(v is False for v in values):
+        return False
+    if values and all(v is True for v in values):
+        return True
+    return None
+
+
+def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Finding]:
+    """Today's QA work orders for these runs, one entry per problem.
+
+    Two work orders are the same problem when they landed on the same
+    ticket, or (unfiled) when they share the filing fingerprint.
+    """
+    grouped: dict[str, Finding] = {}
+    follows: dict[str, list[bool | None]] = {}
+    for run_id in run_ids:
+        decision = _qa_decision(db, _report_key_for(run_id, today))
+        outputs = (decision.outputs_json or {}) if decision else {}
+        work_orders = (outputs.get("report") or {}).get("work_orders") or []
+        filings = outputs.get("findings") or []
+        facts = outputs.get("finding_facts") or []
+        for index, order in enumerate(work_orders):
+            filing = filings[index] if index < len(filings) else None
+            fact = facts[index] if index < len(facts) else {}
+            ident = (filing or {}).get("identifier") or (filing or {}).get(
+                "matched_identifier"
+            )
+            key = ident or _work_order_fingerprint(
+                order.get("category") or "",
+                _area_label_for(order.get("target_file") or ""),
+            )
+            finding = grouped.setdefault(
+                key,
+                Finding(
+                    title=order.get("title") or "",
+                    observation=order.get("observation") or order.get("spec") or "",
+                ),
+            )
+            if run_id not in finding.run_ids:
+                finding.run_ids.append(run_id)
+            if filing:
+                finding.filings.append(filing)
+            follows.setdefault(key, []).append(fact.get("follows_configuration"))
+            cost = fact.get("cited_pnl")
+            if cost is not None:
+                finding.cost = (finding.cost or 0.0) + float(cost)
+    for key, finding in grouped.items():
+        finding.follows_configuration = _merge_follows(follows[key])
+    return list(grouped.values())
+
+
+def _rank(findings: list[Finding]) -> list[Finding]:
+    order = {False: 0, None: 1, True: 2}
+    return sorted(
+        findings,
+        key=lambda f: (
+            order[f.follows_configuration],
+            f.cost if f.cost is not None else 0.0,
+        ),
+    )
+
+
+def platform_problems(db: Session, today: date) -> list[PlatformProblem]:
+    decision = _qa_decision(db, _tech_health_key_for(today))
+    outputs = (decision.outputs_json or {}) if decision else {}
+    anomalies = (outputs.get("report") or {}).get("anomalies") or []
+    filings = outputs.get("findings") or []
+    problems = []
+    for index, raw in enumerate(anomalies):
+        anomaly = TechnicalAnomaly.model_validate(raw)
+        if _is_benign_anomaly(anomaly) or anomaly.caused_by_index is not None:
+            continue
+        filing = filings[index] if index < len(filings) else None
+        problems.append(PlatformProblem(anomaly.headline or anomaly.category, filing))
+    return problems
+
+
+def _warnings_24h(now: datetime) -> int:
+    return get_global_buffer().count_since(since=now - timedelta(hours=24))
+
+
+# ─────────────────────────────────────────────────────────────────────
+# The model's part: one-line summary + plain wording of the findings
+# ─────────────────────────────────────────────────────────────────────
+
+
+class DigestFindingText(_AllRequiredModel):
+    headline: str = Field(default="", description="What happened, at most 12 words.")
+    explanation: str = Field(
+        default="",
+        description="One or two plain sentences: what happened and why.",
+    )
+
+
+class DigestNarrative(_AllRequiredModel):
+    summary: str = Field(
+        default="", description="One or two plain sentences about the day."
+    )
+    findings: list[DigestFindingText] = Field(
+        default_factory=list, description="One entry per finding, in the same order."
+    )
+
+
+_NARRATIVE_PROMPT = """You write the daily paper-trading email for Wilson,
+the operator of an FX trading platform. He is not a developer and reads it
+in under a minute.
+
+You get facts worked out by code: the runs and the findings QA made today.
+Write:
+- summary: one or two short sentences on how the runs are doing overall.
+  Use only numbers given in the facts.
+- findings: for each finding, in the same order, a headline (what happened,
+  at most 12 words) and an explanation (one or two plain sentences on what
+  happened and why). Do not say whether it is a fault, what it cost or which
+  ticket tracks it; code adds those.
+
+Plain words only. No IDs, no field or file names, no confidence figures, no
+jargon without a short explanation."""
+
+
+def _call_narrative(facts: dict[str, Any]) -> LLMCallResult:
+    return structured_call_with_backoff(
+        model=settings.AGENT_QA_MODEL,
+        system=_NARRATIVE_PROMPT,
+        user=json.dumps(facts, indent=2, default=str),
+        schema=DigestNarrative,
+        max_tokens=16384,
+    )
+
+
+_IDS = re.compile(
+    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
+    r"|\b(?=[\w-]*\d)[\w-]{16,}\b",
+    re.IGNORECASE,
+)
+_FIELD_NAME = re.compile(r"\b[a-z]+(?:_[a-z0-9]+)+\b")
+
+
+def plain(text: str) -> str:
+    """Drop IDs and code formatting the model may copy from the reports."""
+    text = _IDS.sub("", text.replace("`", ""))
+    text = _FIELD_NAME.sub(lambda m: m.group(0).replace("_", " "), text)
+    return re.sub(r"\s+([.,;:)])", r"\1", re.sub(r"[ \t]{2,}", " ", text)).strip()
+
+
+def _default_summary(runs: list[RunBlock]) -> str:
+    if not runs:
+        return "No paper runs are active."
+    total = sum(run.pnl for run in runs)
+    trading = sum(run.trading for run in runs)
+    ready = sum(run.ready for run in runs)
+    direction = "up" if round(total) > 0 else "down" if round(total) < 0 else "flat"
+    together = f"Together they are {direction}" + (
+        f" {money(abs(total)).lstrip('+')}." if direction != "flat" else "."
+    )
+    live = (
+        "None is ready for live yet."
+        if not ready
+        else f"{_count(ready, 'run')} {'is' if ready == 1 else 'are'} ready for live."
+    )
+    strategies = "1 strategy is" if trading == 1 else f"{trading} strategies are"
+    return f"{strategies} trading. {together} {live}"
+
+
+def _narrate(digest: QADigest) -> LLMCallResult | None:
+    for finding in digest.findings:
+        finding.headline = plain(finding.title)
+        finding.explanation = plain(finding.observation)
+    digest.summary = _default_summary(digest.runs)
+    if not digest.runs and not digest.findings:
+        return None
+    facts = {
+        "runs": [
+            {
+                "market": run.market,
+                "strategy": run.strategy,
+                "days_running": run.days,
+                "profit_or_loss_dollars": round(run.pnl),
+                "profit_or_loss_percent": round(run.pnl_pct, 1)
+                if run.pnl_pct is not None
+                else None,
+                "closed_trades": run.closed_trades,
+                "verdict": run.verdict,
+                "live_readiness": run.readiness,
+                "stopped": run.halted_reason,
+            }
+            for run in digest.runs
+        ],
+        "total_profit_or_loss_dollars": round(sum(run.pnl for run in digest.runs)),
+        "findings": [
+            {
+                "what_qa_saw": f"{f.title}. {f.observation}",
+                "runs_affected": len(f.run_ids),
+            }
+            for f in digest.findings
+        ],
+    }
+    try:
+        result = _call_narrative(facts)
+    except Exception:
+        logger.exception("qa_digest: narrative call failed; using plain fallback")
+        return None
+    narrative = result.output
+    if isinstance(narrative, DigestNarrative):
+        if narrative.summary.strip():
+            digest.summary = plain(narrative.summary)
+        for finding, text in zip(digest.findings, narrative.findings, strict=False):
+            if text.headline.strip():
+                finding.headline = plain(text.headline)
+            if text.explanation.strip():
+                finding.explanation = plain(text.explanation)
+    return result
+
+
+# ─────────────────────────────────────────────────────────────────────
+# Build + send
+# ─────────────────────────────────────────────────────────────────────
+
+
+def build_digest(
+    db: Session,
+    *,
+    today: date,
+    now: datetime,
+    runs: list[Run],
+    include_platform: bool = True,
+) -> QADigest:
+    blocks = [build_run_block(db, run, now) for run in runs]
+    findings = _rank(collect_findings(db, today, [b.run_id for b in blocks]))
+    problems = platform_problems(db, today) if include_platform else []
+    trading, halts = _fleet_counts(db)
+    return QADigest(
+        today=today,
+        runs=blocks,
+        findings=findings[:MAX_FINDINGS],
+        more_findings=max(0, len(findings) - MAX_FINDINGS),
+        platform_problems=problems,
+        warnings_24h=_warnings_24h(now),
+        trading=trading,
+        halts=halts,
+        filings=[(f.title, filing) for f in findings for filing in f.filings]
+        + [(p.headline, p.filing) for p in problems if p.filing],
+    )
+
+
+def _send(
+    db: Session, digest: QADigest, *, action: str, key: str, immediate: bool
+) -> bool:
+    from agentfx.notifications.email import (
+        render_qa_digest_html,
+        render_qa_digest_text,
+        send_agent_message,
+    )
+
+    llm = _narrate(digest)
+    text = render_qa_digest_text(digest, immediate=immediate)
+    sent = send_agent_message(
+        agent_role="QA",
+        subject=digest.subject,
+        body=text,
+        html_body=render_qa_digest_html(digest, immediate=immediate),
+    )
+    record_decision(
+        db,
+        DecisionRecord(
+            agent_role=AgentRole.QA,
+            action=action,
+            decision_key=key,
+            inputs={"run_ids": [run.run_id for run in digest.runs]},
+            outputs={"subject": digest.subject, "body": text, "sent": sent},
+            reasoning=(llm.reasoning if llm and llm.output else "plain fallback"),
+            model=llm.model if llm and llm.output else None,
+            input_tokens=llm.input_tokens if llm else None,
+            output_tokens=llm.output_tokens if llm else None,
+            cache_read_tokens=llm.cache_read_tokens if llm else None,
+            usd_cost=llm.usd_cost if llm else None,
+        ),
+    )
+    db.commit()
+    return sent
+
+
+def _reported_since(db: Session, today: date, since: datetime) -> list[str]:
+    prefix = "qa_divergence_"
+    suffix = f"_{today.isoformat()}"
+    rows = (
+        db.query(AgentDecision.decision_key)
+        .filter(AgentDecision.agent_role == AgentRole.QA.value)
+        .filter(AgentDecision.action == "divergence_report")
+        .filter(AgentDecision.decision_key.like(f"{prefix}%{suffix}"))
+        .filter(AgentDecision.created_at > since)
+        .all()
+    )
+    return [key[len(prefix) : -len(suffix)] for (key,) in rows]
+
+
+def deliver_qa_emails(*, db: Session, now: datetime | None = None) -> int:
+    """Send today's digest once, then immediate emails for new problems.
+
+    Called after each QA scan. Returns how many emails were attempted.
+    Never raises.
+    """
+    now = now or datetime.now(UTC)
+    today = now.date()
+    try:
+        digest_row = _qa_decision(db, digest_key_for(today))
+        if digest_row is None:
+            digest = build_digest(db, today=today, now=now, runs=_active_runs(db))
+            _send(
+                db,
+                digest,
+                action="daily_digest",
+                key=digest_key_for(today),
+                immediate=False,
+            )
+            return 1
+        return _deliver_immediate(db, today=today, now=now, since=digest_row.created_at)
+    except Exception:
+        logger.exception("qa_digest: email delivery failed")
+        with suppress(Exception):
+            db.rollback()
+        return 0
+
+
+def _deliver_immediate(
+    db: Session, *, today: date, now: datetime, since: datetime
+) -> int:
+    sent = 0
+    for run_id in _reported_since(db, today, since):
+        key = immediate_key_for(run_id, today)
+        run = db.get(Run, run_id)
+        if run is None or _qa_decision(db, key) is not None:
+            continue
+        digest = build_digest(
+            db, today=today, now=now, runs=[run], include_platform=False
+        )
+        if digest.runs[0].halted_reason or any(
+            f.follows_configuration is False for f in digest.findings
+        ):
+            _send(db, digest, action="immediate_email", key=key, immediate=True)
+            sent += 1
+
+    tech = _qa_decision(db, _tech_health_key_for(today))
+    key = immediate_key_for("platform", today)
+    if (
+        tech is not None
+        and _aware(tech.created_at) > _aware(since)
+        and _qa_decision(db, key) is None
+    ):
+        problems = platform_problems(db, today)
+        trading, halts = _fleet_counts(db)
+        if problems:
+            digest = QADigest(
+                today=today,
+                runs=[],
+                findings=[],
+                platform_problems=problems,
+                warnings_24h=_warnings_24h(now),
+                trading=trading,
+                halts=halts,
+                filings=[(p.headline, p.filing) for p in problems if p.filing],
+            )
+            _send(db, digest, action="immediate_email", key=key, immediate=True)
+            sent += 1
+    return sent
+
+
+__all__ = [
+    "QADigest",
+    "build_digest",
+    "deliver_qa_emails",
+    "readiness",
+    "verdict",
+]

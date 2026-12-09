@@ -1,7 +1,7 @@
 """Unit tests for the HTML email rendering (Phase B).
 
 The actual SMTP path is covered by `test_email.py`. These tests
-exercise `render_pm_brief_html` + `render_qa_divergence_html` as
+exercise `render_pm_brief_html` + the QA filing-result formatting as
 pure functions, plus the `html_body` extension to
 `send_agent_message` end-to-end against a mocked SMTP factory.
 """
@@ -241,41 +241,7 @@ class TestApprovalRowUrl:
         )
 
 
-class TestQADivergenceHTML:
-    def _report(self):
-        from agentfx.agents.fleet.quant_analyst import (
-            DivergenceClassification,
-            QADivergenceReport,
-            QAWorkOrder,
-        )
-
-        return QADivergenceReport(
-            headline="Cost model wrong",
-            summary="Realized spread 5x backtest.",
-            classifications=[
-                DivergenceClassification(
-                    category="cost_model",
-                    confidence=0.9,
-                    description="5x the modelled spread.",
-                )
-            ],
-            work_orders=[
-                QAWorkOrder(
-                    title="Update typical_spread_pips",
-                    target_file="DB table",
-                    spec="Set EUR_USD M1 to 1.5 pips.",
-                    expected_profit_impact="Removes 1% drag per trade.",
-                )
-            ],
-        )
-
-    def test_renders_full_report(self):
-        html = email_module.render_qa_divergence_html(self._report(), plaintext_body="")
-        assert "Cost model wrong" in html
-        assert "cost_model" in html
-        assert "90%" in html  # confidence
-        assert "Update typical_spread_pips" in html
-
+class TestFilingResultFormat:
     def test_renders_new_ticket_link(self):
         from agentfx.integrations.linear_client import FilingResult
 
@@ -287,9 +253,7 @@ class TestQADivergenceHTML:
                 action="created",
             )
         ]
-        html = email_module.render_qa_divergence_html(
-            self._report(), plaintext_body="", filing_results=results
-        )
+        html = email_module.format_filing_result_html(results[0])
         assert "New:" in html
         assert 'href="https://linear.app/agentfx/issue/AFX-150"' in html
         assert ">AFX-150</a>" in html
@@ -306,9 +270,7 @@ class TestQADivergenceHTML:
                 state_name="In Progress",
             )
         ]
-        html = email_module.render_qa_divergence_html(
-            self._report(), plaintext_body="", filing_results=results
-        )
+        html = email_module.format_filing_result_html(results[0])
         assert "Known issue:" in html
         assert 'href="https://linear.app/agentfx/issue/AFX-51"' in html
         assert "(In Progress), evidence added" in html
@@ -325,9 +287,7 @@ class TestQADivergenceHTML:
                 state_name="Done",
             )
         ]
-        html = email_module.render_qa_divergence_html(
-            self._report(), plaintext_body="", filing_results=results
-        )
+        html = email_module.format_filing_result_html(results[0])
         assert "Reopened:" in html
         assert 'href="https://linear.app/agentfx/issue/AFX-88"' in html
         assert "(was Done), evidence added" in html
@@ -395,9 +355,7 @@ class TestQADivergenceHTML:
 
         res = FilingResult(filed=False, action=action)
         assert email_module.format_filing_result_text(res) == expected_text
-        html = email_module.render_qa_divergence_html(
-            self._report(), plaintext_body="", filing_results=[res]
-        )
+        html = email_module.format_filing_result_html(res)
         assert expected_text in html
 
     @pytest.mark.parametrize(

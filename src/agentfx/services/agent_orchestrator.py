@@ -349,6 +349,7 @@ _QA_CASE_COLD_MAX_REBUILD = 100
 
 def _qa_scan_tick() -> None:
     from agentfx.agents.fleet.case_files import track_qa_run_changes
+    from agentfx.agents.fleet.qa_digest import deliver_qa_emails
     from agentfx.agents.fleet.quant_analyst import (
         scan_and_run_reports,
         scan_for_technical_anomalies,
@@ -364,12 +365,18 @@ def _qa_scan_tick() -> None:
             produced = scan_and_run_reports(db=db)
             if produced:
                 logger.info(
-                    "agent_orchestrator: QA produced %d divergence report(s)", produced
+                    "agent_orchestrator: QA stored %d divergence report(s)", produced
                 )
             # Tech-health scan is idempotent per day; this
             # call is a no-op once the day's report exists.
             if scan_for_technical_anomalies(db=db):
                 logger.info("agent_orchestrator: QA produced tech-health report")
+            # The reports are stored, not emailed one by one: Wilson gets one
+            # QA email a day, plus an immediate one for a halt, a confirmed
+            # fault or a platform problem after that (AFX-235).
+            emails = deliver_qa_emails(db=db)
+            if emails:
+                logger.info("agent_orchestrator: QA sent %d email(s)", emails)
 
 
 def _qa_case_sync_tick() -> None:

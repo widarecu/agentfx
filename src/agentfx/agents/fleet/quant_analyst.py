@@ -62,7 +62,6 @@ from agentfx.agents.fleet.memory import (
     write_memory_file,
 )
 from agentfx.agents.fleet.qa_memory_summary import (
-    QAMemorySummary,
     build_qa_memory_summary,
     read_weekly_qa_closures,
 )
@@ -922,18 +921,19 @@ def _publish_divergence_report(
         case_filer=file_observation if case_filer is not None else None,
     )
 
-    body_md = _render_markdown(
-        report,
-        run_id,
-        today,
-        filing_results=filing_results,
+    from agentfx.notifications.email import render_qa_memory_text
+
+    body_md = render_qa_memory_text(
+        _render_markdown(report, run_id, today, filing_results=filing_results),
+        build_qa_memory_summary(db, readiness, weekly_closures),
     )
 
     # 2. Markdown on disk — one per (run, date). Previous days'
-    #    reports stay available for Reflexion / audit.
+    #    reports stay available for Reflexion / audit. Wilson gets the
+    #    daily QA digest instead of one email per report (AFX-235).
     write_memory_file(f"paper_divergence/{run_id}_{today.isoformat()}.md", body_md)
 
-    # 3. Decision log.
+    # 3. Decision log; the daily digest reads its findings from here.
     record_decision(
         db,
         replace(
@@ -941,58 +941,64 @@ def _publish_divergence_report(
             outputs={
                 "report": report.model_dump(exclude={"evidence_question"}),
                 "findings": _filing_decisions(filing_results),
+                "finding_facts": _finding_facts(report, analysis.snapshot),
                 "filing_disabled_reason": filing_disabled_reason,
             },
         ),
     )
     db.commit()
 
-    # 4. Email with HTML template (includes Linear ticket links).
-    _email_report(
-        run_id=run_id,
-        today=today,
-        body=body_md,
-        report=report,
-        filing_results=filing_results,
-        memory_summary=build_qa_memory_summary(db, readiness, weekly_closures),
-    )
+
+def _snapshot_trades(snapshot: dict[str, Any]) -> list[dict[str, Any]]:
+    trades = list(snapshot.get("trades_recent", ()))
+    for answer in snapshot.get("evidence_follow_ups", ()):
+        if answer["question"]["kind"] == "trades":
+            trades.extend(answer["items"])
+    return list({item["id"]: item for item in trades if item.get("id")}.values())
 
 
-def _email_report(
-    *,
-    run_id: str,
-    today: date,
-    body: str,
-    report: QADivergenceReport,
-    memory_summary: QAMemorySummary,
-    filing_results: Sequence[Any] | None = None,
-) -> None:
-    try:
-        from agentfx.notifications.email import (
-            render_qa_divergence_html,
-            render_qa_memory_text,
-            send_agent_message,
-        )
+def _finding_facts(
+    report: QADivergenceReport, snapshot: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """What each work order's cited trades show, for the daily digest.
 
-        subject = (
-            f"Divergence report — run {run_id[:16]} — {today.isoformat()}: "
-            f"{report.headline}"
+    `follows_configuration` is the evidence service's per-trade verdict
+    on whether the exit followed the strategy's own configuration
+    (AFX-229). It stays None while the evidence does not say.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for trade in _snapshot_trades(snapshot):
+        by_id[trade["id"]] = trade
+        if trade.get("exit_evidence_id"):
+            by_id[trade["exit_evidence_id"]] = trade
+    facts = []
+    for wo in report.work_orders:
+        cited = {
+            trade["id"]: trade
+            for item in wo.evidence_ids
+            if (trade := by_id.get(item)) is not None and trade.get("exit_time")
+        }.values()
+        pnls = [
+            float(trade["pnl"])
+            for trade in cited
+            if isinstance(trade.get("pnl"), (int, float))
+        ]
+        flags = [trade.get("follows_configuration") for trade in cited]
+        follows = (
+            False
+            if any(flag is False for flag in flags)
+            else True
+            if flags and all(flag is True for flag in flags)
+            else None
         )
-        body = render_qa_memory_text(body, memory_summary)
-        html = render_qa_divergence_html(
-            report,
-            body,
-            filing_results=filing_results,
-            memory_summary=memory_summary,
+        facts.append(
+            {
+                "follows_configuration": follows,
+                "cited_pnl": round(sum(pnls), 2) if pnls else None,
+                "cited_trades": len(pnls),
+            }
         )
-        send_agent_message(
-            agent_role="QA",
-            subject=subject,
-            body=body,
-            html_body=html,
-        )
-    except Exception:
-        logger.exception("qa_agent: email send failed (report still in DB)")
+    return facts
 
 
 def _verified_target_file(target_file: str) -> str | None:
@@ -1163,12 +1169,7 @@ def _file_work_orders_to_linear(
         return [None for _ in report.work_orders]
 
     snapshot = snapshot or {}
-    trades = list(snapshot.get("trades_recent", ()))
-    for answer in snapshot.get("evidence_follow_ups", ()):
-        if answer["question"]["kind"] == "trades":
-            trades.extend(answer["items"])
-    trades = list({item["id"]: item for item in trades if item.get("id")}.values())
-    legacy_citations = _legacy_trade_citations(run_id, trades)
+    legacy_citations = _legacy_trade_citations(run_id, _snapshot_trades(snapshot))
     evidence_index = snapshot_evidence(snapshot)
 
     results: list[FilingResult] = []
@@ -2004,14 +2005,22 @@ def _write_tech_report(
         case_filer=case_filer,
     )
 
-    body_md = _render_tech_markdown(
-        report,
-        today,
-        snapshot["record_count"],
-        filing_results=filing_results,
+    from agentfx.notifications.email import render_qa_memory_text
+
+    body_md = render_qa_memory_text(
+        _render_tech_markdown(
+            report,
+            today,
+            snapshot["record_count"],
+            filing_results=filing_results,
+        ),
+        build_qa_memory_summary(
+            db, readiness, read_weekly_qa_closures(now or datetime.now(UTC))
+        ),
     )
 
     # 2. Markdown on disk — append-only history of tech-health scans.
+    #    Platform problems reach Wilson through the QA digest (AFX-235).
     write_memory_file(f"tech_health/{today.isoformat()}.md", body_md)
 
     # 3. Decision log.
@@ -2040,53 +2049,6 @@ def _write_tech_report(
         ),
     )
     db.commit()
-
-    # 4. Email — only when there's something to report (anomalies
-    # list non-empty OR explicitly flagged in headline). Routine
-    # "all clear" scans stay in the DB + markdown; no inbox noise.
-    if report.anomalies:
-        _email_tech_report(
-            today=today,
-            body=body_md,
-            report=report,
-            filing_results=filing_results,
-            memory_summary=build_qa_memory_summary(
-                db, readiness, read_weekly_qa_closures(now or datetime.now(UTC))
-            ),
-        )
-
-
-def _email_tech_report(
-    *,
-    today: date,
-    body: str,
-    report: TechnicalHealthReport,
-    memory_summary: QAMemorySummary,
-    filing_results: Sequence[Any] | None = None,
-) -> None:
-    try:
-        from agentfx.notifications.email import (
-            render_qa_tech_health_html,
-            render_qa_memory_text,
-            send_agent_message,
-        )
-
-        subject = f"Technical health — {today.isoformat()}: {report.headline}"
-        body = render_qa_memory_text(body, memory_summary)
-        html = render_qa_tech_health_html(
-            report,
-            body,
-            filing_results=filing_results,
-            memory_summary=memory_summary,
-        )
-        send_agent_message(
-            agent_role="QA",
-            subject=subject,
-            body=body,
-            html_body=html,
-        )
-    except Exception:
-        logger.exception("qa_agent: tech-health email send failed")
 
 
 __all__ = [

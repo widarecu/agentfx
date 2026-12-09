@@ -1,0 +1,550 @@
+"""The one daily QA email and the immediate email (AFX-235)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock
+
+import pytest
+
+from agentfx.agents.fleet import qa_digest
+from agentfx.agents.fleet import quant_analyst as qa
+from agentfx.api.models import AgentDecision, Run, RunEnvironment, RunStatus
+from agentfx.core.forward_test import ForwardTestContract, evaluate_forward_test
+
+pytestmark = pytest.mark.unit
+
+NOW = datetime(2026, 12, 9, 0, 30, tzinfo=UTC)
+TODAY = NOW.date()
+CONTRACT = ForwardTestContract.create(
+    backtest_oos_sharpe=1.5, locked_at=NOW - timedelta(days=30)
+).to_dict()
+
+
+def _run(db, run_id, *, pair, granularity, name, days, pnl, balance=10_000.0):
+    run = Run(
+        id=run_id,
+        pair=pair,
+        environment=RunEnvironment.PAPER,
+        status=RunStatus.RUNNING,
+        created_at=NOW - timedelta(days=days),
+        approved_at=NOW - timedelta(days=days, hours=1),
+        initial_balance=balance,
+        snapshot_balance=balance,
+        pnl=pnl,
+        parameters={
+            "name": name,
+            "granularity": granularity,
+            "forward_test_contract": CONTRACT,
+        },
+    )
+    db.add(run)
+    db.commit()
+    return run
+
+
+def _report(db, run_id, work_orders=(), filings=(), facts=(), *, at=NOW):
+    db.add(
+        AgentDecision(
+            id=f"d-{run_id}",
+            agent_role="QA",
+            action="divergence_report",
+            decision_key=qa._report_key_for(run_id, TODAY),
+            outputs_json={
+                "report": {"work_orders": list(work_orders)},
+                "findings": list(filings),
+                "finding_facts": list(facts),
+            },
+            created_at=at,
+        )
+    )
+    db.commit()
+
+
+def _metrics(trades, pnl, sharpe=1.4, drawdown=0.03):
+    return {
+        "closed_trades": trades,
+        "net_pnl": pnl,
+        "sharpe": sharpe,
+        "max_drawdown": drawdown,
+    }
+
+
+@pytest.fixture
+def outbox(monkeypatch):
+    sent = Mock(return_value=True)
+    monkeypatch.setattr("agentfx.notifications.email.send_agent_message", sent)
+    monkeypatch.setattr(
+        "agentfx.notifications.email._infer_portal_base_url",
+        lambda: "https://portal.example",
+    )
+    monkeypatch.setattr(qa_digest, "_warnings_24h", lambda now: 4)
+    monkeypatch.setattr(
+        qa_digest, "_call_narrative", Mock(side_effect=RuntimeError("offline"))
+    )
+    return sent
+
+
+def _evaluations(monkeypatch, by_run):
+    monkeypatch.setattr(
+        qa_digest,
+        "_evaluate",
+        lambda db, run: evaluate_forward_test(CONTRACT, by_run[run.id]),
+    )
+
+
+_HOLD = {
+    "title": "Stop is off during the minimum hold",
+    "observation": "Trades closed past the stop at the end of the hold.",
+    "category": "execution_timing",
+    "target_file": "src/agentfx/services/paper_runner.py",
+}
+_TRACKED = {
+    "filed": True,
+    "action": "commented",
+    "identifier": "AFX-181",
+    "url": "https://linear.app/agentfx/issue/AFX-181",
+    "case_identifier": "case-9f1c2d3e4b5a69788796a5b4c3d2e1f0",
+}
+
+
+def test_several_runs_share_one_finding(evidence_db, outbox, monkeypatch):
+    _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=11,
+        pnl=324.4,
+    )
+    _run(
+        evidence_db,
+        "run-aud",
+        pair="AUD_USD",
+        granularity="M30",
+        name="RSI Stoch Counter",
+        days=20,
+        pnl=-360.2,
+    )
+    _run(
+        evidence_db,
+        "run-gbp",
+        pair="GBP_USD",
+        granularity="H1",
+        name="Bollinger Fade",
+        days=5,
+        pnl=-1794.0,
+        balance=92_000.0,
+    )
+    _evaluations(
+        monkeypatch,
+        {
+            "run-eur": _metrics(13, 324.4, sharpe=1.4),
+            "run-aud": _metrics(41, -360.2, sharpe=-0.8),
+            "run-gbp": _metrics(9, -1794.0, sharpe=0.2),
+        },
+    )
+    _report(
+        evidence_db,
+        "run-aud",
+        [_HOLD],
+        [_TRACKED],
+        [{"follows_configuration": True, "cited_pnl": -900.0}],
+    )
+    _report(
+        evidence_db,
+        "run-gbp",
+        [_HOLD],
+        [_TRACKED | {"action": "commented"}],
+        [{"follows_configuration": True, "cited_pnl": -812.0}],
+    )
+
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+
+    outbox.assert_called_once()
+    email = outbox.call_args.kwargs
+    body, html = email["body"], email["html_body"]
+    assert (
+        email["subject"] == "Paper trading, 9 Dec: no action needed. 1 run up, 2 down."
+    )
+    assert len(email["subject"].split(":", 1)[1].split()) <= 10
+    assert body.startswith("ACTION NEEDED: None\n")
+    assert "PLATFORM: Healthy. 3 runs trading, no halts, 4 warnings in 24h." in body
+    assert (
+        "TODAY IN ONE LINE\n3 strategies are trading. Together they are down $1,830."
+        in body
+    )
+    assert (
+        "EUR/USD 10-min · RSI EMA Crossover · running 11 days\n"
+        "  +$324 (+3.2%) · 13 trades · as expected\n"
+        "  Live readiness: NOT YET. Missing: 87 more trades.\n"
+        "  https://portal.example/paper/run-eur\n"
+    ) in body
+    assert (
+        "AUD/USD 30-min · RSI Stoch Counter · running 20 days\n"
+        "  -$360 (-3.6%) · 41 trades · worse than its backtest\n"
+        "  Live readiness: NOT YET. Missing: 59 more trades, a profit, "
+        "steadier returns (Sharpe -0.80, needs 1.00), results closer to its backtest.\n"
+    ) in body
+    # Percent uses each run's own starting balance.
+    assert "-$1,794 (-1.9%) · 9 trades · worse than its backtest" in body
+    # The shared finding appears once, labelled from the strategy's own data.
+    found = body.split("WHAT I FOUND\n")[1].split("\n\n")[0]
+    assert found.count("Stop is off during the minimum hold") == 1
+    assert "\n2." not in found
+    assert "This is how the strategy is configured, not a fault." in found
+    assert "The trades involved lost $1,712 across 2 runs." in found
+    assert "Tracked: AFX-181." in found
+    assert "Filed today: none." in body
+    assert "Evidence added: AFX-181 · Stop is off during the minimum hold" in body
+    assert body.rstrip().endswith("Each run name links to its page in the portal.")
+    assert 'href="https://portal.example/paper/run-aud"' in html
+    for removed in (
+        "case-9f1c",
+        "Known issues",
+        "confidence",
+        "paper_runner.py",
+        "validator_passed",
+        "miss rate",
+        "Target",
+    ):
+        assert removed not in body and removed not in html
+    # One email a day: a later scan the same day sends nothing new.
+    assert (
+        qa_digest.deliver_qa_emails(db=evidence_db, now=NOW + timedelta(hours=3)) == 0
+    )
+    outbox.assert_called_once()
+
+
+def test_no_findings(evidence_db, outbox, monkeypatch):
+    _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=0,
+        pnl=0.0,
+    )
+    _evaluations(monkeypatch, {"run-eur": _metrics(0, None, sharpe=None)})
+
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+
+    email = outbox.call_args.kwargs
+    body = email["body"]
+    assert (
+        email["subject"]
+        == "Paper trading, 9 Dec: no action needed. 0 runs up, 0 down, 1 flat."
+    )
+    assert "ACTION NEEDED: None" in body
+    assert "EUR/USD 10-min · RSI EMA Crossover · started today" in body
+    assert "$0 (+0.0%) · 0 trades · too early to judge" in body
+    assert "WHAT I FOUND\nNothing new today." in body
+    assert "TICKETS\nFiled today: none. Nothing new was found." in body
+
+
+def test_model_writes_only_summary_and_findings(evidence_db, outbox, monkeypatch):
+    _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=11,
+        pnl=324.0,
+    )
+    _evaluations(monkeypatch, {"run-eur": _metrics(13, 324.0)})
+    _report(
+        evidence_db,
+        "run-eur",
+        [_HOLD],
+        [
+            {
+                "filed": False,
+                "action": "skipped:case_unavailable",
+                "reason": "QA's memory check failed",
+            }
+        ],
+        [{"follows_configuration": None, "cited_pnl": None}],
+    )
+    narrative = qa_digest.DigestNarrative(
+        summary="One strategy is trading and is up.",
+        findings=[
+            qa_digest.DigestFindingText(
+                headline="Run 3f2a9c1e-77aa-4b8e-9d01-23456789abcd held `min_hold_bars`",
+                explanation="It waits before it may close.",
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        qa_digest,
+        "_call_narrative",
+        Mock(
+            return_value=Mock(
+                output=narrative,
+                reasoning="",
+                model="m",
+                input_tokens=1,
+                output_tokens=1,
+                cache_read_tokens=0,
+                usd_cost=0.01,
+            )
+        ),
+    )
+
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+
+    facts = qa_digest._call_narrative.call_args.args[0]
+    assert facts["runs"][0]["closed_trades"] == 13
+    body = outbox.call_args.kwargs["body"]
+    assert "TODAY IN ONE LINE\nOne strategy is trading and is up." in body
+    assert "1. Run held min hold bars." in body
+    assert "3f2a9c1e" not in body
+    assert "+$324 (+3.2%) · 13 trades" in body
+    assert "Not confirmed as a fault" in body
+    # AFX-228: the real reason a work order was not filed.
+    assert "Not filed: QA's memory check failed." in body
+    assert "Linear error" not in body
+
+
+def test_halted_run_triggers_immediate_email(evidence_db, outbox, monkeypatch):
+    eur = _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=11,
+        pnl=324.0,
+    )
+    _run(
+        evidence_db,
+        "run-aud",
+        pair="AUD_USD",
+        granularity="M30",
+        name="RSI Stoch Counter",
+        days=20,
+        pnl=-360.0,
+    )
+    _evaluations(
+        monkeypatch,
+        {
+            "run-eur": _metrics(13, 324.0),
+            "run-aud": _metrics(41, -360.0, sharpe=-0.8),
+        },
+    )
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+    digest = (
+        evidence_db.query(AgentDecision)
+        .filter_by(decision_key=qa_digest.digest_key_for(TODAY))
+        .one()
+    )
+    digest.created_at = NOW
+    evidence_db.commit()
+    outbox.reset_mock()
+
+    # Later the same day the EUR run halts and QA writes its post-mortem.
+    eur.status = RunStatus.ERROR
+    eur.stop_reason = "process_crashed"
+    evidence_db.commit()
+    _report(evidence_db, "run-eur", at=NOW + timedelta(hours=2))
+
+    later = NOW + timedelta(hours=2, minutes=30)
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 1
+    email = outbox.call_args.kwargs
+    body = email["body"]
+    assert email["subject"] == "Paper trading, 9 Dec: action needed. 1 run up, 0 down."
+    assert body.startswith(
+        "ACTION NEEDED\n1. EUR/USD 10-min · RSI EMA Crossover has stopped "
+        "(process crashed). Check it in the portal and resume or stop it.\n"
+    )
+    # The platform line still covers every run.
+    assert "PLATFORM: Healthy. 1 run trading, 1 halt, 4 warnings in 24h." in body
+    assert "RSI Stoch Counter" not in body
+    assert "TODAY IN ONE LINE" not in body
+    assert "Sent straight away." in body
+
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 0
+    outbox.assert_called_once()
+
+
+def test_run_ready_for_live(evidence_db, outbox, monkeypatch):
+    _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=40,
+        pnl=820.0,
+    )
+    _evaluations(monkeypatch, {"run-eur": _metrics(104, 820.0, sharpe=1.6)})
+
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+
+    email = outbox.call_args.kwargs
+    body = email["body"]
+    assert email["subject"] == "Paper trading, 9 Dec: action needed. 1 run up, 0 down."
+    assert (
+        "ACTION NEEDED\n1. EUR/USD 10-min · RSI EMA Crossover is ready for live. "
+        "Decide whether to nominate it." in body
+    )
+    assert "+$820 (+8.2%) · 104 trades · as expected" in body
+    assert "Live readiness: READY" in body
+    assert (
+        "TODAY IN ONE LINE\n1 strategy is trading. Together they are up $820. 1 run is ready for live."
+        in body
+    )
+
+
+def test_readiness_comes_from_the_paper_forward_test(evidence_db, outbox, monkeypatch):
+    run = _run(
+        evidence_db,
+        "run-eur",
+        pair="EUR_USD",
+        granularity="M10",
+        name="RSI EMA Crossover",
+        days=3,
+        pnl=30.0,
+    )
+    check = Mock(return_value=evaluate_forward_test(CONTRACT, _metrics(3, 30.0)))
+    monkeypatch.setattr(
+        "agentfx.api.services.paper.evaluate_paper_run_forward_test", check
+    )
+
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+
+    check.assert_called_once_with(evidence_db, run)
+    body = outbox.call_args.kwargs["body"]
+    assert "+$30 (+0.3%) · 3 trades" in body
+    assert "Live readiness: NOT YET. Missing: 97 more trades." in body
+
+
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [
+        (
+            _metrics(120, 900.0, drawdown=0.12),
+            "FAILED. It fell 12.0% from its peak; the limit is 10%.",
+        ),
+        (
+            _metrics(40, 100.0, drawdown=0.15),
+            "FAILED. It fell 15.0% from its peak; the limit is 10%.",
+        ),
+        (
+            _metrics(120, -50.0),
+            "FAILED. It did not make a profit over its first 100 trades.",
+        ),
+        (
+            _metrics(41, -360.0, sharpe=1.2),
+            "NOT YET. Missing: 59 more trades, a profit.",
+        ),
+    ],
+)
+def test_readiness_in_plain_words(metrics, expected):
+    assert qa_digest.readiness(evaluate_forward_test(CONTRACT, metrics)) == expected
+
+
+def test_readiness_without_a_locked_contract():
+    evaluation = evaluate_forward_test(None, _metrics(13, 10.0))
+    assert qa_digest.readiness(evaluation) == (
+        "NOT YET. Missing: a locked forward test (redeploy the run to start one), "
+        "87 more trades."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sharpe", "trades", "expected"),
+    [
+        (1.4, 13, "as expected"),
+        (0.9, 13, "worse than its backtest"),
+        (2.1, 13, "better than its backtest"),
+        (1.4, 2, "too early to judge"),
+    ],
+)
+def test_verdict_uses_the_locked_backtest_sharpe(sharpe, trades, expected):
+    evaluation = evaluate_forward_test(CONTRACT, _metrics(trades, 10.0, sharpe=sharpe))
+    assert qa_digest.verdict(evaluation) == expected
+
+
+def test_platform_problem_is_an_action_and_sends_immediately(
+    evidence_db, outbox, monkeypatch
+):
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+    evidence_db.query(AgentDecision).one().created_at = NOW
+    evidence_db.add(
+        AgentDecision(
+            id="tech",
+            agent_role="QA",
+            action="technical_health",
+            decision_key=qa._tech_health_key_for(TODAY),
+            outputs_json={
+                "report": {
+                    "anomalies": [
+                        {
+                            "category": "external_api",
+                            "severity": "critical",
+                            "headline": "OANDA rejects every order",
+                        },
+                        {"category": "noise", "severity": "noted", "headline": "Retry"},
+                    ]
+                },
+                "findings": [
+                    {
+                        "filed": True,
+                        "action": "created",
+                        "identifier": "AFX-300",
+                        "url": "https://linear.app/agentfx/issue/AFX-300",
+                    },
+                    None,
+                ],
+            },
+            created_at=NOW + timedelta(hours=1),
+        )
+    )
+    evidence_db.commit()
+    outbox.reset_mock()
+
+    assert (
+        qa_digest.deliver_qa_emails(db=evidence_db, now=NOW + timedelta(hours=1)) == 1
+    )
+    email = outbox.call_args.kwargs
+    assert (
+        email["subject"]
+        == "Paper trading, 9 Dec: action needed. Platform problem found."
+    )
+    assert email["body"].startswith(
+        "ACTION NEEDED\n1. Platform problem: OANDA rejects every order. New ticket: AFX-300.\n"
+        "PLATFORM: Not healthy: 1 problem. 0 runs trading, no halts, 4 warnings in 24h."
+    )
+    assert "Filed today: AFX-300 · OANDA rejects every order" in email["body"]
+
+
+def test_finding_facts_read_the_cited_trades():
+    report = qa.QADivergenceReport(
+        work_orders=[
+            qa.QAWorkOrder(evidence_ids=["t1", "trade_exit_t2"]),
+            qa.QAWorkOrder(evidence_ids=["trade_exit_t3"]),
+            qa.QAWorkOrder(evidence_ids=[]),
+        ]
+    )
+    closed = {"exit_time": "2026-12-08T10:00:00+00:00"}
+    snapshot = {
+        "trades_recent": [
+            {"id": "t1", "pnl": -900.0, "follows_configuration": True, **closed},
+            {
+                "id": "t2",
+                "exit_evidence_id": "trade_exit_t2",
+                "pnl": -12.5,
+                "follows_configuration": True,
+                **closed,
+            },
+            {"id": "t3", "exit_evidence_id": "trade_exit_t3", "pnl": -40.0, **closed},
+        ]
+    }
+    assert qa._finding_facts(report, snapshot) == [
+        {"follows_configuration": True, "cited_pnl": -912.5, "cited_trades": 2},
+        {"follows_configuration": None, "cited_pnl": -40.0, "cited_trades": 1},
+        {"follows_configuration": None, "cited_pnl": None, "cited_trades": 0},
+    ]
