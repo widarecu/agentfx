@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
@@ -102,12 +103,11 @@ def _strategy_label(pair: str | None, timeframe: str | None, name: str) -> str:
 
 def _decision_lines(
     recommendations: list[PMRecommendation],
-    state: dict[str, Any],
+    genome_facts: dict[str, dict[str, Any]],
     queue: dict[str, StrategyGenome],
+    active_runs: dict[str, Run],
 ) -> tuple[BriefLine, ...]:
     decisions = []
-    facts = {row["id"]: row for row in state["validated_genomes"]}
-    active_ids = {row.get("genome_id") for row in state["paper_runs"].get("active", [])}
     for rec in recommendations:
         if rec.priority not in {"now", "this_week"}:
             continue
@@ -115,19 +115,28 @@ def _decision_lines(
         headline = _plain_prose(rec.headline).rstrip(".")
         rationale = _plain_prose(rec.rationale)
         if gid:
-            if gid not in queue or gid not in facts or gid in active_ids:
+            if gid not in genome_facts:
                 continue
-            row = facts[gid]
-            payload = queue[gid].dsl_json or {}
+            row = genome_facts[gid]
+            run = active_runs.get(gid)
+            if run:
+                payload = run.parameters or {}
+                path, link = _DESTINATIONS["paper"]
+                url = portal_url(f"{path}/{quote(run.id, safe='')}")
+            elif gid in queue and not row.get("already_deployed"):
+                payload = queue[gid].dsl_json or {}
+                path, link = _DESTINATIONS["approvals"]
+                url = approval_row_url(gid)
+            else:
+                continue
             name = _plain_prose(str(payload.get("name") or "")) or "Unnamed strategy"
             label = _strategy_label(row.get("pair"), row.get("granularity"), name)
             text = f"{label}. Recommended: {headline or 'Review this strategy'}."
-            path, link = _DESTINATIONS["approvals"]
             decisions.append(
                 BriefLine(
                     f"{text} {rationale}".strip(),
                     link,
-                    approval_row_url(gid),
+                    url,
                     portal_url(path),
                 )
             )
@@ -153,6 +162,7 @@ def build_morning_email(
     today: date,
     state: dict[str, Any],
     recommendations: list[PMRecommendation],
+    genome_facts: dict[str, dict[str, Any]],
     owner_id: int | None,
     queue: dict[str, StrategyGenome],
     previous_brief_at: datetime | None,
@@ -254,7 +264,12 @@ def build_morning_email(
             f"{down} paper {'run has' if down == 1 else 'runs have'} lost money so far."
         )
 
-    decisions = _decision_lines(recommendations, state, queue)
+    decisions = _decision_lines(
+        recommendations,
+        genome_facts,
+        queue,
+        {run.strategy_genome_id: run for run in runs if run.strategy_genome_id},
+    )
     count = len(decisions)
     ending = (
         f"{count} {'decision' if count == 1 else 'decisions'} for you"
