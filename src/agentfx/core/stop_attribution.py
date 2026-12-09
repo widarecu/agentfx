@@ -65,6 +65,8 @@ def attribute_stop(
             "The hold-end close recorded by the runner cannot occur under the deployed exit settings.",
             False,
         )
+    if attribution.follows_configuration is True:
+        return attribution
     if applied == "strategy_at_hold_end" or (
         exit_reason == "target" and hold_end_market_close
     ):
