@@ -31,7 +31,7 @@ import logging
 import re
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -42,8 +42,10 @@ from agentfx.agents.fleet.memory import (
     record_decision,
     write_memory_file,
 )
+from agentfx.agents.fleet.pm_brief import MorningEmail, build_morning_email
 from agentfx.agents.fleet.pm_scheduler import (
     PMEvolutionAction,
+    _resolve_owner_user_id,
     build_scheduling_context,
     evolutions_remaining_today,
     schedule_evolution_from_pm_action,
@@ -113,16 +115,18 @@ class PMRecommendation(BaseModel):
         default="",
         description="Why — tie back to a specific state snapshot fact or prior decision.",
     )
+    destination: Literal["", "approvals", "paper", "search"] = Field(
+        default="",
+        description=(
+            "Where Wilson can act: approvals, paper trading, or strategy searches. "
+            "Leave empty when there is no action in the portal."
+        ),
+    )
     genome_id: str = Field(
         default="",
         description=(
-            "AFX-38: when this recommendation is about one specific genome "
-            "(deploy / approve it to paper, kill it), that genome's FULL id "
-            "copied verbatim from the snapshot "
-            "(`validated_genomes[].id` or "
-            "`evolution_scheduling_context.per_pair_coverage[]"
-            ".current_best_genome_id`). Empty string otherwise. Never "
-            "invent or shorten an id."
+            "Internal reference for a specific strategy: copy its id from the "
+            "snapshot into this field only. Never put the id in the prose."
         ),
     )
 
@@ -161,7 +165,7 @@ class PMBrief(BaseModel):
     recommendations: list[PMRecommendation] = Field(
         default_factory=list,
         description=(
-            "Concrete suggestions for Wilson. Zero to four — never pad. "
+            "Concrete decisions for Wilson. Zero to three — never pad. "
             "Each must trace to profit-chain progression per the plan."
         ),
     )
@@ -218,7 +222,9 @@ def run_morning_brief_if_due(*, db: Session, now: datetime | None = None) -> Non
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _snapshot_platform_state(db: Session) -> dict[str, Any]:
+def _snapshot_platform_state(
+    db: Session, *, approval_queues: dict[int, dict[str, StrategyGenome]] | None = None
+) -> dict[str, Any]:
     """Collect the context the PM reasons over.
 
     Deliberately broader than Phase A — Haiku needs enough signal to
@@ -278,7 +284,12 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
     )
 
     trading_ids = {run.genome_id for run in active_runs if run.genome_id}
-    genomes = _validated_genomes(db, month_ago=month_ago, trading_ids=trading_ids)
+    genomes = _validated_genomes(
+        db,
+        month_ago=month_ago,
+        trading_ids=trading_ids,
+        approval_queues=approval_queues if approval_queues is not None else {},
+    )
 
     scheduling_context = build_scheduling_context(db)
 
@@ -317,7 +328,11 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
 
 
 def _validated_genomes(
-    db: Session, *, month_ago: datetime, trading_ids: set[str]
+    db: Session,
+    *,
+    month_ago: datetime,
+    trading_ids: set[str],
+    approval_queues: dict[int, dict[str, StrategyGenome]],
 ) -> list[dict[str, Any]]:
     validated = (
         db.query(
@@ -352,9 +367,7 @@ def _validated_genomes(
         if g.created_by is not None and g.id not in trading_ids
     }
     waiting_ids = {
-        item.id
-        for owner in owners
-        for item in list_approval_queue_for_user(db, owner).items
+        gid for owner in owners for gid in _approval_queue(db, owner, approval_queues)
     }
     return [
         {
@@ -372,6 +385,14 @@ def _validated_genomes(
         }
         for g in genomes
     ]
+
+
+def _approval_queue(
+    db: Session, owner: int, queues: dict[int, dict[str, StrategyGenome]]
+) -> dict[str, StrategyGenome]:
+    if owner not in queues:
+        queues[owner] = {g.id: g for g in list_approval_queue_for_user(db, owner).items}
+    return queues[owner]
 
 
 def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
@@ -452,7 +473,7 @@ How to read the paper-run snapshot:
 - `paper_runs.active` — every current paper deployment, not limited to
   the last week. Each row gives the genome, pair, timeframe, status, start
   date (UTC), closed trade count and recorded P&L (null means unknown).
-  The email adds these results from data; use your summary for interpretation.
+  The email fills in factory counts and paper progress from data.
 - `validated_genomes` — the five highest-fitness validated genomes of the
   last 30 days plus every validated genome with an active paper run,
   whatever its age or rank. `deployment_status` is `trading` (has an active
@@ -464,29 +485,21 @@ How to read the paper-run snapshot:
 Your output must be a PMBrief with these fields:
 - headline (one sentence)
 - summary (2-4 sentences)
-- recommendations (0-4 items, ranked by priority 'now'/'this_week'/'watch';
-  each: priority, headline, rationale, genome_id)
+- recommendations (0-3 decisions Wilson can act on, most important first;
+  each: priority 'now'/'this_week', headline, rationale, destination, genome_id)
 - concerns (0-N items, severity 'blocker'/'degraded'/'noted')
 - evolution_actions (0-N items, priority 'now'/'this_week'/'watch')
 
-Naming genomes — Wilson acts on the brief from his phone, so every
-genome you point at must be identifiable without a laptop:
-- The genome ids you may cite are in the snapshot:
-  `validated_genomes[].id` (with pair, granularity,
-  fitness) and `evolution_scheduling_context.per_pair_coverage[]
-  .current_best_genome_id` (that pair/granularity's champion).
-- A recommendation to deploy / approve a specific genome to paper (or
-  any recommendation about one specific genome) MUST set `genome_id`
-  to that genome's FULL id, copied verbatim, AND quote the same full
-  id in its `rationale`.
-- Any evolution action `rationale` that refers to a specific genome
-  must quote its full id too.
-- "AUD_USD/M30 genome (fitness 1.264)" alone is NOT actionable — the
-  approval queue often holds several candidates for the same
-  pair/granularity, and ids from one run share a long prefix.
-- Never invent, shorten or paraphrase an id. If the genome you mean is
-  not in the snapshot, say so in the rationale and leave `genome_id`
-  empty.
+Writing decisions:
+- Write the recommended action and why in plain words. Choose its
+  destination: 'approvals', 'paper', or 'search'. Do not suggest actions
+  that Wilson cannot take at that destination.
+- For a decision about one specific strategy use its snapshot id only
+  in the structured `genome_id` field, never in the headline or rationale.
+  Refer to strategies by currency pair, timeframe and name if known.
+- Leave out internal labels, identifiers and scores. Do not restate the
+  factory counts or actions taken; the email adds them from records.
+  Worries in the email also come from the numbers shown there.
 
 Style:
 - Terse. Wilson reads a lot — don't pad.
@@ -575,7 +588,7 @@ def _call_haiku(
     """Fire the structured Claude Haiku 4.5 call.
 
     `max_tokens=4096` leaves headroom for a full brief (headline +
-    summary + up to 4 recommendations + concerns + evolution_actions).
+    summary + up to 3 recommendations + concerns + evolution_actions).
     1024 was tight — a long summary could truncate the JSON mid-list
     and trip Pydantic (2026-10-29).
     """
@@ -901,7 +914,8 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     2. Try to call Haiku; on skip/failure, deterministic fallback.
     3. Render markdown + persist to scoreboard + decision log + email.
     """
-    state = _snapshot_platform_state(db)
+    approval_queues: dict[int, dict[str, StrategyGenome]] = {}
+    state = _snapshot_platform_state(db, approval_queues=approval_queues)
     prior = _recent_pm_summaries(db)
 
     llm = _call_haiku(state, prior)
@@ -953,15 +967,11 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     record_decision(db, rec)
     db.commit()
 
-    # 3. Execute any priority='now' evolution actions BEFORE emailing.
-    # Scheduling results get appended to the brief body + the email
-    # so Wilson sees what actually happened on this tick, not just
-    # what PM proposed.
+    # 3. Execute any priority='now' evolution actions before counting starts.
     scheduling_results = _execute_evolution_actions(
         db=db, brief=brief, pm_decision_key=_brief_key_for(today)
     )
-    # AFX-38: name + link any genome a recommendation or an evolution
-    # action's rationale points at, so Wilson can act from his phone.
+    # Keep the detailed references in the internal scoreboard.
     genome_index = _snapshot_genome_index(state)
     for result in scheduling_results:
         result["genome_refs"] = _genome_refs(
@@ -977,15 +987,30 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         write_memory_file("scoreboard.md", body_md)
 
     # 4. Email (best-effort). Email module logs its own failures.
+    owner_id = _resolve_owner_user_id(db)
+    queue = (
+        _approval_queue(db, owner_id, approval_queues) if owner_id is not None else {}
+    )
+    previous = prior[0]["when_utc"] if prior else None
+    email_recommendations = []
+    for recommendation in brief.recommendations:
+        if not recommendation.genome_id:
+            refs = _recommendation_genome_refs(recommendation, genome_index)
+            if len(refs) == 1:
+                recommendation = recommendation.model_copy(
+                    update={"genome_id": refs[0]["id"]}
+                )
+        email_recommendations.append(recommendation)
     _email_brief(
-        subject_date=today,
-        body=body_md,
-        brief=brief,
-        scheduling_results=scheduling_results,
-        recommendation_genome_refs=[
-            _recommendation_genome_refs(rec, genome_index)
-            for rec in brief.recommendations
-        ],
+        build_morning_email(
+            db,
+            today=today,
+            state=state,
+            recommendations=email_recommendations,
+            owner_id=owner_id,
+            queue=queue,
+            previous_brief_at=datetime.fromisoformat(previous) if previous else None,
+        )
     )
 
 
@@ -1058,40 +1083,17 @@ def _append_scheduling_outcomes(body_md: str, results: list[dict[str, Any]]) -> 
     return body_md + "\n".join(lines) + "\n"
 
 
-def _email_brief(
-    *,
-    subject_date: date,
-    body: str,
-    brief: PMBrief,
-    scheduling_results: list[dict[str, Any]] | None = None,
-    recommendation_genome_refs: list[list[dict[str, Any]]] | None = None,
-) -> None:
-    """Send the brief via the tagged SendGrid pipeline.
-
-    Phase B provides both plain-text + HTML bodies. The HTML
-    formatting backlog item (Wilson 2026-10-05) is addressed by
-    passing `html_body` to `send_agent_message`. v0.8.1 Phase C.1
-    extends the HTML with the "evolution actions executed this
-    tick" section when PM scheduled anything. AFX-38 adds the
-    genome id + approval-row link under each recommendation that
-    names a genome (`recommendation_genome_refs`, parallel to
-    `brief.recommendations`).
-    """
+def _email_brief(brief: MorningEmail) -> None:
+    """Send the plain-text and HTML versions of the morning brief."""
     try:
         from agentfx.notifications.email import render_pm_brief_html, send_agent_message
 
-        subject = f"Morning brief — {subject_date.isoformat()}: {brief.headline}"
-        html = render_pm_brief_html(
-            brief,
-            body,
-            scheduling_results=scheduling_results,
-            recommendation_genome_refs=recommendation_genome_refs,
-        )
+        body = brief.markdown()
         send_agent_message(
             agent_role="PM",
-            subject=subject,
+            subject=brief.subject,
             body=body,
-            html_body=html,
+            html_body=render_pm_brief_html(brief, plaintext_body=body),
         )
     except Exception:
         logger.exception("pm_agent: email send failed (brief still logged in DB)")
