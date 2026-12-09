@@ -731,40 +731,54 @@ def _recommendation_genome_refs(
 
 _DEPLOYMENT_LANGUAGE = re.compile(
     r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ]test|forward[- ]test)\b"
-    r"|\b(?:start|put|move|send|take|promote|run)\b[^.!?]*\bpaper\b",
+    r"|\b(?:start|put|move|send|take|promote|run|give)\b[^.!?]*\b(?:paper|practice account)\b",
     re.IGNORECASE,
 )
+_ADVICE_SENTENCE = re.compile(r"(?<!\d)\.|\.(?!\d)|[!?;\n]+")
+_ADVICE_COMPARISON = re.compile(
+    r"\b(?:unlike|versus|compared (?:with|to)|rather than|instead of|vs\.?)\s+",
+    re.IGNORECASE,
+)
+
+
+class _PaperAdviceGuard:
+    def __init__(self, state: dict[str, Any]) -> None:
+        active = state["paper_runs"].get("active", [])
+        self.has_active_runs = bool(active)
+        self.active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
+        self.waiting_ids = {
+            g["id"]
+            for g in state["validated_genomes"]
+            if g.get("deployment_status") == "waiting_for_approval"
+        }
+        self.genome_ids = set(_snapshot_genome_index(state)) | self.active_ids
+
+    def blocks(self, text: str, explicit_id: str = "") -> bool:
+        if not self.has_active_runs:
+            return False
+        explicit = explicit_id.strip()
+        for sentence in _ADVICE_SENTENCE.split(text):
+            clause = _ADVICE_COMPARISON.split(sentence, maxsplit=1)[0]
+            if not _DEPLOYMENT_LANGUAGE.search(clause):
+                continue
+            if explicit in self.active_ids:
+                return True
+            ids = set(_mentioned_genome_ids(clause, self.genome_ids))
+            if explicit:
+                ids.add(explicit)
+            # With no ID in the action clause, a bare pair/timeframe is
+            # ambiguous; however a single ID elsewhere can supply the target.
+            if not ids:
+                ids.update(_mentioned_genome_ids(text, self.genome_ids))
+            if len(ids) != 1 or not ids <= self.waiting_ids or ids & self.active_ids:
+                return True
+        return False
 
 
 def _guard_paper_recommendations(
     brief: PMBrief, state: dict[str, Any], today: date
 ) -> PMBrief:
-    active = state["paper_runs"].get("active", [])
-    if not active:
-        return brief
-
-    active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
-    waiting_ids = {
-        g["id"]
-        for g in state["validated_genomes"]
-        if g.get("deployment_status") == "waiting_for_approval"
-    }
-    genome_ids = set(_snapshot_genome_index(state)) | active_ids
-
-    def blocked(
-        text: str, explicit_id: str = "", *, recommendation: bool = False
-    ) -> bool:
-        ids = set(_mentioned_genome_ids(text, genome_ids))
-        if explicit_id.strip():
-            ids.add(explicit_id.strip())
-        # Do not trust a recommendation's phrasing or only its structured ID:
-        # the active genome can appear in either field or only in the prose.
-        deploying = bool(_DEPLOYMENT_LANGUAGE.search(text))
-        if ids & active_ids and (recommendation or deploying):
-            return True
-        # Pair/timeframe descriptions cannot distinguish two genomes. Only
-        # let a deployment suggestion through if it identifies one queue row.
-        return deploying and not (len(ids) == 1 and ids <= waiting_ids)
+    blocked = _PaperAdviceGuard(state).blocks
 
     return brief.model_copy(
         update={
@@ -777,11 +791,7 @@ def _guard_paper_recommendations(
             "recommendations": [
                 rec
                 for rec in brief.recommendations
-                if not blocked(
-                    f"{rec.headline}\n{rec.rationale}",
-                    rec.genome_id,
-                    recommendation=True,
-                )
+                if not blocked(f"{rec.headline}\n{rec.rationale}", rec.genome_id)
             ],
             "concerns": [c for c in brief.concerns if not blocked(c.description)],
         }
