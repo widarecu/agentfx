@@ -730,6 +730,25 @@ def _send_brief_and_capture_email(brief, state=None) -> dict:
     return send.call_args.kwargs
 
 
+def _state_with_a_trading_and_b_waiting() -> dict:
+    state = _afx38_state()
+    state["paper_runs"]["active"] = [
+        {
+            "run_id": "paper-run",
+            "genome_id": _GENOME_A,
+            "pair": "AUD_USD",
+            "granularity": "M30",
+            "started_at": "2026-10-25T10:00:00Z",
+            "closed_trades_count": 2,
+            "pnl": 72.80,
+        }
+    ]
+    state["validated_genomes"][0]["deployment_status"] = "trading"
+    state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+    state["approval_queue_genome_ids"] = [_GENOME_B]
+    return state
+
+
 class TestGenomeIdInBriefEmail:
     """AFX-38 done-when: a "deploy X" recommendation renders the
     genome_id plus a direct link to its approval row in the email."""
@@ -821,20 +840,7 @@ class TestGenomeIdInBriefEmail:
     ):
         from agentfx.agents.fleet.portfolio_manager import PMRecommendation
 
-        state = _afx38_state()
-        state["paper_runs"]["active"] = [
-            {
-                "run_id": "paper-run",
-                "genome_id": _GENOME_A,
-                "pair": "AUD_USD",
-                "granularity": "M30",
-                "started_at": "2026-10-25T10:00:00Z",
-                "closed_trades_count": 2,
-                "pnl": 72.80,
-            }
-        ]
-        state["validated_genomes"][0]["deployment_status"] = "trading"
-        state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+        state = _state_with_a_trading_and_b_waiting()
         brief = self._deploy_brief(
             genome_id=genome_id, headline=headline, rationale=rationale
         )
@@ -851,6 +857,35 @@ class TestGenomeIdInBriefEmail:
             assert "2 closed trades" in part
             assert "+72.80" in part
             assert "started 2026-10-25 UTC" in part
+
+    @pytest.mark.parametrize(
+        ("genome_id", "headline", "rationale"),
+        [
+            (_GENOME_A, "Halt the losing run", f"Drawdown on {_GENOME_A}."),
+            (
+                _GENOME_A,
+                "Monitor the active run",
+                f"Evaluate {_GENOME_A} again tomorrow.",
+            ),
+            (_GENOME_B, "Deploy the runner-up", f"Compare with active {_GENOME_A}."),
+            (
+                "",
+                f"Approve {_GENOME_B} instead of redeploy {_GENOME_A}",
+                "The second candidate is ready.",
+            ),
+        ],
+    )
+    def test_preserves_valid_advice_when_active_genome_is_named(
+        self, genome_id, headline, rationale
+    ):
+        brief = self._deploy_brief(
+            genome_id=genome_id, headline=headline, rationale=rationale
+        )
+        email = _send_brief_and_capture_email(
+            brief, _state_with_a_trading_and_b_waiting()
+        )
+        assert headline in email["body"]
+        assert headline in email["html_body"]
 
     def test_evolution_action_naming_a_genome_gets_approval_link(self):
         """Ticket scope covers `evolution_actions` too: a (skipped)
@@ -881,6 +916,91 @@ class TestGenomeIdInBriefEmail:
         assert f'href="{url_a}"' in email["html_body"]
         assert url_a in email["body"]
         assert f"/paper/approvals/{_GENOME_B}" not in email["body"]
+
+    @pytest.mark.parametrize("accepted", [True, False])
+    def test_evolution_outcomes_do_not_render_duplicate_deploy_advice(self, accepted):
+        from agentfx.agents.fleet import portfolio_manager as pm
+        from agentfx.agents.fleet.pm_scheduler import (
+            PMEvolutionAction,
+            ScheduledEvolutionResult,
+        )
+
+        rationale = f"Deploy {_GENOME_A} to paper before starting this evolution."
+        brief = pm.PMBrief(
+            headline="Investigate weaker performance",
+            evolution_actions=[
+                PMEvolutionAction(
+                    pair="AUD_USD",
+                    granularity="M30",
+                    rationale=rationale,
+                    expected_profit_impact=f"Compare with active {_GENOME_A}.",
+                    priority="now",
+                )
+            ],
+        )
+        with patch.object(
+            pm,
+            "schedule_evolution_from_pm_action",
+            return_value=ScheduledEvolutionResult(
+                accepted=accepted,
+                evo_run_id="evo-123" if accepted else None,
+                reason="" if accepted else "rate_limited",
+            ),
+        ) as schedule:
+            email = _send_brief_and_capture_email(
+                brief, _state_with_a_trading_and_b_waiting()
+            )
+        assert schedule.call_args.kwargs["action"].rationale == rationale
+        for part in (email["body"], email["html_body"]):
+            assert rationale not in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+            assert ("evo-123" if accepted else "rate_limited") in part
+
+    def test_active_genome_reference_does_not_link_to_approval_queue(self):
+        from agentfx.agents.fleet.portfolio_manager import PMBrief
+        from agentfx.agents.fleet.pm_scheduler import PMEvolutionAction
+
+        brief = PMBrief(
+            headline="Monitor drift",
+            evolution_actions=[
+                PMEvolutionAction(
+                    pair="AUD_USD",
+                    granularity="M30",
+                    rationale=f"Evaluate {_GENOME_A}'s results before starting another run.",
+                    priority="watch",
+                )
+            ],
+        )
+        email = _send_brief_and_capture_email(
+            brief, _state_with_a_trading_and_b_waiting()
+        )
+        for part in (email["body"], email["html_body"]):
+            assert _GENOME_A in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+
+    def test_queued_champion_outside_shortlist_keeps_approval_advice(self):
+        state = _state_with_a_trading_and_b_waiting()
+        state["validated_genomes"] = [
+            g for g in state["validated_genomes"] if g["id"] != _GENOME_B
+        ]
+        state["evolution_scheduling_context"]["per_pair_coverage"].append(
+            {
+                "pair": "EUR_USD",
+                "granularity": "H1",
+                "current_best_genome_id": _GENOME_B,
+            }
+        )
+        email = _send_brief_and_capture_email(
+            self._deploy_brief(
+                genome_id=_GENOME_B,
+                headline="Approve the EUR/USD H1 champion",
+                rationale=f"{_GENOME_B} cleared validation.",
+            ),
+            state,
+        )
+        for part in (email["body"], email["html_body"]):
+            assert "Approve the EUR/USD H1 champion" in part
+            assert f"/paper/approvals/{_GENOME_B}" in part
 
 
 class TestGenomeIdResolution:
@@ -1149,6 +1269,70 @@ class TestSnapshotNamesGenomes:
         (coverage,) = state["evolution_scheduling_context"]["per_pair_coverage"]
         assert coverage["days_since_last_completed_evolution"] == 4
         assert coverage["current_best_genome_id"] == _GENOME_B
+
+    def test_snapshot_includes_queue_for_owners_outside_shortlist(
+        self, db, monkeypatch
+    ):
+        from agentfx.agents.fleet.portfolio_manager import (
+            _render_user_prompt,
+            _snapshot_platform_state,
+        )
+        from agentfx.api import models
+
+        self._seed(db)
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_INSTRUMENTS",
+            "AUD_USD,EUR_USD",
+        )
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_GRANULARITIES", "M30"
+        )
+        db.add_all(
+            [
+                models.EvolutionRun(
+                    id="eur-evolution",
+                    created_by=42,
+                    status=models.EvolutionRunStatus.COMPLETED,
+                    instrument="EUR_USD",
+                    granularity="M30",
+                    config_json={},
+                    stop_conditions_json={},
+                ),
+                models.Generation(id="eur-generation", run_id="eur-evolution", index=0),
+                *[
+                    models.StrategyGenome(
+                        id=f"aud-candidate-{i}",
+                        generation_id="gen_evorun_20261027_ab12cd34_003",
+                        dsl_json={},
+                        parent_ids=[],
+                        origin=models.GenomeOrigin.SEED,
+                        fitness=2,
+                        validator_passed=True,
+                    )
+                    for i in range(5)
+                ],
+                models.StrategyGenome(
+                    id=_GENOME_C,
+                    generation_id="eur-generation",
+                    dsl_json={},
+                    parent_ids=[],
+                    origin=models.GenomeOrigin.SEED,
+                    fitness=1,
+                    validator_passed=True,
+                ),
+            ]
+        )
+        db.commit()
+
+        state = _snapshot_platform_state(db)
+
+        assert _GENOME_C not in {genome["id"] for genome in state["validated_genomes"]}
+        assert _GENOME_C in state["approval_queue_genome_ids"]
+        aud, eur = state["evolution_scheduling_context"]["per_pair_coverage"]
+        assert aud["current_best_genome_deployment_status"] == "neither"
+        assert eur["current_best_genome_id"] == _GENOME_C
+        assert eur["current_best_genome_deployment_status"] == "waiting_for_approval"
+        assert "approval_queue_genome_ids" not in _render_user_prompt(state, [])
 
     def test_prior_briefs_skip_scheduler_and_filler_decisions(self, db):
         from datetime import timedelta
