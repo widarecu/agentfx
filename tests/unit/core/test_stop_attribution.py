@@ -104,3 +104,18 @@ def test_wick_fill_past_the_trigger_requires_a_logged_strategy_stop(logged):
     )
     assert result.follows_configuration is logged
     assert "42 pips against entry" in result.explanation
+
+
+@pytest.mark.parametrize("exit_reason", ["stop", "target"])
+def test_zero_hold_wick_market_close_before_exit_orders_attach(exit_reason):
+    result = attribute_stop(
+        exit_reason=exit_reason,
+        configured_stop_pips=9,
+        min_hold_bars=0,
+        stop_mode="wick",
+        bars_held=0,
+        exit_distance_pips=42 if exit_reason == "stop" else -42,
+        hold_end_market_close=True,
+    )
+    assert result.follows_configuration is True
+    assert result.stop_applied == ("strategy" if exit_reason == "stop" else "none")

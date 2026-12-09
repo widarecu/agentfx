@@ -59,14 +59,14 @@ def attribute_stop(
     ):
         return attribution
     applied = attribution.stop_applied
-    if hold_end_market_close and (min_hold_bars == 0 or stop_mode != "wick"):
+    if hold_end_market_close and stop_mode != "wick":
         return StopAttribution(
             applied,
             "The hold-end close recorded by the runner cannot occur under the deployed exit settings.",
             False,
         )
     if applied == "strategy_at_hold_end" or (
-        exit_reason == "target" and hold_end_market_close and min_hold_bars > 0
+        exit_reason == "target" and hold_end_market_close
     ):
         return StopAttribution(applied, attribution.explanation, True)
     # The walk increments the completed-bar count before evaluating the exit.
@@ -187,7 +187,14 @@ def _attribute_stop(
         return StopAttribution(
             "unknown", "The recorded stop exit was not against the trade."
         )
-    if min_hold_bars > 0 and stop_mode == "wick" and hold_end_market_close:
+    if stop_mode == "wick" and hold_end_market_close:
+        if min_hold_bars == 0:
+            return StopAttribution(
+                "strategy",
+                "The runner logged a market close before attaching exit orders, "
+                f"with the exit {exit_distance_pips:g} pips against entry.",
+                True,
+            )
         return StopAttribution(
             "strategy_at_hold_end",
             "The runner logged a market close as it ended the minimum hold, "
