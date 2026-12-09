@@ -860,6 +860,11 @@ class TestGenomeIdInBriefEmail:
             (_GENOME_A, "Give the winner its own practice account", "Ready now."),
             (_GENOME_B, "Deploy the champion", f"Approve {_GENOME_A} first."),
             ("", "Deploy AUD_USD M30 champion to paper", "Ready now."),
+            (
+                _GENOME_A,
+                "Instead of waiting another week, deploy the champion to paper",
+                "Ready now.",
+            ),
         ],
     )
     def test_already_deployed_genome_cannot_be_recommended_in_email(
@@ -900,6 +905,11 @@ class TestGenomeIdInBriefEmail:
             (
                 "",
                 f"Approve {_GENOME_B} instead of redeploy {_GENOME_A}",
+                "The second candidate is ready.",
+            ),
+            (
+                _GENOME_B,
+                f"Instead of redeploying {_GENOME_A}, approve {_GENOME_B}",
                 "The second candidate is ready.",
             ),
         ],
