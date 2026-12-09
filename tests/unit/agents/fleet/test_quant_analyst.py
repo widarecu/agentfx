@@ -1460,9 +1460,15 @@ class TestDivergenceReportTicketWiring:
         rec_dec.assert_called_once()
         db.commit.assert_called_once()
         send_msg.assert_called_once()
-        assert "Not filed: Linear error" in send_msg.call_args.kwargs["body"]
-        assert "Not filed: Linear error" in send_msg.call_args.kwargs["html_body"]
-        assert "Not filed: Linear error" in saved_md
+        assert (
+            "Not filed: QA hit an unexpected error while filing"
+            in send_msg.call_args.kwargs["body"]
+        )
+        assert (
+            "Not filed: QA hit an unexpected error while filing"
+            in send_msg.call_args.kwargs["html_body"]
+        )
+        assert "Not filed: QA hit an unexpected error while filing" in saved_md
 
 
 class TestTechHealthLinearFiling:
@@ -1865,6 +1871,12 @@ class TestTechHealthLinearFiling:
         rec_dec.assert_called_once()
         db.commit.assert_called_once()
         send_msg.assert_called_once()
-        assert "Not filed: Linear error" in send_msg.call_args.kwargs["body"]
-        assert "Not filed: Linear error" in send_msg.call_args.kwargs["html_body"]
-        assert "Not filed: Linear error" in saved_md
+        assert (
+            "Not filed: QA hit an unexpected error while filing"
+            in send_msg.call_args.kwargs["body"]
+        )
+        assert (
+            "Not filed: QA hit an unexpected error while filing"
+            in send_msg.call_args.kwargs["html_body"]
+        )
+        assert "Not filed: QA hit an unexpected error while filing" in saved_md

@@ -1104,3 +1104,210 @@ def test_batch_tracks_a_new_ticket_before_linear_search_can_find_it(
     assert filing.call_args_list[1].kwargs["case"] == linear_client.CaseLink(
         "fresh", "AFX-120"
     )
+
+
+def _llm_reply(output, *, skipped_reason=None):
+    return SimpleNamespace(
+        output=output,
+        skipped_reason=skipped_reason,
+        model="claude-sonnet-5",
+        input_tokens=1,
+        output_tokens=1,
+        cache_read_tokens=0,
+        usd_cost=0,
+    )
+
+
+def _verdicts(*names):
+    return case_recall.VerdictBatch(
+        verdicts=[
+            case_recall.ObservationVerdict(
+                observation_index=index,
+                verdict="known_open" if name else "new",
+                case_identifier=name,
+                related_case_identifiers=[],
+                evidence_items=[],
+            )
+            for index, name in enumerate(names)
+        ]
+    )
+
+
+SPEC = linear_client.FindingSpec(
+    fingerprint="qa:afx-228",
+    title="Observed",
+    body="Evidence",
+    source_label="QA agent",
+    type_label="Bug",
+    area_label="Agent fleet",
+)
+
+
+def test_cut_off_case_selection_still_judges_and_files(monkeypatch):
+    # AFX-228, staging 2026-12-09 00:16: the selection answer hit max_tokens
+    # with only a thinking block, and every work order in the run was skipped.
+    matched = case(115, identifiers={"run_ids": [RUN]})
+    cases = (matched, *(case(n) for n in range(116, 120)))
+    observation = case_recall.Observation(0, "Finding", (), {"run_ids": [RUN]})
+    monkeypatch.setattr(case_recall.settings, "AGENT_QA_MEMORY_MAX_TOKENS", 1)
+    monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 2)
+    monkeypatch.setattr(case_recall, "record_decision", Mock())
+    replies = iter(
+        [
+            _llm_reply(None, skipped_reason="max_tokens"),
+            _llm_reply(_verdicts(matched.identifier)),
+        ]
+    )
+    call = Mock(side_effect=lambda **_: next(replies))
+    monkeypatch.setattr(case_recall.llm, "structured_call", call)
+    filing = Mock(
+        return_value=linear_client.FilingResult(filed=True, action="commented")
+    )
+    monkeypatch.setattr(linear_client, "file_case_finding", filing)
+
+    filer, reason = case_recall.prepare_case_filer(
+        MagicMock(), CaseReadiness(cases), [observation], key="qa"
+    )
+
+    assert not reason
+    assert filer(SPEC, 0).action == "commented"
+    assert filing.call_args.kwargs["case"].identifier == matched.identifier
+    selection, judgment = call.call_args_list
+    assert selection.kwargs["max_tokens"] >= 16_384
+    assert judgment.kwargs["max_tokens"] >= 16_384
+    assert "AFX-116" not in judgment.kwargs["system"]
+
+
+def test_judgment_never_sends_more_case_text_than_the_budget(monkeypatch):
+    # AFX-228, staging 2026-12-08 20:06: following links pulled in nearly all
+    # 219 cases and the judgment prompt was 1,155,287 tokens (limit 1,000,000).
+    per_case = 5_300
+    cases = tuple(
+        case(n, related=(f"AFX-{n + 1}",) if n < 318 else ()) for n in range(100, 319)
+    )
+    chosen = "AFX-200"
+    observation = case_recall.Observation(0, "Finding", (), {})
+
+    def count(_model, text):
+        return per_case * text.count('"issue_id"') + 1
+
+    monkeypatch.setattr(case_recall.settings, "AGENT_QA_MEMORY_MAX_TOKENS", 50_000)
+    monkeypatch.setattr(case_recall.llm, "count_input_tokens", count)
+    monkeypatch.setattr(case_recall, "record_decision", Mock())
+    replies = iter(
+        [
+            _llm_reply(case_recall.CaseSelection(identifiers=[chosen])),
+            _llm_reply(_verdicts(chosen)),
+        ]
+    )
+    call = Mock(side_effect=lambda **_: next(replies))
+    monkeypatch.setattr(case_recall.llm, "structured_call", call)
+    monkeypatch.setattr(
+        linear_client,
+        "file_case_finding",
+        Mock(return_value=linear_client.FilingResult(filed=True, action="commented")),
+    )
+
+    filer, reason = case_recall.prepare_case_filer(
+        MagicMock(), CaseReadiness(cases), [observation], key="qa"
+    )
+
+    assert not reason
+    prompt = call.call_args_list[1].kwargs["system"]
+    sent = {c.identifier for c in cases if f'"issue_id":"{c.issue_id}"' in prompt}
+    assert count(None, prompt) <= case_recall.JUDGMENT_CASE_TOKEN_BUDGET
+    # The chosen case and its nearest links are kept: 200 ± 18 links.
+    assert sent == {f"AFX-{n}" for n in range(182, 219)}
+    assert filer(SPEC, 0).action == "commented"
+
+
+def test_relevant_cases_are_ranked_by_how_directly_they_were_found():
+    both = case(115, identifiers={"files": [FILE]}, related=("AFX-119",))
+    chosen_only = case(116)
+    matched_new = case(117, identifiers={"files": [FILE]})
+    matched_new.linear_updated_at = datetime(2026, 12, 5, tzinfo=UTC)
+    linked = case(119, related=("AFX-120",))
+    two_links = case(120)
+    unrelated = case(121)
+    cases = (two_links, linked, unrelated, matched_new, chosen_only, both)
+    observation = case_recall.Observation(0, "Finding", (), {"files": [FILE]})
+
+    ranked = case_recall.select_cases(
+        cases, [observation], [both.identifier, chosen_only.identifier]
+    )
+
+    assert [c.identifier for c in ranked] == [
+        "AFX-115",
+        "AFX-117",
+        "AFX-116",
+        "AFX-119",
+        "AFX-120",
+    ]
+
+
+def _failing_lookup(db, monkeypatch, send):
+    monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+    monkeypatch.setattr(
+        case_recall.llm,
+        "structured_call",
+        Mock(return_value=_llm_reply(None, skipped_reason="max_tokens")),
+    )
+    monkeypatch.setattr("agentfx.notifications.email.send_agent_message", send)
+    filer, reason = case_recall.prepare_case_filer(
+        db,
+        CaseReadiness((case(),)),
+        [case_recall.Observation(0, "Finding", (), {})],
+        key="qa",
+    )
+    return filer, reason
+
+
+@pytest.mark.parametrize(
+    ("earlier", "notified"),
+    [
+        ((True, True), True),
+        ((True,), False),
+        ((True, True, True), False),
+        ((True, True, False, True), True),
+    ],
+)
+def test_consecutive_failed_lookups_notify_wilson_once(monkeypatch, earlier, notified):
+    engine = create_engine("sqlite://")
+    AgentDecision.__table__.create(engine)
+    send = Mock(return_value=True)
+    with Session(engine) as db:
+        # Most recent first.
+        for age, failed in enumerate(earlier, start=1):
+            db.add(
+                AgentDecision(
+                    id=f"earlier-{age}",
+                    agent_role="QA",
+                    action="case_lookup",
+                    decision_key=f"case_lookup:{age}",
+                    outputs_json={"failed": failed, "reason": ""},
+                    created_at=datetime(2020, 1, 28 - age, tzinfo=UTC),
+                )
+            )
+        db.flush()
+        filer, reason = _failing_lookup(db, monkeypatch, send)
+
+    assert reason == (
+        "QA's memory check failed: the model's answer was cut off before it "
+        "was complete."
+    )
+    assert filer(SPEC, 0).reason == reason
+    assert send.called is notified
+    if notified:
+        notice = send.call_args.kwargs
+        assert "3 runs in a row" in notice["subject"]
+        assert reason in notice["body"]
+
+
+def test_failure_streak_check_errors_do_not_hide_the_lookup_reason(monkeypatch):
+    db = MagicMock()
+    db.query.side_effect = RuntimeError("database unavailable")
+    send = Mock()
+    filer, reason = _failing_lookup(db, monkeypatch, send)
+    assert reason.startswith("QA's memory check failed:")
+    assert filer(SPEC, 0).reason == reason
+    send.assert_not_called()
