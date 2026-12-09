@@ -429,6 +429,9 @@ def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
         out.append(
             {
                 "when_utc": row.created_at.isoformat() if row.created_at else None,
+                "actions_through_utc": output.get("actions_through_utc")
+                if isinstance(output, dict)
+                else None,
                 "headline": brief.get("headline"),
                 "summary": brief.get("summary"),
                 "outcome_grade": row.outcome_grade,
@@ -587,7 +590,10 @@ def _render_user_prompt(
     payload = {
         "today_utc": state["as_of_utc"],
         "platform_snapshot": _prompt_snapshot(state),
-        "your_prior_briefs_newest_first": prior_briefs,
+        "your_prior_briefs_newest_first": [
+            {key: value for key, value in row.items() if key != "actions_through_utc"}
+            for row in prior_briefs
+        ],
     }
     return (
         "Today's platform snapshot and your three most recent prior briefs "
@@ -996,7 +1002,7 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         cache_read_tokens=cache_read,
         usd_cost=usd,
     )
-    record_decision(db, rec)
+    decision = record_decision(db, rec)
     db.commit()
 
     # 3. Execute any priority='now' evolution actions before counting starts.
@@ -1029,7 +1035,9 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     queue = (
         _approval_queue(db, owner_id, approval_queues) if owner_id is not None else {}
     )
-    previous = prior[0]["when_utc"] if prior else None
+    previous = (
+        (prior[0]["actions_through_utc"] or prior[0]["when_utc"]) if prior else None
+    )
     email_recommendations = []
     for recommendation in brief.recommendations:
         if not recommendation.genome_id:
@@ -1042,18 +1050,24 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
                     update={"genome_id": refs[0]["id"]}
                 )
         email_recommendations.append(recommendation)
-    _email_brief(
-        build_morning_email(
-            db,
-            today=today,
-            state=state,
-            recommendations=email_recommendations,
-            genome_facts=genome_index,
-            owner_id=owner_id,
-            queue=queue,
-            previous_brief_at=datetime.fromisoformat(previous) if previous else None,
-        )
+    actions_through = datetime.now(UTC)
+    email = build_morning_email(
+        db,
+        today=today,
+        state=state,
+        recommendations=email_recommendations,
+        genome_facts=genome_index,
+        owner_id=owner_id,
+        queue=queue,
+        previous_brief_at=datetime.fromisoformat(previous) if previous else None,
+        actions_through=actions_through,
     )
+    decision.outputs_json = {
+        **(rec.outputs or {}),
+        "actions_through_utc": actions_through.isoformat(),
+    }
+    db.commit()
+    _email_brief(email)
 
 
 def _execute_evolution_actions(

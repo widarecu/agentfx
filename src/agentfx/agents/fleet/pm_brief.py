@@ -166,6 +166,7 @@ def build_morning_email(
     owner_id: int | None,
     queue: dict[str, StrategyGenome],
     previous_brief_at: datetime | None,
+    actions_through: datetime,
 ) -> MorningEmail:
     now = datetime.fromisoformat(state["as_of_utc"])
     week_ago = now - timedelta(days=7)
@@ -245,7 +246,9 @@ def build_morning_email(
         .filter(
             AgentDecision.agent_role == AgentRole.PM.value,
             AgentDecision.action == "started_evolution_run",
-            AgentDecision.created_at > (previous_brief_at or now - timedelta(days=1)),
+            AgentDecision.created_at
+            >= (previous_brief_at or actions_through - timedelta(days=1)),
+            AgentDecision.created_at < actions_through,
         )
         .count()
     )

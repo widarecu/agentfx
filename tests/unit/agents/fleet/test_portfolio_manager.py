@@ -1353,6 +1353,7 @@ class TestSnapshotNamesGenomes:
             owner_id=123,
             queue={},
             previous_brief_at=None,
+            actions_through=now,
         )
         body = brief.markdown()
         assert brief.subject.endswith(": nothing for you today")
@@ -1452,6 +1453,7 @@ class TestSnapshotNamesGenomes:
             owner_id=123,
             queue=_approval_queue(db, 123, queues),
             previous_brief_at=now - timedelta(hours=24),
+            actions_through=now,
         )
         assert brief.factory == (
             "Searching: 1 strategy search in the past 7 days; 2 new strategies passed testing",
@@ -1464,6 +1466,64 @@ class TestSnapshotNamesGenomes:
         assert brief.worries == (
             "1 paper run is not running.",
             "2 paper runs have lost money so far.",
+        )
+
+    def test_consecutive_briefs_count_each_search_start_once(self, db, monkeypatch):
+        from agentfx.agents.fleet import portfolio_manager as pm
+        from agentfx.api.models.agent_decision import AgentDecision
+
+        first_cutoff = datetime.now(UTC) + timedelta(minutes=5)
+        clock = first_cutoff
+
+        class BriefClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock
+
+        def log_start(key, when):
+            db.add(
+                AgentDecision(
+                    id=key,
+                    agent_role="PM",
+                    action="started_evolution_run",
+                    decision_key=key,
+                    created_at=when,
+                )
+            )
+            db.commit()
+
+        def schedule(**kwargs):
+            if clock == first_cutoff:
+                log_start("morning-start", first_cutoff - timedelta(minutes=1))
+            return []
+
+        monkeypatch.setattr(pm, "datetime", BriefClock)
+        monkeypatch.setattr(
+            pm,
+            "_call_haiku",
+            lambda *args: SimpleNamespace(output=None, skipped_reason="test"),
+        )
+        monkeypatch.setattr(pm, "_execute_evolution_actions", schedule)
+        monkeypatch.setattr(pm, "write_memory_file", MagicMock())
+        email = MagicMock()
+        monkeypatch.setattr(pm, "_email_brief", email)
+
+        pm._write_morning_brief(db=db, today=clock.date())
+        assert (
+            email.call_args.args[0].actions
+            == "I started 1 strategy search in the past day."
+        )
+        assert (
+            pm._recent_pm_summaries(db)[0]["actions_through_utc"]
+            == first_cutoff.isoformat()
+        )
+
+        log_start("first-unreported-start", first_cutoff)
+        clock += timedelta(days=1)
+        pm._write_morning_brief(db=db, today=clock.date())
+        assert (
+            email.call_args.args[0].actions
+            == "I started 1 strategy search since the last brief."
         )
 
     def test_snapshot_includes_queue_for_owners_outside_shortlist(
