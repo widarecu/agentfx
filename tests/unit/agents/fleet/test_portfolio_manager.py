@@ -830,6 +830,11 @@ class TestGenomeIdInBriefEmail:
         ("genome_id", "headline", "rationale"),
         [
             (_GENOME_A, "Give the winner its own practice account", "Ready now."),
+            (
+                _GENOME_A,
+                "Paper-trade this genome in a second practice account",
+                "Ready now.",
+            ),
             (_GENOME_B, "Deploy the champion", f"Approve {_GENOME_A} first."),
             (
                 _GENOME_B,
