@@ -10,6 +10,8 @@ from agentfx.api.models import (
     Candle,
     DecisionLog,
     EvidenceCall,
+    EvolutionRun,
+    Generation,
     Order,
     PaperEquitySnapshot,
     Run,
@@ -78,13 +80,25 @@ def _runner_log(log_id, run_id, action="USER_ORDER_PLACED", **outputs):
     )
 
 
-def test_run_details_show_recorded_checks_separately_from_fold_flags(evidence_db):
+@pytest.mark.parametrize("imported", [False, True])
+def test_run_details_show_recorded_checks_separately_from_fold_flags(
+    evidence_db, imported
+):
     run = _run()
     run.strategy_genome_id = "genome"
     cutoff = datetime(2026, 12, 6, tzinfo=UTC)
     evidence_db.add_all(
         [
             run,
+            EvolutionRun(
+                id="evolution",
+                instrument="AUD_USD",
+                granularity="M30",
+                config_json={},
+                stop_conditions_json={},
+                imported_from_run_id="source" if imported else None,
+            ),
+            Generation(id="generation", run_id="evolution", index=0),
             StrategyGenome(
                 id="genome",
                 generation_id="generation",
@@ -125,7 +139,7 @@ def test_run_details_show_recorded_checks_separately_from_fold_flags(evidence_db
     [detail] = EvidenceQueries(evidence_db.get_bind(), agent="qa").run(run.id).items
     assert detail.validation.validated_at == cutoff + timedelta(minutes=1)
     assert detail.validation.passed is False
-    assert detail.validation.failures == ["A fold lost money"]
+    assert detail.validation.failures == ([] if imported else ["A fold lost money"])
     aggregate, floor, dsr, robustness, holdout = detail.validation.checks
     assert (aggregate.name, aggregate.status) == ("aggregate_oos_gate_b", "passed")
     assert (floor.name, floor.status, floor.fold_index) == (
@@ -133,7 +147,7 @@ def test_run_details_show_recorded_checks_separately_from_fold_flags(evidence_db
         "failed",
         3,
     )
-    assert floor.failures == detail.validation.failures
+    assert floor.failures == ["A fold lost money"]
     assert floor.thresholds == {"cagr_strictly_above": 0}
     assert (dsr.status, dsr.reason) == ("passed", "DSR met the requirement")
     assert robustness.status == holdout.status == "not_run"

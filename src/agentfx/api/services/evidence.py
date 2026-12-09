@@ -19,6 +19,8 @@ from agentfx.api.models import (
     AgentDecision,
     DecisionLog,
     EvidenceCall,
+    EvolutionRun,
+    Generation,
     Order,
     PaperEquitySnapshot,
     Run,
@@ -716,7 +718,7 @@ _OOS_METRICS = ("sharpe", "max_drawdown", "hit_rate", "n_trades", "cagr")
 
 
 def _validation_record(
-    genome: StrategyGenome | None, folds: list[ValidationFold]
+    genome: StrategyGenome | None, folds: list[ValidationFold], *, local: bool
 ) -> ValidationRecord:
     validated_at = max(
         (_utc(f.created_at) for f in folds if f.created_at), default=None
@@ -813,7 +815,7 @@ def _validation_record(
     return ValidationRecord(
         validated_at=validated_at,
         passed=passed,
-        failures=_messages(genome.validation_failures),
+        failures=_messages(genome.validation_failures) if local else [],
         checks=checks,
     )
 
@@ -854,6 +856,7 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
             options=[
                 load_only(
                     StrategyGenome.created_at,
+                    StrategyGenome.generation_id,
                     StrategyGenome.fitness,
                     StrategyGenome.validator_passed,
                     StrategyGenome.validation_failures,
@@ -876,7 +879,20 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
         if genome_id
         else []
     )
-    validation = _validation_record(genome, folds)
+    native_run = (
+        db.scalar(
+            select(EvolutionRun.id)
+            .join(Generation, Generation.run_id == EvolutionRun.id)
+            .where(
+                Generation.id == genome.generation_id,
+                EvolutionRun.imported_from_email.is_(None),
+                EvolutionRun.imported_from_run_id.is_(None),
+            )
+        )
+        if genome
+        else None
+    )
+    validation = _validation_record(genome, folds, local=native_run is not None)
     strategy = DeployedStrategy(
         genome_id=genome_id,
         genome_created_at=_utc(genome.created_at) if genome else None,
