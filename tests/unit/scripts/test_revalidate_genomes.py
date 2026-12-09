@@ -264,7 +264,9 @@ def test_legacy_genome_without_reserved_holdout_fails_without_using_new_data(set
     assert all(call["end"] <= OOS_END for call in calls)
 
 
-@pytest.mark.parametrize("missing", ["spec", "folds", "holdout candles"])
+@pytest.mark.parametrize(
+    "missing", ["spec", "folds", "holdout candles", "import inputs"]
+)
 def test_missing_replay_input_does_not_replace_a_verdict(
     setup, monkeypatch, capsys, missing
 ):
@@ -274,6 +276,8 @@ def test_missing_replay_input_does_not_replace_a_verdict(
     elif missing == "folds":
         genome = db.get(models.StrategyGenome, "pass")
         genome.validation_folds.clear()
+    elif missing == "import inputs":
+        db.get(models.EvolutionRun, "evolution").imported_from_run_id = "other-run"
     else:
         real_backtest = job.run_backtest_from_db
 

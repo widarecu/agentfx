@@ -128,6 +128,10 @@ def _replay(
     run: models.EvolutionRun,
     folds: list[WalkForwardFold],
 ) -> tuple[ValidationResult, models.HoldoutEvaluation | None]:
+    if run.imported_from_run_id is not None:
+        raise ReplayUnavailable(
+            "import did not preserve the original backtest inputs or sealed holdout"
+        )
     try:
         spec_json = genome.dsl_json
         spec = StrategySpec.from_stored_genome(
