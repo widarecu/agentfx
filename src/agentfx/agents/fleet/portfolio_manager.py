@@ -752,7 +752,7 @@ def _recommendation_genome_refs(
 
 
 _DEPLOYMENT_LANGUAGE = re.compile(
-    r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ]test|forward[- ]test)\b"
+    r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ](?:test|trade)|forward[- ]test)\b"
     r"|\b(?:start|put|move|send|take|promote|run|give)\b[^.!?]*\b(?:paper|practice account)\b",
     re.IGNORECASE,
 )
