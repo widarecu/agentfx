@@ -333,6 +333,39 @@ class TestQADivergenceHTML:
         assert "(was Done), evidence added" in html
 
     @pytest.mark.parametrize(
+        "action,note",
+        [
+            ("skipped:relation_incomplete", "links to related tickets are incomplete"),
+            ("skipped:future_<outcome>", "filing outcome: skipped:future_<outcome>"),
+            ("skipped:create_failed", "filing outcome: skipped:create_failed"),
+            ("skipped:benign", "filing outcome: skipped:benign"),
+        ],
+    )
+    def test_renders_filed_ticket_with_note(self, action, note):
+        from agentfx.integrations.linear_client import FilingResult
+
+        url = "https://linear.app/agentfx/issue/AFX-88"
+        res = FilingResult(filed=True, action=action, identifier="AFX-88", url=url)
+
+        assert (
+            email_module.format_filing_result_text(res)
+            == f"New: [AFX-88]({url}) — {note}"
+        )
+        html = email_module.format_filing_result_html(res)
+        assert html.startswith(f'New: <a href="{url}"')
+        assert html.endswith(f">AFX-88</a> — {email_module._escape(note)}")
+
+    def test_renders_created_result_without_ticket_identifier(self):
+        from agentfx.integrations.linear_client import FilingResult
+
+        res = FilingResult(filed=True, action="created")
+        assert email_module.format_filing_result_text(res) == "New: (unknown)"
+        assert (
+            email_module.format_filing_result_html(res)
+            == "New: <strong>(unknown)</strong>"
+        )
+
+    @pytest.mark.parametrize(
         "action,expected_text",
         [
             ("skipped:flag_off", "Not filed: Linear filing is switched off"),
