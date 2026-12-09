@@ -50,6 +50,7 @@ import logging
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from math import isfinite
 from statistics import median
 from typing import Any, Protocol
 
@@ -148,6 +149,7 @@ class HoldoutEvidence:
     min_trades: int | None = None
     failures: list[str] = field(default_factory=list)
     blocked_by: str | None = None
+    thresholds: dict[str, float] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -272,6 +274,7 @@ class ValidationResult:
     dsr: DsrEvidence | None = None
     holdout: HoldoutEvidence | None = None
     robustness: RobustnessEvidence | None = None
+    walk_forward_checks: list[dict[str, Any]] | None = None
 
     def apply_robustness(self, evidence: RobustnessEvidence) -> None:
         """Record the ±10% robustness check. Anything but a pass rejects."""
@@ -402,15 +405,25 @@ def _fold_floor_failures(
     CAGR is net of spread, slippage and swap, so ``cagr > 0`` means the
     fold made money after costs. A missing metric fails, as in Gate B.
     """
-    cap = (overrides or {}).get("max_drawdown", GATE_B_THRESHOLDS["max_drawdown"])
+    thresholds = _fold_floor_thresholds(overrides)
+    cap = thresholds["max_drawdown"]
     failures: list[str] = []
     cagr = _as_float(metrics.get("cagr"), default=-1.0)
-    if cagr <= 0:
+    if cagr <= thresholds["cagr_strictly_above"]:
         failures.append(f"CAGR {cagr * 100:+.1f}% is not profitable")
     max_dd = abs(_as_float(metrics.get("max_drawdown"), default=1.0))
     if max_dd > cap:
         failures.append(format_drawdown_breach(max_dd, cap))
     return failures
+
+
+def _fold_floor_thresholds(overrides: dict[str, float] | None) -> dict[str, float]:
+    return {
+        "cagr_strictly_above": 0,
+        "max_drawdown": (overrides or {}).get(
+            "max_drawdown", GATE_B_THRESHOLDS["max_drawdown"]
+        ),
+    }
 
 
 def _label_oos_fold_failures(failures_by_fold: list[list[str]]) -> list[str]:
@@ -688,6 +701,29 @@ class ValidatorAgent(BaseAgent):
             oos_aggregate_metrics=aggregate,
             fold_failures=fold_failures,
             dsr_sample=dsr_sample,
+            walk_forward_checks=[
+                {
+                    "name": "aggregate_oos_gate_b",
+                    "passed": agg_passed,
+                    "failures": agg_failures,
+                    "thresholds": {**GATE_B_THRESHOLDS, **(gate_b_overrides or {})},
+                    "metrics": {
+                        key: value
+                        for key, value in aggregate.items()
+                        if isfinite(value)
+                    },
+                },
+                *(
+                    {
+                        "name": "oos_fold_floor",
+                        "fold_index": fe.fold.index,
+                        "passed": fe.passed_gate_b,
+                        "failures": fe.gate_b_failures,
+                        "thresholds": _fold_floor_thresholds(gate_b_overrides),
+                    }
+                    for fe in oos_folds
+                ),
+            ],
         )
 
     def evaluate_holdout(
@@ -742,6 +778,7 @@ class ValidatorAgent(BaseAgent):
         passed, failures = evaluate_gate_b(
             metrics, overrides={**(gate_b_overrides or {}), "min_trades": min_trades}
         )
+        evidence.thresholds = {**thresholds, "min_trades": min_trades}
         evidence.metrics = {k: metrics.get(k) for k in _HOLDOUT_METRICS}
         evidence.failures = failures
         evidence.status = "passed" if passed else "failed"

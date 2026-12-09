@@ -17,9 +17,131 @@ NON_STOP_EXITS = ("target", "max_hold", "opposite_flip", "user_kill", "broker_ot
 class StopAttribution:
     stop_applied: StopApplied
     explanation: str
+    follows_configuration: bool | None = None
 
 
 def attribute_stop(
+    *,
+    exit_reason: str | None,
+    configured_stop_pips: float | None = None,
+    min_hold_bars: int | None = None,
+    stop_mode: str | None = None,
+    bars_held: int | None = None,
+    broker_stop_pips: float | None = None,
+    broker_stop_kind: BrokerStopKind | None = None,
+    exit_distance_pips: float | None = None,
+    hold_end_market_close: bool = False,
+    strategy_stop_replaced: bool = False,
+    is_closed: bool = True,
+    walk_exit: bool = False,
+    target_pips: float | None = None,
+    max_hold_bars: int | None = None,
+    opposite_signal: bool | None = None,
+) -> StopAttribution:
+    attribution = _attribute_stop(
+        exit_reason=exit_reason,
+        configured_stop_pips=configured_stop_pips,
+        min_hold_bars=min_hold_bars,
+        stop_mode=stop_mode,
+        bars_held=bars_held,
+        broker_stop_pips=broker_stop_pips,
+        broker_stop_kind=broker_stop_kind,
+        exit_distance_pips=exit_distance_pips,
+        hold_end_market_close=hold_end_market_close,
+        strategy_stop_replaced=strategy_stop_replaced,
+        is_closed=is_closed,
+    )
+    if (
+        not is_closed
+        or min_hold_bars is None
+        or min_hold_bars < 0
+        or stop_mode not in ("close", "wick")
+    ):
+        return attribution
+    applied = attribution.stop_applied
+    if hold_end_market_close and (min_hold_bars == 0 or stop_mode != "wick"):
+        return StopAttribution(
+            applied,
+            "The hold-end close recorded by the runner cannot occur under the deployed exit settings.",
+            False,
+        )
+    if applied == "strategy_at_hold_end" or (
+        exit_reason == "target" and hold_end_market_close and min_hold_bars > 0
+    ):
+        return StopAttribution(applied, attribution.explanation, True)
+    during_hold = (
+        bars_held < min_hold_bars
+        if bars_held is not None
+        else False
+        if min_hold_bars == 0
+        else None
+    )
+    if exit_reason == "stop":
+        if applied in ("catastrophic", "failsafe") and during_hold:
+            return StopAttribution(applied, attribution.explanation, True)
+        if walk_exit and during_hold is not True:
+            return StopAttribution(
+                "strategy", "The runner recorded a strategy stop.", True
+            )
+        if (
+            configured_stop_pips is None
+            or not isfinite(configured_stop_pips)
+            or configured_stop_pips <= 0
+            or exit_distance_pips is None
+            or not isfinite(exit_distance_pips)
+        ):
+            return attribution
+        if during_hold is False and stop_mode == "wick":
+            if exit_distance_pips > configured_stop_pips + 1:
+                if (
+                    min_hold_bars > 0
+                    and bars_held == min_hold_bars
+                    and not strategy_stop_replaced
+                ):
+                    return attribution
+                return StopAttribution(
+                    applied,
+                    f"The exit was {exit_distance_pips:g} pips against entry, "
+                    f"beyond the configured {configured_stop_pips:g}-pip wick stop "
+                    "with no matching runner close to explain the difference.",
+                    False,
+                )
+            if applied == "strategy":
+                return StopAttribution(applied, attribution.explanation, True)
+        if during_hold is False and stop_mode == "close" and applied == "strategy":
+            if configured_stop_pips <= exit_distance_pips <= configured_stop_pips + 1:
+                return StopAttribution(applied, attribution.explanation, True)
+    elif exit_reason in ("target", "max_hold", "opposite_flip"):
+        matches = None
+        if during_hold:
+            matches = False
+        elif (
+            exit_reason == "max_hold"
+            and bars_held is not None
+            and max_hold_bars is not None
+        ):
+            matches = bars_held >= max_hold_bars
+        elif exit_reason == "opposite_flip":
+            matches = False if opposite_signal is False else True if walk_exit else None
+        elif (
+            exit_reason == "target" and during_hold is False and target_pips is not None
+        ):
+            if walk_exit or (
+                exit_distance_pips is not None
+                and -exit_distance_pips >= target_pips - 1
+            ):
+                matches = True
+        if matches is not None:
+            verb = "matches" if matches else "conflicts with"
+            return StopAttribution(
+                applied,
+                f"The recorded {exit_reason} exit {verb} the deployed exit settings.",
+                matches,
+            )
+    return attribution
+
+
+def _attribute_stop(
     *,
     exit_reason: str | None,
     configured_stop_pips: float | None = None,

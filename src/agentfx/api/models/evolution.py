@@ -263,6 +263,7 @@ class StrategyGenome(Base):
     # ±10% parameter robustness check (AFX-153): per-parameter variant
     # metrics and verdicts. NULL when the genome never reached the check.
     validation_robustness = Column(JSON, nullable=True)
+    validation_walk_forward = Column(JSON, nullable=True)
 
     # Only populated when origin='llm'
     llm_reasoning = Column(Text, nullable=True)
