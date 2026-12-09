@@ -47,6 +47,33 @@ def test_complete_coverage_accepts_weekend_closure():
     bt_module._check_candle_coverage(pd.DatetimeIndex([start, end]), "H1", start, end)
 
 
+@pytest.mark.parametrize(
+    ("granularity", "opens"),
+    [
+        ("D", ["2025-03-06 22:00", "2025-03-09 21:00", "2025-03-10 21:00"]),
+        ("W", ["2025-03-07 22:00", "2025-03-14 21:00", "2025-03-21 21:00"]),
+        ("M", ["2025-02-01 22:00", "2025-03-01 22:00", "2025-04-01 21:00"]),
+    ],
+)
+def test_complete_coverage_checks_calendar_aligned_bars(granularity, opens):
+    prices = pd.to_datetime(opens, utc=True)
+    start, end = prices[0], prices[-1]
+    bt_module._check_candle_coverage(prices, granularity, start, end)
+    with pytest.raises(
+        bt_module.IncompleteCandleWindow, match=f"missing {granularity}"
+    ):
+        bt_module._check_candle_coverage(prices.delete(1), granularity, start, end)
+
+
+def test_complete_coverage_uses_local_alignment_across_dst_for_h4():
+    prices = pd.to_datetime(["2025-03-09 21:00", "2025-03-10 01:00"], utc=True)
+    start = datetime(2025, 3, 7, 18, 30, tzinfo=UTC)
+    end = prices[-1]
+    bt_module._check_candle_coverage(prices, "H4", start, end)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing H4"):
+        bt_module._check_candle_coverage(prices[1:], "H4", start, end)
+
+
 def _write_csv_partition(
     root: str, pair: str, granularity: str, df: pd.DataFrame
 ) -> None:

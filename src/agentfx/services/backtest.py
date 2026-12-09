@@ -745,37 +745,48 @@ def _check_candle_coverage(
     timestamps: pd.DatetimeIndex, granularity: str, start: datetime, end: datetime
 ) -> None:
     from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
-    from agentfx.api.workers.market_calendar import market_closure_at
+    from agentfx.api.workers.market_calendar import (
+        FX_ROLLOVER_NY,
+        NEW_YORK,
+        market_closure_at,
+    )
 
     granularity = granularity.upper()
     seconds = GRANULARITY_SECONDS.get(granularity)
-    if seconds is None or seconds >= 86400:
+    if seconds is None:
         raise IncompleteCandleWindow(f"cannot verify candle coverage for {granularity}")
     if timestamps.empty:
         raise IncompleteCandleWindow("window contains no candles")
 
-    step = pd.Timedelta(seconds=seconds)
-    first, last = timestamps[0], timestamps[-1]
+    start_utc, end_utc = pd.to_datetime([start, end], utc=True)
+    if seconds <= 3600:
+        step = pd.Timedelta(seconds=seconds)
+        expected = pd.date_range(start_utc.ceil(step), end_utc, freq=step)
+    else:
+        # OANDA's default daily alignment is 17:00 New York. Generate the
+        # grid in wall time before localizing so the DST shift is not a gap.
+        rollover = pd.Timedelta(hours=FX_ROLLOVER_NY.hour)
+        local_start, local_end = (
+            t.tz_convert(NEW_YORK).tz_localize(None) - rollover
+            for t in (start_utc, end_utc)
+        )
+        if granularity in ("W", "M"):
+            # Default weekly alignment is Friday; monthly starts on day 1.
+            freq = "W-FRI" if granularity == "W" else "MS"
+            aligned = pd.date_range(local_start.normalize(), local_end, freq=freq)
+        else:
+            step = pd.Timedelta(seconds=seconds)
+            aligned = pd.date_range(local_start.ceil(step), local_end, freq=step)
+        expected = (
+            (aligned[aligned >= local_start] + rollover)
+            .tz_localize(NEW_YORK, ambiguous="NaT", nonexistent="NaT")
+            .dropna()
+            .tz_convert("UTC")
+        )
 
-    def check_missing(at: pd.Timestamp) -> None:
-        if not market_closure_at(at)[0]:
-            raise IncompleteCandleWindow(f"missing {granularity} candle at {at}")
-
-    missing = first - step
-    while missing >= start:
-        check_missing(missing)
-        missing -= step
-    missing = last + step
-    while missing <= end:
-        check_missing(missing)
-        missing += step
-
-    gaps = timestamps[1:] - timestamps[:-1] > step
-    for before, after in zip(timestamps[:-1][gaps], timestamps[1:][gaps], strict=True):
-        missing = before + step
-        while missing < after:
-            check_missing(missing)
-            missing += step
+    for missing in expected.difference(timestamps):
+        if granularity in ("W", "M") or not market_closure_at(missing)[0]:
+            raise IncompleteCandleWindow(f"missing {granularity} candle at {missing}")
 
 
 @contextmanager
@@ -830,7 +841,7 @@ def run_backtest_from_db(
         capture_signals: If True, capture trade signals for visualization
         account_balance: Starting account balance in dollars
         position_size: Position size in units (10000 = 0.1 lot)
-        require_complete_coverage: Refuse partial intraday candle windows.
+        require_complete_coverage: Refuse windows missing scheduled OANDA candles.
 
     Returns:
         dict with backtest results including:
