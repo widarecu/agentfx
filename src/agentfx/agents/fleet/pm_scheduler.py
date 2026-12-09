@@ -89,7 +89,7 @@ class PMEvolutionAction(BaseModel):
         default="",
         description=(
             "WHY this run now, in plain prose. Must tie back to a "
-            "specific state-snapshot fact (stale champion, prior "
+            "specific state-snapshot fact (time since last completed evolution, prior "
             "outcome, regime shift) — not 'try something new'."
         ),
     )
@@ -416,13 +416,15 @@ def build_scheduling_context(db: Session) -> dict[str, Any]:
     for pair in allowed_pairs:
         for gran in allowed_grans:
             last_ts = last_completed.get((pair, gran))
+            if last_ts is not None and last_ts.tzinfo is None:
+                last_ts = last_ts.replace(tzinfo=UTC)
             days_since = (now - last_ts).days if last_ts is not None else None
             champ_fitness, champ_id = champions.get((pair, gran), (None, None))
             per_pair.append(
                 {
                     "pair": pair,
                     "granularity": gran,
-                    "days_since_last_completed_evo": days_since,
+                    "days_since_last_completed_evolution": days_since,
                     "current_best_fitness": champ_fitness,
                     "current_best_genome_id": champ_id,
                 }
