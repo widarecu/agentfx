@@ -57,18 +57,22 @@ def _candidates(genome_ids: list[str] | None):
     touched = select(run.id).where(
         run.strategy_genome_id == genome.id, run.user_id == owner
     )
-    trading = select(run.id).where(
-        run.strategy_genome_id == genome.id,
-        run.environment == models.RunEnvironment.PAPER,
-        run.status == models.RunStatus.RUNNING,
+    trading = (
+        select(run.id)
+        .where(
+            run.strategy_genome_id == genome.id,
+            run.environment == models.RunEnvironment.PAPER,
+            run.status == models.RunStatus.RUNNING,
+        )
+        .exists()
     )
     query = (
-        select(genome, models.EvolutionRun)
+        select(genome, models.EvolutionRun, trading.label("trading"))
         .join(models.Generation, models.Generation.id == genome.generation_id)
         .join(models.EvolutionRun, models.EvolutionRun.id == models.Generation.run_id)
         .where(
             genome.validator_passed.is_(True),
-            or_(trading.exists(), owner.is_not(None) & ~touched.exists()),
+            or_(trading, owner.is_not(None) & ~touched.exists()),
         )
     )
     return query if genome_ids is None else query.where(genome.id.in_(genome_ids))
@@ -148,7 +152,11 @@ def _replay(
     spreads = config.get("effective_spread_pips_per_pair") or {}
     spread = spreads.get(run.instrument)
     if spread is None:
-        spread = config.get("effective_spread_pips", config.get("spread_pips"))
+        spread = config.get("effective_spread_pips")
+    if spread is None:
+        spread = config.get("spread_pips")
+    if spread is None:
+        raise ReplayUnavailable("no recorded spread for this run")
     inputs = {
         "instrument": run.instrument,
         "granularity": run.granularity,
@@ -278,6 +286,7 @@ def revalidate(
     ).all()
     db.rollback()
     counts: Counter[str] = Counter()
+    trading_failures = []
     if genome_ids:
         for genome_id in sorted(set(genome_ids) - set(ids)):
             print(
@@ -292,13 +301,14 @@ def revalidate(
             row = db.execute(query).one_or_none()
             if row is None:
                 continue
-            genome, run = row
+            genome, run, trading = row
+            group = "trading on paper" if trading else "queued"
             old_folds = list(genome.validation_folds)
             try:
                 result, claim = _replay(db, genome, run, _original_folds(old_folds))
             except ReplayUnavailable as exc:
                 counts["skipped"] += 1
-                print(f"{genome_id}: PASS -> NOT CHECKED | {exc}")
+                print(f"{genome_id}: PASS -> NOT CHECKED | [{group}] {exc}")
                 continue
             changed, evidence, new_folds = _replacement(genome, old_folds, result)
             if apply and changed:
@@ -319,9 +329,13 @@ def revalidate(
         verdict = "PASS" if result.validator_passed else "FAIL"
         counts[verdict] += 1
         counts["changed"] += changed
+        if trading and not result.validator_passed:
+            trading_failures.append(genome_id)
         reasons = "; ".join(result.validation_failures) or "none"
-        print(f"{genome_id}: PASS -> {verdict} | failed rules: {reasons}")
+        print(f"{genome_id}: PASS -> {verdict} | failed rules: {reasons} [{group}]")
 
+    if trading_failures:
+        print("Failing genomes with running paper runs: " + ", ".join(trading_failures))
     mode = "Apply" if apply else "Dry run"
     print(
         f"{mode}: {counts['PASS']} pass, {counts['FAIL']} fail, {counts['skipped']} skipped, "

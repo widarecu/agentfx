@@ -222,10 +222,9 @@ def test_apply_replaces_folds_and_verdict_without_touching_paper_runs(setup, cap
         == (OOS_END + timedelta(microseconds=1), HOLDOUT_END)
         for call in calls
     )
-    assert (
-        "Apply: 1 pass, 2 fail, 0 skipped, 3 replaced, 0 unchanged."
-        in capsys.readouterr().out
-    )
+    output = capsys.readouterr().out
+    assert "Apply: 1 pass, 2 fail, 0 skipped, 3 replaced, 0 unchanged." in output
+    assert "Failing genomes with running paper runs: trading-fail" in output
     refreshed_folds = _rows(db, models.ValidationFold)
     writes.clear()
     assert job.revalidate(db, apply=True) == 0
@@ -245,6 +244,7 @@ def test_dry_run_reports_failures_and_respects_id_filter_without_writing(setup, 
     output = capsys.readouterr().out
     assert "inactive: not eligible" in output
     assert "queued-fail: PASS -> FAIL | failed rules:" in output
+    assert "[queued]" in output
     assert "OOS fold 1/1" in output
     assert "Dry run: 0 pass, 1 fail, 0 skipped, 1 would replace, 0 unchanged." in output
 
@@ -265,7 +265,8 @@ def test_legacy_genome_without_reserved_holdout_fails_without_using_new_data(set
 
 
 @pytest.mark.parametrize(
-    "missing", ["spec", "folds", "holdout candles", "import inputs", "holdout error"]
+    "missing",
+    ["spec", "folds", "holdout candles", "import inputs", "holdout error", "spread"],
 )
 def test_missing_replay_input_does_not_replace_a_verdict(
     setup, monkeypatch, capsys, missing
@@ -278,6 +279,13 @@ def test_missing_replay_input_does_not_replace_a_verdict(
         genome.validation_folds.clear()
     elif missing == "import inputs":
         db.get(models.EvolutionRun, "evolution").imported_from_run_id = "other-run"
+    elif missing == "spread":
+        run = db.get(models.EvolutionRun, "evolution")
+        run.config_json = {
+            **run.config_json,
+            "effective_spread_pips_per_pair": {},
+            "effective_spread_pips": None,
+        }
     else:
         real_backtest = job.run_backtest_from_db
 
