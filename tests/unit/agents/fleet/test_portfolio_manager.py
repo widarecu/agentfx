@@ -744,6 +744,7 @@ def _state_with_a_trading_and_b_waiting() -> dict:
     ]
     state["validated_genomes"][0]["deployment_status"] = "trading"
     state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+    state["approval_queue_genome_ids"] = [_GENOME_B]
     return state
 
 
@@ -914,6 +915,30 @@ class TestGenomeIdInBriefEmail:
         assert f'href="{url_a}"' in email["html_body"]
         assert url_a in email["body"]
         assert f"/paper/approvals/{_GENOME_B}" not in email["body"]
+
+    def test_queued_champion_outside_shortlist_keeps_approval_advice(self):
+        state = _state_with_a_trading_and_b_waiting()
+        state["validated_genomes"] = [
+            g for g in state["validated_genomes"] if g["id"] != _GENOME_B
+        ]
+        state["evolution_scheduling_context"]["per_pair_coverage"].append(
+            {
+                "pair": "EUR_USD",
+                "granularity": "H1",
+                "current_best_genome_id": _GENOME_B,
+            }
+        )
+        email = _send_brief_and_capture_email(
+            self._deploy_brief(
+                genome_id=_GENOME_B,
+                headline="Approve the EUR/USD H1 champion",
+                rationale=f"{_GENOME_B} cleared validation.",
+            ),
+            state,
+        )
+        for part in (email["body"], email["html_body"]):
+            assert "Approve the EUR/USD H1 champion" in part
+            assert f"/paper/approvals/{_GENOME_B}" in part
 
 
 class TestGenomeIdResolution:
@@ -1182,6 +1207,70 @@ class TestSnapshotNamesGenomes:
         (coverage,) = state["evolution_scheduling_context"]["per_pair_coverage"]
         assert coverage["days_since_last_completed_evolution"] == 4
         assert coverage["current_best_genome_id"] == _GENOME_B
+
+    def test_snapshot_includes_queue_for_owners_outside_shortlist(
+        self, db, monkeypatch
+    ):
+        from agentfx.agents.fleet.portfolio_manager import (
+            _render_user_prompt,
+            _snapshot_platform_state,
+        )
+        from agentfx.api import models
+
+        self._seed(db)
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_INSTRUMENTS",
+            "AUD_USD,EUR_USD",
+        )
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_GRANULARITIES", "M30"
+        )
+        db.add_all(
+            [
+                models.EvolutionRun(
+                    id="eur-evolution",
+                    created_by=42,
+                    status=models.EvolutionRunStatus.COMPLETED,
+                    instrument="EUR_USD",
+                    granularity="M30",
+                    config_json={},
+                    stop_conditions_json={},
+                ),
+                models.Generation(id="eur-generation", run_id="eur-evolution", index=0),
+                *[
+                    models.StrategyGenome(
+                        id=f"aud-candidate-{i}",
+                        generation_id="gen_evorun_20261027_ab12cd34_003",
+                        dsl_json={},
+                        parent_ids=[],
+                        origin=models.GenomeOrigin.SEED,
+                        fitness=2,
+                        validator_passed=True,
+                    )
+                    for i in range(5)
+                ],
+                models.StrategyGenome(
+                    id=_GENOME_C,
+                    generation_id="eur-generation",
+                    dsl_json={},
+                    parent_ids=[],
+                    origin=models.GenomeOrigin.SEED,
+                    fitness=1,
+                    validator_passed=True,
+                ),
+            ]
+        )
+        db.commit()
+
+        state = _snapshot_platform_state(db)
+
+        assert _GENOME_C not in {genome["id"] for genome in state["validated_genomes"]}
+        assert _GENOME_C in state["approval_queue_genome_ids"]
+        aud, eur = state["evolution_scheduling_context"]["per_pair_coverage"]
+        assert aud["current_best_genome_deployment_status"] == "neither"
+        assert eur["current_best_genome_id"] == _GENOME_C
+        assert eur["current_best_genome_deployment_status"] == "waiting_for_approval"
+        assert "approval_queue_genome_ids" not in _render_user_prompt(state, [])
 
     def test_prior_briefs_skip_scheduler_and_filler_decisions(self, db):
         from datetime import timedelta

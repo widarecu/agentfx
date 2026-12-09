@@ -278,9 +278,16 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
     )
 
     trading_ids = {run.genome_id for run in active_runs if run.genome_id}
-    genomes = _validated_genomes(db, month_ago=month_ago, trading_ids=trading_ids)
+    genomes, waiting_ids = _validated_genomes(
+        db, month_ago=month_ago, trading_ids=trading_ids
+    )
 
     scheduling_context = build_scheduling_context(db)
+    for row in scheduling_context["per_pair_coverage"]:
+        if genome_id := row["current_best_genome_id"]:
+            row["current_best_genome_deployment_status"] = _deployment_status(
+                genome_id, trading_ids, waiting_ids
+            )
 
     return {
         "as_of_utc": now.isoformat(),
@@ -312,20 +319,20 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
             "failed": evo_last_7d_failed,
         },
         "validated_genomes": genomes,
+        "approval_queue_genome_ids": sorted(waiting_ids),
         "evolution_scheduling_context": scheduling_context,
     }
 
 
 def _validated_genomes(
     db: Session, *, month_ago: datetime, trading_ids: set[str]
-) -> list[dict[str, Any]]:
+) -> tuple[list[dict[str, Any]], set[str]]:
     validated = (
         db.query(
             StrategyGenome.id,
             StrategyGenome.fitness,
             EvolutionRun.instrument,
             EvolutionRun.granularity,
-            EvolutionRun.created_by,
         )
         .join(Generation, Generation.id == StrategyGenome.generation_id)
         .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
@@ -346,14 +353,15 @@ def _validated_genomes(
         else []
     )
     genomes = [*recent, *older_or_lower_ranked]
-    owners = {
-        g.created_by
-        for g in genomes
-        if g.created_by is not None and g.id not in trading_ids
-    }
+    owners = (
+        validated.with_entities(EvolutionRun.created_by)
+        .filter(EvolutionRun.created_by.isnot(None))
+        .distinct()
+        .all()
+    )
     waiting_ids = {
         item.id
-        for owner in owners
+        for (owner,) in owners
         for item in list_approval_queue_for_user(db, owner).items
     }
     return [
@@ -362,16 +370,18 @@ def _validated_genomes(
             "fitness": float(g.fitness) if g.fitness is not None else None,
             "pair": g.instrument,
             "granularity": g.granularity,
-            "deployment_status": (
-                "trading"
-                if g.id in trading_ids
-                else "waiting_for_approval"
-                if g.id in waiting_ids
-                else "neither"
-            ),
+            "deployment_status": _deployment_status(g.id, trading_ids, waiting_ids),
         }
         for g in genomes
-    ]
+    ], waiting_ids
+
+
+def _deployment_status(
+    genome_id: str, trading_ids: set[str], waiting_ids: set[str]
+) -> str:
+    if genome_id in trading_ids:
+        return "trading"
+    return "waiting_for_approval" if genome_id in waiting_ids else "neither"
 
 
 def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
@@ -474,7 +484,8 @@ genome you point at must be identifiable without a laptop:
 - The genome ids you may cite are in the snapshot:
   `validated_genomes[].id` (with pair, granularity,
   fitness) and `evolution_scheduling_context.per_pair_coverage[]
-  .current_best_genome_id` (that pair/granularity's champion).
+  .current_best_genome_id` (that pair/granularity's champion, with
+  `current_best_genome_deployment_status`).
 - A recommendation to deploy / approve a specific genome to paper (or
   any recommendation about one specific genome) MUST set `genome_id`
   to that genome's FULL id, copied verbatim, AND quote the same full
@@ -543,6 +554,12 @@ Use the `evolution_actions` field for runs you want to start. Rules:
 """
 
 
+def _prompt_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in state.items() if key != "approval_queue_genome_ids"
+    }
+
+
 def _render_user_prompt(
     state: dict[str, Any], prior_briefs: list[dict[str, Any]]
 ) -> str:
@@ -553,7 +570,7 @@ def _render_user_prompt(
     """
     payload = {
         "today_utc": state["as_of_utc"],
-        "platform_snapshot": state,
+        "platform_snapshot": _prompt_snapshot(state),
         "your_prior_briefs_newest_first": prior_briefs,
     }
     return (
@@ -746,11 +763,7 @@ class _PaperAdviceGuard:
         active = state["paper_runs"].get("active", [])
         self.has_active_runs = bool(active)
         self.active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
-        self.waiting_ids = {
-            g["id"]
-            for g in state["validated_genomes"]
-            if g.get("deployment_status") == "waiting_for_approval"
-        }
+        self.waiting_ids = set(state.get("approval_queue_genome_ids", []))
         self.genome_ids = set(_snapshot_genome_index(state)) | self.active_ids
 
     def blocks(self, text: str, explicit_id: str = "") -> bool:
@@ -1315,7 +1328,7 @@ def _render_filler_user_prompt(*, state: dict[str, Any], remaining: int) -> str:
         f"morning brief has already run today; this is a top-up to keep "
         f"the daily budget flowing while no genome has cleared the "
         f"validator yet.\n\n"
-        f"Current snapshot:\n```json\n{json.dumps(state, indent=2, default=str)}\n```\n\n"
+        f"Current snapshot:\n```json\n{json.dumps(_prompt_snapshot(state), indent=2, default=str)}\n```\n\n"
         f"Budget remaining today: {remaining}.\n\n"
         f"Produce a PMBrief whose ONLY populated field matters: "
         f"`evolution_actions`. Fill `headline` + `summary` briefly "
