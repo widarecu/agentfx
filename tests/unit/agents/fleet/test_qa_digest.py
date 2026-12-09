@@ -334,6 +334,8 @@ def test_halted_run_triggers_immediate_email(evidence_db, outbox, monkeypatch):
             "run-aud": _metrics(41, -360.0, sharpe=-0.8),
         },
     )
+    # QA already reported on the EUR run in the scan that sent the digest.
+    _report(evidence_db, "run-eur", at=NOW - timedelta(minutes=1))
     qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
     digest = (
         evidence_db.query(AgentDecision)
@@ -344,17 +346,21 @@ def test_halted_run_triggers_immediate_email(evidence_db, outbox, monkeypatch):
     evidence_db.commit()
     outbox.reset_mock()
 
-    # Later the same day the EUR run halts and QA writes its post-mortem.
+    # Later the same day the EUR run halts. QA reports each run once a day,
+    # so no new report is written; the halt itself triggers the email.
     eur.status = RunStatus.ERROR
     eur.stop_reason = "process_crashed"
+    eur.completed_at = NOW + timedelta(hours=2)
     evidence_db.commit()
-    _report(evidence_db, "run-eur", at=NOW + timedelta(hours=2))
 
     later = NOW + timedelta(hours=2, minutes=30)
     assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 1
     email = outbox.call_args.kwargs
     body = email["body"]
-    assert email["subject"] == "Paper trading, 9 Dec: action needed. 1 run up, 0 down."
+    assert (
+        email["subject"]
+        == "Paper trading, 9 Dec: action needed. EUR/USD 10-min has stopped."
+    )
     assert body.startswith(
         "ACTION NEEDED\n1. EUR/USD 10-min · RSI EMA Crossover has stopped "
         "(process crashed). Check it in the portal and resume or stop it.\n"
@@ -548,3 +554,30 @@ def test_finding_facts_read_the_cited_trades():
         {"follows_configuration": None, "cited_pnl": -40.0, "cited_trades": 1},
         {"follows_configuration": None, "cited_pnl": None, "cited_trades": 0},
     ]
+
+
+def test_failed_send_is_retried_on_later_scans(evidence_db, outbox):
+    outbox.return_value = False
+    for minutes in (0, 30, 60, 90):
+        qa_digest.deliver_qa_emails(
+            db=evidence_db, now=NOW + timedelta(minutes=minutes)
+        )
+    # Retried, but at most MAX_SEND_ATTEMPTS times a day.
+    assert outbox.call_count == qa_digest.MAX_SEND_ATTEMPTS
+    key = qa_digest.digest_key_for(TODAY)
+    assert evidence_db.query(AgentDecision).filter_by(decision_key=key).count() == 0
+
+    outbox.return_value = True
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW + timedelta(days=1))
+    assert outbox.call_count == qa_digest.MAX_SEND_ATTEMPTS + 1
+
+
+def test_html_render_error_still_sends_plain_text(evidence_db, outbox, monkeypatch):
+    def broken(*_, **__):
+        raise ValueError("bad html")
+
+    monkeypatch.setattr("agentfx.notifications.email.render_qa_digest_html", broken)
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+    email = outbox.call_args.kwargs
+    assert email["html_body"] is None
+    assert email["body"].startswith("ACTION NEEDED: None")

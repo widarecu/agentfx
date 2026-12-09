@@ -43,13 +43,15 @@ from agentfx.agents.fleet.quant_analyst import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
-from agentfx.api.models.run import Run, RunStatus
+from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 from agentfx.api.services.evidence import active_paper_deployments, run_granularity
 from agentfx.core.forward_test import ForwardTestEvaluation, compute_sharpe_divergence
 
 logger = logging.getLogger(__name__)
 
 MAX_FINDINGS = 3
+# A failed send is retried on the next QA scans, at most this many times a day.
+MAX_SEND_ATTEMPTS = 3
 
 _GRANULARITY_WORDS = {
     "S5": "5-sec",
@@ -158,6 +160,8 @@ class QADigest:
     warnings_24h: int
     trading: int = 0
     halts: int = 0
+    # Immediate emails name what happened instead of the up/down count.
+    event: str | None = None
     summary: str = ""
     more_findings: int = 0
     filings: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
@@ -244,6 +248,8 @@ class QADigest:
     def subject(self) -> str:
         day = f"{self.today.day} {self.today:%b}"
         action = "action needed" if self.actions else "no action needed"
+        if self.event:
+            return f"Paper trading, {day}: {action}. {self.event}"
         if not self.runs:
             rest = (
                 "Platform problem found."
@@ -714,29 +720,46 @@ def build_digest(
     )
 
 
+def _failed_attempts(db: Session, key: str) -> int:
+    return (
+        db.query(AgentDecision)
+        .filter(AgentDecision.agent_role == AgentRole.QA.value)
+        .filter(AgentDecision.decision_key == f"{key}_failed")
+        .count()
+    )
+
+
 def _send(
     db: Session, digest: QADigest, *, action: str, key: str, immediate: bool
 ) -> bool:
+    """Send one QA email. Only a delivered email marks `key` as done;
+    a failed send is logged under `<key>_failed` and retried next scan."""
     from agentfx.notifications.email import (
         render_qa_digest_html,
         render_qa_digest_text,
         send_agent_message,
     )
 
+    if _failed_attempts(db, key) >= MAX_SEND_ATTEMPTS:
+        return False
     llm = _narrate(digest)
     text = render_qa_digest_text(digest, immediate=immediate)
+    try:
+        html = render_qa_digest_html(digest, immediate=immediate)
+    except Exception:
+        logger.exception("qa_digest: HTML render failed; sending plain text only")
+        html = None
     sent = send_agent_message(
-        agent_role="QA",
-        subject=digest.subject,
-        body=text,
-        html_body=render_qa_digest_html(digest, immediate=immediate),
+        agent_role="QA", subject=digest.subject, body=text, html_body=html
     )
+    if not sent:
+        logger.warning("qa_digest: %s not delivered; will retry next scan", key)
     record_decision(
         db,
         DecisionRecord(
             agent_role=AgentRole.QA,
-            action=action,
-            decision_key=key,
+            action=action if sent else f"{action}_failed",
+            decision_key=key if sent else f"{key}_failed",
             inputs={"run_ids": [run.run_id for run in digest.runs]},
             outputs={"subject": digest.subject, "body": text, "sent": sent},
             reasoning=(llm.reasoning if llm and llm.output else "plain fallback"),
@@ -776,6 +799,8 @@ def deliver_qa_emails(*, db: Session, now: datetime | None = None) -> int:
     try:
         digest_row = _qa_decision(db, digest_key_for(today))
         if digest_row is None:
+            if _failed_attempts(db, digest_key_for(today)) >= MAX_SEND_ATTEMPTS:
+                return 0
             digest = build_digest(db, today=today, now=now, runs=_active_runs(db))
             _send(
                 db,
@@ -793,11 +818,29 @@ def deliver_qa_emails(*, db: Session, now: datetime | None = None) -> int:
         return 0
 
 
+def _halted_since(db: Session, since: datetime) -> list[str]:
+    """Paper runs that stopped on their own after `since` (not killed by Wilson)."""
+    rows = (
+        db.query(Run.id)
+        .filter(Run.environment == RunEnvironment.PAPER)
+        .filter(Run.stop_reason.isnot(None))
+        .filter(Run.status.notin_((RunStatus.RUNNING, RunStatus.HALTED_MANUAL)))
+        .filter(Run.completed_at > since)
+        .all()
+    )
+    return [run_id for (run_id,) in rows]
+
+
 def _deliver_immediate(
     db: Session, *, today: date, now: datetime, since: datetime
 ) -> int:
     sent = 0
-    for run_id in _reported_since(db, today, since):
+    # QA reports each run once a day, so a run that halts after its report
+    # is found from its own stop time, not from a new report.
+    candidates = dict.fromkeys(
+        [*_halted_since(db, since), *_reported_since(db, today, since)]
+    )
+    for run_id in candidates:
         key = immediate_key_for(run_id, today)
         run = db.get(Run, run_id)
         if run is None or _qa_decision(db, key) is not None:
@@ -805,11 +848,14 @@ def _deliver_immediate(
         digest = build_digest(
             db, today=today, now=now, runs=[run], include_platform=False
         )
-        if digest.runs[0].halted_reason or any(
-            f.follows_configuration is False for f in digest.findings
-        ):
-            _send(db, digest, action="immediate_email", key=key, immediate=True)
-            sent += 1
+        block = digest.runs[0]
+        if block.halted_reason:
+            digest.event = f"{block.market} has stopped."
+        elif any(f.follows_configuration is False for f in digest.findings):
+            digest.event = f"Fault found on {block.market}."
+        else:
+            continue
+        sent += _send(db, digest, action="immediate_email", key=key, immediate=True)
 
     tech = _qa_decision(db, _tech_health_key_for(today))
     key = immediate_key_for("platform", today)
@@ -829,10 +875,10 @@ def _deliver_immediate(
                 warnings_24h=_warnings_24h(now),
                 trading=trading,
                 halts=halts,
+                event="Platform problem found.",
                 filings=[(p.headline, p.filing) for p in problems if p.filing],
             )
-            _send(db, digest, action="immediate_email", key=key, immediate=True)
-            sent += 1
+            sent += _send(db, digest, action="immediate_email", key=key, immediate=True)
     return sent
 
 
