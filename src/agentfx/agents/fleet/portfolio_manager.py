@@ -745,9 +745,26 @@ _DEPLOYMENT_LANGUAGE = re.compile(
 )
 _ADVICE_SENTENCE = re.compile(r"(?<!\d)\.|\.(?!\d)|[!?;\n]+")
 _ADVICE_COMPARISON = re.compile(
-    r"\b(?:unlike|versus|compared (?:with|to)|rather than|instead of|vs\.?)\s+",
+    r"\b(?:unlike|versus|compar(?:e|ed) (?:with|to)|rather than|instead of|vs\.?)\s+",
     re.IGNORECASE,
 )
+
+
+def _paper_advice_clauses(text: str) -> list[str]:
+    clauses = []
+    for sentence in _ADVICE_SENTENCE.split(text):
+        sentence = sentence.strip()
+        comparison = _ADVICE_COMPARISON.match(sentence)
+        if comparison:
+            if "," in sentence:
+                sentence = sentence.split(",", 1)[1]
+            elif _DEPLOYMENT_LANGUAGE.search(sentence):
+                clauses.append(sentence)
+                continue
+            else:
+                continue
+        clauses.append(_ADVICE_COMPARISON.split(sentence, maxsplit=1)[0])
+    return clauses
 
 
 class _PaperAdviceGuard:
@@ -762,24 +779,20 @@ class _PaperAdviceGuard:
         if not self.has_active_runs:
             return False
         explicit = explicit_id.strip()
-        for sentence in _ADVICE_SENTENCE.split(text):
-            comparison = _ADVICE_COMPARISON.match(sentence.lstrip())
-            if comparison and "," in sentence:
-                sentence = sentence.split(",", 1)[1]
-            clause = _ADVICE_COMPARISON.split(sentence, maxsplit=1)[0]
-            if comparison and not clause.strip():
-                clause = sentence
+        clauses = _paper_advice_clauses(text)
+        prose_ids = set(_mentioned_genome_ids("\n".join(clauses), self.genome_ids))
+        for clause in clauses:
             if not _DEPLOYMENT_LANGUAGE.search(clause):
                 continue
             if explicit in self.active_ids:
                 return True
             ids = set(_mentioned_genome_ids(clause, self.genome_ids))
+            # An unresolved action can refer back to a genome in its
+            # rationale. A queued structured ID cannot override that target.
+            if not ids:
+                ids.update(prose_ids)
             if explicit:
                 ids.add(explicit)
-            # With no ID in the action clause, a bare pair/timeframe is
-            # ambiguous; however a single ID elsewhere can supply the target.
-            if not ids:
-                ids.update(_mentioned_genome_ids(text, self.genome_ids))
             if len(ids) != 1 or not ids <= self.waiting_ids or ids & self.active_ids:
                 return True
         return False

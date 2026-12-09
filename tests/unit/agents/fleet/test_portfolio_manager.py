@@ -859,6 +859,11 @@ class TestGenomeIdInBriefEmail:
         [
             (_GENOME_A, "Give the winner its own practice account", "Ready now."),
             (_GENOME_B, "Deploy the champion", f"Approve {_GENOME_A} first."),
+            (
+                _GENOME_B,
+                "Deploy the champion to paper",
+                f"{_GENOME_A} has the strongest validation results.",
+            ),
             ("", "Deploy AUD_USD M30 champion to paper", "Ready now."),
             (
                 _GENOME_A,
