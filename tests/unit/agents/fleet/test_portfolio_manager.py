@@ -729,6 +729,24 @@ def _send_brief_and_capture_email(brief, state=None) -> dict:
     return send.call_args.kwargs
 
 
+def _state_with_a_trading_and_b_waiting() -> dict:
+    state = _afx38_state()
+    state["paper_runs"]["active"] = [
+        {
+            "run_id": "paper-run",
+            "genome_id": _GENOME_A,
+            "pair": "AUD_USD",
+            "granularity": "M30",
+            "started_at": "2026-10-25T10:00:00Z",
+            "closed_trades_count": 2,
+            "pnl": 72.80,
+        }
+    ]
+    state["validated_genomes"][0]["deployment_status"] = "trading"
+    state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+    return state
+
+
 class TestGenomeIdInBriefEmail:
     """AFX-38 done-when: a "deploy X" recommendation renders the
     genome_id plus a direct link to its approval row in the email."""
@@ -820,20 +838,7 @@ class TestGenomeIdInBriefEmail:
     ):
         from agentfx.agents.fleet.portfolio_manager import PMRecommendation
 
-        state = _afx38_state()
-        state["paper_runs"]["active"] = [
-            {
-                "run_id": "paper-run",
-                "genome_id": _GENOME_A,
-                "pair": "AUD_USD",
-                "granularity": "M30",
-                "started_at": "2026-10-25T10:00:00Z",
-                "closed_trades_count": 2,
-                "pnl": 72.80,
-            }
-        ]
-        state["validated_genomes"][0]["deployment_status"] = "trading"
-        state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+        state = _state_with_a_trading_and_b_waiting()
         brief = self._deploy_brief(
             genome_id=genome_id, headline=headline, rationale=rationale
         )
@@ -850,6 +855,35 @@ class TestGenomeIdInBriefEmail:
             assert "2 closed trades" in part
             assert "+72.80" in part
             assert "started 2026-10-25 UTC" in part
+
+    @pytest.mark.parametrize(
+        ("genome_id", "headline", "rationale"),
+        [
+            (_GENOME_A, "Halt the losing run", f"Drawdown on {_GENOME_A}."),
+            (
+                _GENOME_A,
+                "Monitor the active run",
+                f"Evaluate {_GENOME_A} again tomorrow.",
+            ),
+            (_GENOME_B, "Deploy the runner-up", f"Compare with active {_GENOME_A}."),
+            (
+                "",
+                f"Approve {_GENOME_B} instead of redeploy {_GENOME_A}",
+                "The second candidate is ready.",
+            ),
+        ],
+    )
+    def test_preserves_valid_advice_when_active_genome_is_named(
+        self, genome_id, headline, rationale
+    ):
+        brief = self._deploy_brief(
+            genome_id=genome_id, headline=headline, rationale=rationale
+        )
+        email = _send_brief_and_capture_email(
+            brief, _state_with_a_trading_and_b_waiting()
+        )
+        assert headline in email["body"]
+        assert headline in email["html_body"]
 
     def test_evolution_action_naming_a_genome_gets_approval_link(self):
         """Ticket scope covers `evolution_actions` too: a (skipped)
