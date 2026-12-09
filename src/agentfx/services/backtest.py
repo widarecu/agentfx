@@ -737,6 +737,47 @@ _candle_cache: ContextVar[dict[tuple, pd.DataFrame] | None] = ContextVar(
 )
 
 
+class IncompleteCandleWindow(FileNotFoundError):
+    pass
+
+
+def _check_candle_coverage(
+    timestamps: pd.DatetimeIndex, granularity: str, start: datetime, end: datetime
+) -> None:
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+    from agentfx.api.workers.market_calendar import market_closure_at
+
+    granularity = granularity.upper()
+    seconds = GRANULARITY_SECONDS.get(granularity)
+    if seconds is None or seconds >= 86400:
+        raise IncompleteCandleWindow(f"cannot verify candle coverage for {granularity}")
+    if timestamps.empty:
+        raise IncompleteCandleWindow("window contains no candles")
+
+    step = pd.Timedelta(seconds=seconds)
+    first, last = timestamps[0], timestamps[-1]
+
+    def check_missing(at: pd.Timestamp) -> None:
+        if not market_closure_at(at)[0]:
+            raise IncompleteCandleWindow(f"missing {granularity} candle at {at}")
+
+    missing = first - step
+    while missing >= start:
+        check_missing(missing)
+        missing -= step
+    missing = last + step
+    while missing <= end:
+        check_missing(missing)
+        missing += step
+
+    gaps = timestamps[1:] - timestamps[:-1] > step
+    for before, after in zip(timestamps[:-1][gaps], timestamps[1:][gaps], strict=True):
+        missing = before + step
+        while missing < after:
+            check_missing(missing)
+            missing += step
+
+
 @contextmanager
 def reuse_candles() -> Iterator[None]:
     """Within this block, ``run_backtest_from_db`` loads each candle
@@ -767,6 +808,7 @@ def run_backtest_from_db(
     position_size: int = 10000,
     leverage: int = DEFAULT_LEVERAGE,
     require_full_window: bool = False,
+    require_complete_coverage: bool = False,
 ) -> dict[str, Any]:
     """Run backtest using candle data from PostgreSQL database.
 
@@ -788,6 +830,7 @@ def run_backtest_from_db(
         capture_signals: If True, capture trade signals for visualization
         account_balance: Starting account balance in dollars
         position_size: Position size in units (10000 = 0.1 lot)
+        require_complete_coverage: Refuse partial intraday candle windows.
 
     Returns:
         dict with backtest results including:
@@ -820,7 +863,15 @@ def run_backtest_from_db(
 
     # Load data from database (once per window inside `reuse_candles`)
     cache = _candle_cache.get()
-    cache_key = (instrument, granularity, start, end, require_full_window)
+    require_full_window |= require_complete_coverage
+    cache_key = (
+        instrument,
+        granularity,
+        start,
+        end,
+        require_full_window,
+        require_complete_coverage,
+    )
     if cache is not None and cache_key in cache:
         df = cache[cache_key]
     else:
@@ -831,6 +882,12 @@ def run_backtest_from_db(
             end=end,
             **({"require_full_window": True} if require_full_window else {}),
         )
+        if require_complete_coverage:
+            if start is None or end is None:
+                raise ValueError(
+                    "complete candle coverage requires explicit window bounds"
+                )
+            _check_candle_coverage(df.index, granularity, start, end)
         if cache is not None:
             cache[cache_key] = df
 

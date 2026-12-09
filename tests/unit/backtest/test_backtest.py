@@ -20,6 +20,33 @@ from agentfx.services import backtest as bt_module
 from agentfx.services.backtest import run_backtest
 
 
+@pytest.mark.parametrize("missing_index", [0, 2, 4])
+def test_complete_coverage_rejects_missing_open_market_candles(
+    monkeypatch, missing_index
+):
+    start = datetime(2025, 6, 16, tzinfo=UTC)
+    prices = _make_sample_df(start, minutes=5).set_index("time")
+    monkeypatch.setattr(
+        bt_module,
+        "load_price_df_from_db",
+        lambda **_: prices.drop(prices.index[missing_index]),
+    )
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M1 candle"):
+        bt_module.run_backtest_from_db(
+            "EUR_USD",
+            start=start,
+            end=start + timedelta(minutes=4),
+            spread_pips=0.5,
+            require_complete_coverage=True,
+        )
+
+
+def test_complete_coverage_accepts_weekend_closure():
+    start = datetime(2025, 6, 13, 20, tzinfo=UTC)
+    end = datetime(2025, 6, 15, 21, tzinfo=UTC)
+    bt_module._check_candle_coverage(pd.DatetimeIndex([start, end]), "H1", start, end)
+
+
 def _write_csv_partition(
     root: str, pair: str, granularity: str, df: pd.DataFrame
 ) -> None:

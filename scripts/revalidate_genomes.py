@@ -36,7 +36,11 @@ from agentfx.api.services.evolution import (
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.position_sizing import MAX_LEVERAGE
 from agentfx.core.validation import WalkForwardFold, oos_window
-from agentfx.services.backtest import reuse_candles, run_backtest_from_db
+from agentfx.services.backtest import (
+    IncompleteCandleWindow,
+    reuse_candles,
+    run_backtest_from_db,
+)
 
 
 class ReplayUnavailable(ValueError):
@@ -162,9 +166,11 @@ def _replay(
     def backtest(**kwargs):
         nonlocal missing
         try:
-            return run_backtest_from_db(**{**kwargs, "require_full_window": True})
-        except FileNotFoundError:
+            return run_backtest_from_db(**{**kwargs, "require_complete_coverage": True})
+        except FileNotFoundError as exc:
             missing = f"missing candles for {kwargs['start']} to {kwargs['end']}"
+            if isinstance(exc, IncompleteCandleWindow):
+                missing += f" ({exc})"
             raise ReplayUnavailable(missing) from None
 
     validator = ValidatorAgent(backtest_fn=backtest)

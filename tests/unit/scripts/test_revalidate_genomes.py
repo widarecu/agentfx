@@ -49,7 +49,7 @@ def setup(monkeypatch):
         assert kwargs["leverage"] == 30
         assert kwargs["spread_pips"] == 1.25
         assert kwargs["account_balance"] == 9_000
-        assert kwargs["require_full_window"] is True
+        assert kwargs["require_complete_coverage"] is True
         start, end = kwargs["start"], kwargs["end"]
         if end == OOS_END - timedelta(microseconds=1):
             balance = 9_000
