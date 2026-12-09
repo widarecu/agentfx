@@ -89,3 +89,18 @@ def test_walk_exit_counts_the_bar_on_which_the_rule_is_evaluated(exit_reason):
         walk_exit=True,
     )
     assert result.follows_configuration is True
+
+
+@pytest.mark.parametrize("logged", [True, False])
+def test_wick_fill_past_the_trigger_requires_a_logged_strategy_stop(logged):
+    result = attribute_stop(
+        exit_reason="stop",
+        configured_stop_pips=9,
+        min_hold_bars=0,
+        stop_mode="wick",
+        bars_held=0,
+        exit_distance_pips=42,
+        strategy_stop_replaced=logged,
+    )
+    assert result.follows_configuration is logged
+    assert "42 pips against entry" in result.explanation

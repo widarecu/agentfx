@@ -85,6 +85,8 @@ def attribute_stop(
             return StopAttribution(
                 "strategy", "The runner recorded a strategy stop.", True
             )
+        if stop_mode == "wick" and strategy_stop_replaced and applied == "strategy":
+            return StopAttribution(applied, attribution.explanation, True)
         if (
             configured_stop_pips is None
             or not isfinite(configured_stop_pips)
