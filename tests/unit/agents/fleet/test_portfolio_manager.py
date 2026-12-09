@@ -292,7 +292,7 @@ class TestMarkdownRendering:
                 "status_counts_last_7_days": {"ERROR": 2},
             },
             "evolution_runs_last_7_days": {"completed": 0, "failed": 0},
-            "top_validated_genomes_last_30_days": [],
+            "validated_genomes": [],
         }
         md = _render_markdown(brief, date(2026, 10, 6), state)
         assert "ERROR=2" in md
@@ -319,7 +319,7 @@ class TestMarkdownRendering:
                 "status_counts_last_7_days": {},
             },
             "evolution_runs_last_7_days": {"completed": 0, "failed": 0},
-            "top_validated_genomes_last_30_days": [],
+            "validated_genomes": [],
         }
         md = _render_markdown(brief, date(2026, 10, 6), state)
         # No-activity case renders explanation rather than empty line.
@@ -467,7 +467,7 @@ class TestEvolutionFiller:
             patch.object(
                 portfolio_manager,
                 "_execute_evolution_actions",
-                return_value=[{"outcome": "scheduled"}],
+                return_value=[{"accepted": True}, {"accepted": False}],
             ),
             patch("agentfx.agents.fleet.portfolio_manager.record_decision"),
         ):
@@ -653,7 +653,7 @@ _PORTAL = "https://agentfx-liart.vercel.app"
 
 
 def _aud_usd_m30(gid: str, fitness: float) -> dict:
-    """A `top_validated_genomes_last_30_days` entry as the snapshot emits it."""
+    """A `validated_genomes` entry as the snapshot emits it."""
     return {"id": gid, "fitness": fitness, "pair": "AUD_USD", "granularity": "M30"}
 
 
@@ -668,7 +668,7 @@ def _afx38_state() -> dict:
             "needs_attention_count": 0,
         },
         "evolution_runs_last_7_days": {"completed": 4, "failed": 0},
-        "top_validated_genomes_last_30_days": [
+        "validated_genomes": [
             _aud_usd_m30(_GENOME_A, 1.264),
             _aud_usd_m30(_GENOME_B, 1.201),
             _aud_usd_m30(_GENOME_C, 1.150),
@@ -680,7 +680,7 @@ def _afx38_state() -> dict:
                 {
                     "pair": "AUD_USD",
                     "granularity": "M30",
-                    "days_since_last_completed_evo": 0,
+                    "days_since_last_completed_evolution": 0,
                     "current_best_fitness": 1.264,
                     "current_best_genome_id": _GENOME_A,
                 }
@@ -807,6 +807,50 @@ class TestGenomeIdInBriefEmail:
         assert "/paper/approvals/" not in email["html_body"]
         assert "/paper/approvals/" not in email["body"]
 
+    @pytest.mark.parametrize(
+        ("genome_id", "headline", "rationale"),
+        [
+            (_GENOME_A, "Give the winner its own practice account", "Ready now."),
+            (_GENOME_B, "Deploy the champion", f"Approve {_GENOME_A} first."),
+            ("", "Deploy AUD_USD M30 champion to paper", "Ready now."),
+        ],
+    )
+    def test_already_deployed_genome_cannot_be_recommended_in_email(
+        self, genome_id, headline, rationale
+    ):
+        from agentfx.agents.fleet.portfolio_manager import PMRecommendation
+
+        state = _afx38_state()
+        state["paper_runs"]["active"] = [
+            {
+                "run_id": "paper-run",
+                "genome_id": _GENOME_A,
+                "pair": "AUD_USD",
+                "granularity": "M30",
+                "started_at": "2026-10-25T10:00:00Z",
+                "closed_trades_count": 2,
+                "pnl": 72.80,
+            }
+        ]
+        state["validated_genomes"][0]["deployment_status"] = "trading"
+        state["validated_genomes"][1]["deployment_status"] = "waiting_for_approval"
+        brief = self._deploy_brief(
+            genome_id=genome_id, headline=headline, rationale=rationale
+        )
+        brief.recommendations.append(
+            PMRecommendation(headline="Approve the runner-up", genome_id=_GENOME_B)
+        )
+        email = _send_brief_and_capture_email(brief, state)
+
+        for part in (email["body"], email["html_body"]):
+            assert headline not in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+            assert "Approve the runner-up" in part
+            assert f"/paper/approvals/{_GENOME_B}" in part
+            assert "2 closed trades" in part
+            assert "+72.80" in part
+            assert "started 2026-10-25 UTC" in part
+
     def test_evolution_action_naming_a_genome_gets_approval_link(self):
         """Ticket scope covers `evolution_actions` too: a (skipped)
         action whose rationale says to deploy a specific genome must
@@ -850,7 +894,7 @@ class TestGenomeIdResolution:
             {
                 "pair": "EUR_USD",
                 "granularity": "H1",
-                "days_since_last_completed_evo": 3,
+                "days_since_last_completed_evolution": 3,
                 "current_best_fitness": 0.91,
                 "current_best_genome_id": champion_only,
             }
@@ -878,9 +922,7 @@ class TestGenomeIdResolution:
     def test_explicit_id_listed_first_and_not_duplicated(self):
         from agentfx.agents.fleet.portfolio_manager import _genome_refs
 
-        index = {
-            g["id"]: g for g in _afx38_state()["top_validated_genomes_last_30_days"]
-        }
+        index = {g["id"]: g for g in _afx38_state()["validated_genomes"]}
         refs = _genome_refs(
             explicit_id=_GENOME_A,
             texts=[f"prefer {_GENOME_A} over {_GENOME_B}"],
@@ -908,7 +950,7 @@ class TestPromptAndSchemaNameGenomes:
 
         assert "genome_id" in _SYSTEM_PROMPT
         assert "current_best_genome_id" in _SYSTEM_PROMPT
-        assert "top_validated_genomes_last_30_days" in _SYSTEM_PROMPT
+        assert "validated_genomes" in _SYSTEM_PROMPT
         assert "verbatim" in _SYSTEM_PROMPT
 
 
@@ -985,7 +1027,7 @@ class TestSnapshotNamesGenomes:
 
         state = _snapshot_platform_state(db)
 
-        top = state["top_validated_genomes_last_30_days"]
+        top = state["validated_genomes"]
         assert [g["id"] for g in top] == [_GENOME_A, _GENOME_B]
         assert [g["fitness"] for g in top] == [1.264, 1.201]
         # The fix: pair/granularity come from the parent EvolutionRun.
@@ -993,3 +1035,152 @@ class TestSnapshotNamesGenomes:
         (coverage,) = state["evolution_scheduling_context"]["per_pair_coverage"]
         assert coverage["current_best_fitness"] == 1.264
         assert coverage["current_best_genome_id"] == _GENOME_A
+
+    def test_snapshot_includes_old_deployment_and_classifies_genomes(
+        self, db, monkeypatch
+    ):
+        from datetime import timedelta
+
+        from agentfx.agents.fleet.portfolio_manager import _snapshot_platform_state
+        from agentfx.api import models
+
+        self._seed(db)
+        now = datetime.now(UTC).replace(microsecond=0)
+        start = now - timedelta(days=40)
+        genome = db.get(models.StrategyGenome, _GENOME_A)
+        genome.created_at = start - timedelta(days=1)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.completed_at = now - timedelta(days=4, hours=2)
+        evolution.created_by = 123
+        db.add_all(
+            [
+                models.Run(
+                    id=run_id,
+                    strategy_genome_id=gid,
+                    user_id=123,
+                    pair="AUD_USD",
+                    parameters={"timeframe": "M30"},
+                    environment=environment,
+                    status=status,
+                    started_at=start,
+                    updated_at=start,
+                    pnl=-12.34,
+                )
+                for run_id, gid, environment, status in [
+                    (
+                        "old-paper",
+                        _GENOME_A,
+                        models.RunEnvironment.PAPER,
+                        models.RunStatus.ERROR,
+                    ),
+                    (
+                        "halted",
+                        _GENOME_B,
+                        models.RunEnvironment.PAPER,
+                        models.RunStatus.HALTED_MANUAL,
+                    ),
+                    (
+                        "live",
+                        None,
+                        models.RunEnvironment.LIVE,
+                        models.RunStatus.RUNNING,
+                    ),
+                ]
+            ]
+        )
+        db.add(
+            models.StrategyGenome(
+                id=_GENOME_C,
+                generation_id=genome.generation_id,
+                dsl_json={},
+                parent_ids=[],
+                origin=models.GenomeOrigin.SEED,
+                fitness=0.5,
+                validator_passed=True,
+                validation_failures=[],
+            )
+        )
+        db.add_all(
+            [
+                models.Trade(
+                    id=trade_id,
+                    run_id="old-paper",
+                    entry_timestamp=start,
+                    exit_timestamp=exit_at,
+                    entry_price=1,
+                    side="buy",
+                    quantity=1,
+                )
+                for trade_id, exit_at in [("closed", now), ("open", None)]
+            ]
+        )
+        db.commit()
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_INSTRUMENTS", "AUD_USD"
+        )
+        monkeypatch.setattr(
+            "agentfx.agents.fleet.pm_scheduler.settings.CANDLE_GRANULARITIES", "M30"
+        )
+
+        state = _snapshot_platform_state(db)
+
+        assert state["paper_runs"]["effective_active"] == 1
+        assert state["paper_runs"]["needs_attention_count"] == 1
+        assert state["paper_runs"]["active"] == [
+            {
+                "run_id": "old-paper",
+                "genome_id": _GENOME_A,
+                "pair": "AUD_USD",
+                "granularity": "M30",
+                "status": "ERROR",
+                "started_at": start.isoformat().replace("+00:00", "Z"),
+                "closed_trades_count": 1,
+                "pnl": -12.34,
+            }
+        ]
+        assert {
+            g["id"]: g["deployment_status"] for g in state["validated_genomes"]
+        } == {
+            _GENOME_A: "trading",
+            _GENOME_B: "neither",
+            _GENOME_C: "waiting_for_approval",
+        }
+        (coverage,) = state["evolution_scheduling_context"]["per_pair_coverage"]
+        assert coverage["days_since_last_completed_evolution"] == 4
+        assert coverage["current_best_genome_id"] == _GENOME_B
+
+    def test_prior_briefs_skip_scheduler_and_filler_decisions(self, db):
+        from datetime import timedelta
+
+        from agentfx.agents.fleet.portfolio_manager import _recent_pm_summaries
+        from agentfx.api.models.agent_decision import AgentDecision
+
+        now = datetime.now(UTC)
+        actions = [
+            ("PM", "morning_brief"),
+            ("PM", "morning_brief"),
+            ("PM", "started_evolution_run"),
+            ("PM", "morning_brief"),
+            ("PM", "morning_brief"),
+            ("PM", "evolution_filler"),
+            ("QA", "morning_brief"),
+            ("PM", "started_evolution_run"),
+        ]
+        for index, (role, action) in enumerate(actions):
+            db.add(
+                AgentDecision(
+                    id=str(index),
+                    agent_role=role,
+                    action=action,
+                    decision_key=f"decision-{index}",
+                    created_at=now + timedelta(hours=index),
+                    outputs_json={"brief": {"headline": f"brief-{index}"}},
+                )
+            )
+        db.commit()
+
+        assert [brief["headline"] for brief in _recent_pm_summaries(db)] == [
+            "brief-4",
+            "brief-3",
+            "brief-1",
+        ]
