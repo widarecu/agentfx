@@ -290,9 +290,9 @@ class TestSchedulingContext:
             ("USD_JPY", "M1"),
             ("USD_JPY", "H1"),
         }
-        # No prior evolution runs → `days_since_last_completed_evo` is None.
+        # No prior evolution runs → completion age is unknown.
         for entry in ctx["per_pair_coverage"]:
-            assert entry["days_since_last_completed_evo"] is None
+            assert entry["days_since_last_completed_evolution"] is None
             assert entry["current_best_fitness"] is None
             assert entry["current_best_genome_id"] is None
 

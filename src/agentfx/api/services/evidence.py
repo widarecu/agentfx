@@ -89,6 +89,10 @@ class RunSummary(EvidenceItem):
     pnl: float | None
 
 
+class PaperDeployment(RunSummary):
+    genome_id: str | None
+
+
 class DeployedStrategy(EvidenceItem):
     genome_id: str | None
     genome_created_at: datetime | None
@@ -288,6 +292,30 @@ def _counts():
 
 def _runs():
     return select(Run, *_counts()).where(Run.environment == RunEnvironment.PAPER)
+
+
+def active_paper_deployments(db: Session) -> list[PaperDeployment]:
+    """Currently deployed runs, including paused or restarting deployments."""
+    active = (
+        _runs()
+        .where(
+            Run.status.not_in(
+                (
+                    RunStatus.COMPLETED,
+                    RunStatus.HALTED_MANUAL,
+                    RunStatus.AWAITING_APPROVAL,
+                )
+            )
+        )
+        .order_by(Run.created_at.desc(), Run.id)
+    )
+    return [
+        PaperDeployment(
+            **_summary(run, total, closed).model_dump(),
+            genome_id=run.strategy_genome_id,
+        )
+        for run, total, closed in db.execute(active)
+    ]
 
 
 def _paper_run(db: Session, run_id: str) -> Run | None:

@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -49,12 +50,22 @@ from agentfx.agents.fleet.pm_scheduler import (
 )
 from agentfx.api.core.config import settings
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
+from agentfx.api.models.evolution import (
+    EvolutionRun,
+    EvolutionRunStatus,
+    Generation,
+    StrategyGenome,
+)
+from agentfx.api.models.run import Run, RunEnvironment, RunStatus
+from agentfx.api.services.evidence import active_paper_deployments
+from agentfx.api.services.paper import list_approval_queue_for_user
 
 logger = logging.getLogger(__name__)
 
 # Target UTC hour for the daily brief. The orchestrator wakes every
 # hour; this is the gate that says "yes, do it now."
 _BRIEF_TARGET_HOUR_UTC = 9
+_MORNING_BRIEF_ACTION = "morning_brief"
 
 
 def _brief_key_for(today: date) -> str:
@@ -108,7 +119,7 @@ class PMRecommendation(BaseModel):
             "AFX-38: when this recommendation is about one specific genome "
             "(deploy / approve it to paper, kill it), that genome's FULL id "
             "copied verbatim from the snapshot "
-            "(`top_validated_genomes_last_30_days[].id` or "
+            "(`validated_genomes[].id` or "
             "`evolution_scheduling_context.per_pair_coverage[]"
             ".current_best_genome_id`). Empty string otherwise. Never "
             "invent or shorten an id."
@@ -223,13 +234,6 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
 
     Returns a plain dict so it serialises cleanly into prompt JSON.
     """
-    from agentfx.api.models.evolution import (
-        EvolutionRun,
-        EvolutionRunStatus,
-        Generation,
-        StrategyGenome,
-    )
-    from agentfx.api.models.run import Run, RunEnvironment
     from sqlalchemy import func as sa_func
 
     now = datetime.now(UTC)
@@ -254,17 +258,9 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
         (s.value if hasattr(s, "value") else str(s)): int(n)
         for s, n in status_counts_rows
     }
-    paper_running = status_counts.get("RUNNING", 0)
-    # Effective "needs-attention" set: paper runs touched this week
-    # that are not COMPLETED or user-killed. Captures stuck ERROR +
-    # auto-restarting runs that look dead to a narrow `== RUNNING`
-    # check but are really the current frontier of experimentation.
-    _attention_statuses = {
-        s for s in status_counts if s not in {"RUNNING", "COMPLETED", "HALTED_MANUAL"}
-    }
-    paper_effective_active = paper_running + sum(
-        status_counts.get(s, 0) for s in _attention_statuses
-    )
+    active_runs = active_paper_deployments(db)
+    paper_running = sum(run.status == RunStatus.RUNNING for run in active_runs)
+    paper_effective_active = len(active_runs)
     paper_recently_halted = sum(
         status_counts.get(s, 0) for s in {"HALTED_MANUAL", "COMPLETED"}
     )
@@ -281,36 +277,8 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
         .count()
     )
 
-    # StrategyGenome has no instrument/granularity columns — they live
-    # on the parent EvolutionRun (join through Generation, same as
-    # `pm_scheduler.build_scheduling_context`). Reading them off the
-    # genome row always yielded None, so PM saw ids with no pair and
-    # couldn't name the genome behind "AUD_USD/M30 fitness 1.264"
-    # (AFX-38).
-    top_genomes_last_30d = (
-        db.query(
-            StrategyGenome.id,
-            StrategyGenome.fitness,
-            EvolutionRun.instrument,
-            EvolutionRun.granularity,
-        )
-        .join(Generation, Generation.id == StrategyGenome.generation_id)
-        .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
-        .filter(StrategyGenome.validator_passed.is_(True))
-        .filter(StrategyGenome.created_at >= month_ago)
-        .order_by(StrategyGenome.fitness.desc())
-        .limit(5)
-        .all()
-    )
-    top_genomes_payload = [
-        {
-            "id": g.id,
-            "fitness": float(g.fitness) if g.fitness is not None else None,
-            "pair": g.instrument,
-            "granularity": g.granularity,
-        }
-        for g in top_genomes_last_30d
-    ]
+    trading_ids = {run.genome_id for run in active_runs if run.genome_id}
+    genomes = _validated_genomes(db, month_ago=month_ago, trading_ids=trading_ids)
 
     scheduling_context = build_scheduling_context(db)
 
@@ -321,21 +289,89 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
             "effective_active": paper_effective_active,
             "halted_in_last_7_days": paper_recently_halted,
             "status_counts_last_7_days": status_counts,
-            # Diagnostic hint for the LLM: if effective_active >
-            # running, there are paper runs the user deployed that
-            # aren't currently in RUNNING state. Likely stuck /
-            # auto-restarting; surface as a concern.
             "needs_attention_count": paper_effective_active - paper_running,
+            "active": [
+                run.model_dump(
+                    mode="json",
+                    include={
+                        "run_id",
+                        "genome_id",
+                        "pair",
+                        "granularity",
+                        "started_at",
+                        "closed_trades_count",
+                        "pnl",
+                        "status",
+                    },
+                )
+                for run in active_runs
+            ],
         },
         "evolution_runs_last_7_days": {
             "completed": evo_last_7d_completed,
             "failed": evo_last_7d_failed,
         },
-        "top_validated_genomes_last_30_days": top_genomes_payload,
-        # v0.8.1 Phase C.1 — context PM uses to decide WHEN /
-        # WHICH / WHY to schedule a new evolution run.
+        "validated_genomes": genomes,
         "evolution_scheduling_context": scheduling_context,
     }
+
+
+def _validated_genomes(
+    db: Session, *, month_ago: datetime, trading_ids: set[str]
+) -> list[dict[str, Any]]:
+    validated = (
+        db.query(
+            StrategyGenome.id,
+            StrategyGenome.fitness,
+            EvolutionRun.instrument,
+            EvolutionRun.granularity,
+            EvolutionRun.created_by,
+        )
+        .join(Generation, Generation.id == StrategyGenome.generation_id)
+        .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
+        .filter(StrategyGenome.validator_passed.is_(True))
+    )
+    recent = (
+        validated.filter(StrategyGenome.created_at >= month_ago)
+        .order_by(StrategyGenome.fitness.desc().nulls_last(), StrategyGenome.id)
+        .limit(5)
+        .all()
+    )
+    missing_trading_ids = trading_ids.difference(g.id for g in recent)
+    older_or_lower_ranked = (
+        validated.filter(StrategyGenome.id.in_(missing_trading_ids))
+        .order_by(StrategyGenome.id)
+        .all()
+        if missing_trading_ids
+        else []
+    )
+    genomes = [*recent, *older_or_lower_ranked]
+    owners = {
+        g.created_by
+        for g in genomes
+        if g.created_by is not None and g.id not in trading_ids
+    }
+    waiting_ids = {
+        item.id
+        for owner in owners
+        for item in list_approval_queue_for_user(db, owner).items
+    }
+    return [
+        {
+            "id": g.id,
+            "fitness": float(g.fitness) if g.fitness is not None else None,
+            "pair": g.instrument,
+            "granularity": g.granularity,
+            "deployment_status": (
+                "trading"
+                if g.id in trading_ids
+                else "waiting_for_approval"
+                if g.id in waiting_ids
+                else "neither"
+            ),
+        }
+        for g in genomes
+    ]
 
 
 def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
@@ -348,7 +384,7 @@ def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
     rows = (
         db.query(AgentDecision)
         .filter(AgentDecision.agent_role == AgentRole.PM.value)
-        .filter(AgentDecision.action != _FILLER_LLM_FAILURE_ACTION)
+        .filter(AgentDecision.action == _MORNING_BRIEF_ACTION)
         .order_by(AgentDecision.created_at.desc())
         .limit(limit)
         .all()
@@ -401,6 +437,17 @@ How to read the paper-run snapshot:
 - `paper_runs.status_counts_last_7_days` — the full breakdown
   by RunStatus enum value. Useful to diagnose "where did they
   all go?" when `running` is low.
+- `paper_runs.active` — every current paper deployment, not limited to
+  the last week. Each row gives the genome, pair, timeframe, status, start
+  date (UTC), closed trade count and recorded P&L (null means unknown).
+  The email adds these results from data; use your summary for interpretation.
+- `validated_genomes` — the five highest-fitness validated genomes of the
+  last 30 days plus every validated genome with an active paper run,
+  whatever its age or rank. `deployment_status` is `trading` (has an active
+  deployment, even if not currently RUNNING), `waiting_for_approval` (on its
+  owner's approval queue), or `neither`. Use the recorded deployment and
+  approval status to judge whether a deployment recommendation is actionable,
+  rather than inferring eligibility from the validation verdict or run status.
 
 Your output must be a PMBrief with these fields:
 - headline (one sentence)
@@ -413,7 +460,7 @@ Your output must be a PMBrief with these fields:
 Naming genomes — Wilson acts on the brief from his phone, so every
 genome you point at must be identifiable without a laptop:
 - The genome ids you may cite are in the snapshot:
-  `top_validated_genomes_last_30_days[].id` (with pair, granularity,
+  `validated_genomes[].id` (with pair, granularity,
   fitness) and `evolution_scheduling_context.per_pair_coverage[]
   .current_best_genome_id` (that pair/granularity's champion).
 - A recommendation to deploy / approve a specific genome to paper (or
@@ -450,7 +497,8 @@ Use the `evolution_actions` field to request evolution runs:
   Granularity MUST be in `allowed_granularities`. Scheduler drops
   anything else.
 - Rationale MUST tie to a specific fact in the snapshot:
-  * "pair X champion stale (N days since last completed run)"
+  * "N days since the last completed evolution run on pair X/timeframe Y"
+    (`days_since_last_completed_evolution`; this is not the champion's age)
   * "prior PM run on pair X graded 'bad' — try different timeframe"
   * NOT: "try something new", "exploration", "variety"
 - expected_profit_impact MUST be a concrete, falsifiable hypothesis
@@ -549,7 +597,7 @@ def _snapshot_genome_index(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
     surprise costs the genome lines, not the brief email."""
     index: dict[str, dict[str, Any]] = {}
     try:
-        for g in state.get("top_validated_genomes_last_30_days") or []:
+        for g in state.get("validated_genomes") or []:
             if g.get("id"):
                 index[g["id"]] = {
                     "pair": g.get("pair"),
@@ -565,9 +613,26 @@ def _snapshot_genome_index(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
                     "granularity": row.get("granularity"),
                     "fitness": row.get("current_best_fitness"),
                 }
+        for run in state["paper_runs"].get("active", []):
+            gid = run.get("genome_id")
+            if gid and gid not in index:
+                index[gid] = {
+                    "pair": run.get("pair"),
+                    "granularity": run.get("granularity"),
+                    "fitness": None,
+                }
     except Exception:  # noqa: BLE001 — rendering aid only
         logger.exception("pm_agent: genome index build failed")
     return index
+
+
+def _mentioned_genome_ids(text: str, genome_ids: Iterable[str]) -> list[str]:
+    hits = []
+    for gid in genome_ids:
+        match = re.search(rf"(?<![A-Za-z0-9_]){re.escape(gid)}(?![A-Za-z0-9_])", text)
+        if match:
+            hits.append((match.start(), gid))
+    return [gid for _, gid in sorted(hits)]
 
 
 def _genome_refs(
@@ -598,12 +663,9 @@ def _genome_refs(
         if explicit:
             ordered.append(explicit)
         blob = "\n".join(t for t in texts if t)
-        hits: list[tuple[int, str]] = []
-        for gid in index:
-            m = re.search(rf"(?<![A-Za-z0-9_]){re.escape(gid)}(?![A-Za-z0-9_])", blob)
-            if m:
-                hits.append((m.start(), gid))
-        ordered.extend(gid for _, gid in sorted(hits) if gid not in ordered)
+        ordered.extend(
+            gid for gid in _mentioned_genome_ids(blob, index) if gid != explicit
+        )
 
         refs: list[dict[str, Any]] = []
         for gid in ordered:
@@ -630,6 +692,83 @@ def _recommendation_genome_refs(
     return _genome_refs(
         explicit_id=rec.genome_id, texts=[rec.headline, rec.rationale], index=index
     )
+
+
+_DEPLOYMENT_LANGUAGE = re.compile(
+    r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ]test|forward[- ]test)\b"
+    r"|\b(?:start|put|move|send|take|promote|run)\b[^.!?]*\bpaper\b",
+    re.IGNORECASE,
+)
+
+
+def _guard_paper_recommendations(
+    brief: PMBrief, state: dict[str, Any], today: date
+) -> PMBrief:
+    active = state["paper_runs"].get("active", [])
+    if not active:
+        return brief
+
+    active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
+    waiting_ids = {
+        g["id"]
+        for g in state["validated_genomes"]
+        if g.get("deployment_status") == "waiting_for_approval"
+    }
+    genome_ids = set(_snapshot_genome_index(state)) | active_ids
+
+    def blocked(
+        text: str, explicit_id: str = "", *, recommendation: bool = False
+    ) -> bool:
+        ids = set(_mentioned_genome_ids(text, genome_ids))
+        if explicit_id.strip():
+            ids.add(explicit_id.strip())
+        # Do not trust a recommendation's phrasing or only its structured ID:
+        # the active genome can appear in either field or only in the prose.
+        deploying = bool(_DEPLOYMENT_LANGUAGE.search(text))
+        if ids & active_ids and (recommendation or deploying):
+            return True
+        # Pair/timeframe descriptions cannot distinguish two genomes. Only
+        # let a deployment suggestion through if it identifies one queue row.
+        return deploying and not (len(ids) == 1 and ids <= waiting_ids)
+
+    return brief.model_copy(
+        update={
+            "headline": (
+                f"Fleet health check — {today.isoformat()}"
+                if blocked(brief.headline)
+                else brief.headline
+            ),
+            "summary": "" if blocked(brief.summary) else brief.summary,
+            "recommendations": [
+                rec
+                for rec in brief.recommendations
+                if not blocked(
+                    f"{rec.headline}\n{rec.rationale}",
+                    rec.genome_id,
+                    recommendation=True,
+                )
+            ],
+            "concerns": [c for c in brief.concerns if not blocked(c.description)],
+        }
+    )
+
+
+def _paper_results_summary(state: dict[str, Any]) -> str:
+    results = []
+    for run in state["paper_runs"].get("active", []):
+        started = run["started_at"]
+        date_label = f"started {started[:10]} UTC" if started else "start date unknown"
+        closed = run["closed_trades_count"]
+        pnl = run["pnl"]
+        result = "P&L unavailable" if pnl is None else f"P&L {pnl:+,.2f}"
+        pair = run["pair"] or "unknown pair"
+        timeframe = run["granularity"] or "unknown timeframe"
+        genome = run["genome_id"] or run["run_id"]
+        results.append(
+            f"{pair} {timeframe} ({genome}, {date_label}): "
+            f"{closed} closed trade{'s' if closed != 1 else ''}, {result}"
+        )
+    return f"Active paper results: {'; '.join(results)}." if results else ""
 
 
 def _genome_ref_markdown_lines(ref: dict[str, Any]) -> list[str]:
@@ -699,14 +838,15 @@ def _render_markdown(brief: PMBrief, today: date, state: dict[str, Any]) -> str:
         f"{state['evolution_runs_last_7_days']['completed']} completed, "
         f"{state['evolution_runs_last_7_days']['failed']} failed"
     )
-    if state["top_validated_genomes_last_30_days"]:
-        lines.append("- Top validated genomes (last 30 days by fitness):")
-        for g in state["top_validated_genomes_last_30_days"]:
+    if state["validated_genomes"]:
+        lines.append("- Validated genomes (recent leaders and active deployments):")
+        for g in state["validated_genomes"]:
             fitness = g.get("fitness")
             fit = f"{fitness:.3f}" if isinstance(fitness, (int, float)) else "—"
             lines.append(
                 f"  - `{g['id']}` fitness={fit} "
-                f"({g.get('pair') or '—'} {g.get('granularity') or ''})"
+                f"({g.get('pair') or '—'} {g.get('granularity') or ''}) "
+                f"— {g.get('deployment_status', 'neither').replace('_', ' ')}"
             )
     lines.append("")
     lines.append(
@@ -751,6 +891,12 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         output_tokens = llm.output_tokens
         cache_read = llm.cache_read_tokens
 
+    brief = _guard_paper_recommendations(brief, state, today)
+    results_summary = _paper_results_summary(state)
+    if results_summary:
+        brief = brief.model_copy(
+            update={"summary": " ".join(filter(None, (brief.summary, results_summary)))}
+        )
     body_md = _render_markdown(brief, today, state)
 
     # 1. Scoreboard (overwrites — latest brief is the one that matters).
@@ -760,7 +906,7 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     #    can grade specific recommendations later.
     rec = DecisionRecord(
         agent_role=AgentRole.PM,
-        action="morning_brief",
+        action=_MORNING_BRIEF_ACTION,
         decision_key=_brief_key_for(today),
         inputs={"snapshot": state, "prior_briefs_count": len(prior)},
         outputs={"brief": brief.model_dump()},
@@ -1104,7 +1250,7 @@ def run_evolution_filler(*, db: Session, now: datetime | None = None) -> int:
     results = _execute_evolution_actions(
         db=db, brief=brief, pm_decision_key=decision_key
     )
-    fired = sum(1 for r in results if r.get("outcome") == "scheduled")
+    fired = sum(1 for r in results if r.get("accepted"))
     if fired:
         logger.info(
             "pm_agent[filler]: fired %d evolution(s) (remaining today: %d)",
