@@ -1353,6 +1353,65 @@ class TestSnapshotNamesGenomes:
         assert coverage["days_since_last_completed_evolution"] == 4
         assert coverage["current_best_genome_id"] == _GENOME_B
 
+    def test_search_decision_names_a_manually_stopped_strategy(self, db):
+        from agentfx.agents.fleet.pm_brief import build_morning_email
+        from agentfx.agents.fleet.portfolio_manager import (
+            PMRecommendation,
+            _approval_queue,
+            _snapshot_genome_index,
+            _snapshot_platform_state,
+        )
+        from agentfx.api import models
+        from agentfx.notifications.email import render_pm_brief_html
+
+        self._seed(db)
+        evolution = db.get(models.EvolutionRun, "evorun_20261027_ab12cd34")
+        evolution.created_by = 123
+        genome = db.get(models.StrategyGenome, _GENOME_A)
+        genome.dsl_json = {"name": "Range Rebound"}
+        db.add(
+            models.Run(
+                id="stopped-paper",
+                strategy_genome_id=_GENOME_A,
+                user_id=123,
+                pair="AUD_USD",
+                parameters={"name": "Range Rebound", "granularity": "M30"},
+                environment=models.RunEnvironment.PAPER,
+                status=models.RunStatus.HALTED_MANUAL,
+            )
+        )
+        db.commit()
+        queues = {}
+        state = _snapshot_platform_state(db, approval_queues=queues)
+        queue = _approval_queue(db, 123, queues)
+        assert _GENOME_A not in queue
+        assert state["paper_runs"]["active"] == []
+        now = datetime.now(UTC)
+        brief = build_morning_email(
+            db,
+            today=now.date(),
+            state=state,
+            recommendations=[
+                PMRecommendation(
+                    priority="now",
+                    genome_id=_GENOME_A,
+                    headline="Use this strategy to start a fresh search",
+                    destination="search",
+                )
+            ],
+            genome_facts=_snapshot_genome_index(state),
+            owner_id=123,
+            queue=queue,
+            previous_brief_at=None,
+            actions_through=now,
+        )
+        body = brief.markdown()
+        for part in (body, render_pm_brief_html(brief, plaintext_body=body)):
+            assert "AUD/USD 30-minute — Range Rebound" in part
+            assert "Use this strategy to start a fresh search" in part
+            assert _GENOME_A not in part
+        assert brief.decisions[0].url.endswith("/evolution")
+
     def test_brief_without_decisions_or_paper_trading(self, db):
         from agentfx.agents.fleet.pm_brief import build_morning_email
         from agentfx.agents.fleet.portfolio_manager import _snapshot_platform_state

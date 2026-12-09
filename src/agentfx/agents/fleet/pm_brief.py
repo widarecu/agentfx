@@ -102,11 +102,27 @@ def _strategy_label(pair: str | None, timeframe: str | None, name: str) -> str:
 
 
 def _decision_lines(
+    db: Session,
     recommendations: list[PMRecommendation],
     genome_facts: dict[str, dict[str, Any]],
     queue: dict[str, StrategyGenome],
     active_runs: dict[str, Run],
 ) -> tuple[BriefLine, ...]:
+    search_ids = {
+        rec.genome_id.strip()
+        for rec in recommendations
+        if rec.destination == "search" and rec.priority in {"now", "this_week"}
+    }
+    missing = (search_ids & genome_facts.keys()) - queue.keys() - active_runs.keys()
+    search_payloads = (
+        dict(
+            db.query(StrategyGenome.id, StrategyGenome.dsl_json)
+            .filter(StrategyGenome.id.in_(missing))
+            .all()
+        )
+        if missing
+        else {}
+    )
     decisions = []
     for rec in recommendations:
         if rec.priority not in {"now", "this_week"}:
@@ -123,7 +139,9 @@ def _decision_lines(
             if run:
                 payload = run.parameters or {}
             else:
-                payload = (candidate.dsl_json or {}) if candidate else {}
+                payload = (
+                    candidate.dsl_json if candidate else search_payloads.get(gid)
+                ) or {}
             if rec.destination == "search":
                 path, link = _DESTINATIONS["search"]
                 url = portal_url(path)
@@ -281,6 +299,7 @@ def build_morning_email(
         )
 
     decisions = _decision_lines(
+        db,
         recommendations,
         genome_facts,
         queue,
