@@ -80,9 +80,11 @@ def _runner_log(log_id, run_id, action="USER_ORDER_PLACED", **outputs):
     )
 
 
-@pytest.mark.parametrize("imported", [False, True])
+@pytest.mark.parametrize(
+    ("imported", "overridden"), [(False, False), (True, False), (False, True)]
+)
 def test_run_details_show_recorded_checks_separately_from_fold_flags(
-    evidence_db, imported
+    evidence_db, imported, overridden
 ):
     run = _run()
     run.strategy_genome_id = "genome"
@@ -104,7 +106,7 @@ def test_run_details_show_recorded_checks_separately_from_fold_flags(
                 generation_id="generation",
                 origin=GenomeOrigin.SEED,
                 dsl_json={},
-                validator_passed=False,
+                validator_passed=overridden,
                 validation_failures=["A fold lost money"],
                 validation_walk_forward={
                     "validated_at": (cutoff + timedelta(minutes=1)).isoformat(),
@@ -134,11 +136,35 @@ def test_run_details_show_recorded_checks_separately_from_fold_flags(
             ),
         ]
     )
+    if overridden:
+        for index, (previous, effective, reason) in enumerate(
+            [(False, True, "Initial approval"), (True, True, "Approval reaffirmed")]
+        ):
+            evidence_db.add(
+                DecisionLog(
+                    id=f"override-{index}",
+                    run_id="evolution",
+                    generation_id="generation",
+                    agent_type="USER",
+                    action="USER_VALIDATOR_OVERRIDE",
+                    created_at=cutoff + timedelta(minutes=2 + index),
+                    outputs_json={
+                        "genome_id": "genome",
+                        "previous_value": previous,
+                        "new_value": effective,
+                        "reason": reason,
+                    },
+                )
+            )
     evidence_db.commit()
 
     [detail] = EvidenceQueries(evidence_db.get_bind(), agent="qa").run(run.id).items
     assert detail.validation.validated_at == cutoff + timedelta(minutes=1)
     assert detail.validation.passed is False
+    assert detail.strategy.validator_passed is overridden
+    if overridden:
+        assert detail.validation.override.passed is True
+        assert detail.validation.override.reason == "Approval reaffirmed"
     assert detail.validation.failures == ([] if imported else ["A fold lost money"])
     aggregate, floor, dsr, robustness, holdout = detail.validation.checks
     assert (aggregate.name, aggregate.status) == ("aggregate_oos_gate_b", "passed")

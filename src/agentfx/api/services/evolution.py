@@ -1344,6 +1344,7 @@ class SqlAlchemyPersister:
             genome.validation_walk_forward = (
                 {
                     "validated_at": datetime.now(UTC).isoformat(),
+                    "passed": validator_passed,
                     "checks": walk_forward_checks,
                 }
                 if walk_forward_checks is not None

@@ -144,11 +144,18 @@ class ValidationCheck(EvidenceItem):
     metrics: dict[str, float] = Field(default_factory=dict)
 
 
+class ValidationOverride(EvidenceItem):
+    passed: bool
+    reason: str | None
+    recorded_at: datetime | None
+
+
 class ValidationRecord(EvidenceItem):
     validated_at: datetime | None
     passed: bool | None
     failures: list[str]
     checks: list[ValidationCheck]
+    override: ValidationOverride | None = None
 
 
 class RunDetail(RunSummary):
@@ -718,13 +725,16 @@ _OOS_METRICS = ("sharpe", "max_drawdown", "hit_rate", "n_trades", "cagr")
 
 
 def _validation_record(
-    genome: StrategyGenome | None, folds: list[ValidationFold], *, local: bool
+    db: Session,
+    genome: StrategyGenome | None,
+    folds: list[ValidationFold],
+    *,
+    native_run: str | None,
 ) -> ValidationRecord:
     validated_at = max(
         (_utc(f.created_at) for f in folds if f.created_at), default=None
     )
-    passed = genome.validator_passed if genome else None
-    if passed is None:
+    if genome is None:
         return ValidationRecord(
             validated_at=validated_at, passed=None, failures=[], checks=[]
         )
@@ -735,6 +745,48 @@ def _validation_record(
             validated_at = _utc(datetime.fromisoformat(record["validated_at"]))
         except ValueError:
             pass
+
+    persisted_passed = record.get("passed")
+    passed = (
+        persisted_passed if type(persisted_passed) is bool else genome.validator_passed
+    )
+    override = None
+    if native_run is not None:
+        overrides = select(DecisionLog).where(
+            DecisionLog.run_id == native_run,
+            DecisionLog.generation_id == genome.generation_id,
+            DecisionLog.agent_type == "USER",
+            DecisionLog.action == "USER_VALIDATOR_OVERRIDE",
+            DecisionLog.outputs_json["genome_id"].as_string() == genome.id,
+        )
+        if validated_at is not None:
+            overrides = overrides.where(DecisionLog.created_at >= validated_at)
+        order = (DecisionLog.created_at, DecisionLog.id)
+        latest = db.scalar(
+            overrides.order_by(*(column.desc() for column in order)).limit(1)
+        )
+        if latest is not None:
+            outputs = _mapping(latest.outputs_json)
+            effective = outputs.get("new_value")
+            if type(effective) is bool and effective == genome.validator_passed:
+                if type(persisted_passed) is not bool:
+                    first = db.scalar(overrides.order_by(*order).limit(1))
+                    previous = _mapping(first.outputs_json).get("previous_value")
+                    passed = previous if type(previous) is bool else None
+                reason = outputs.get("reason")
+                override = ValidationOverride(
+                    passed=effective,
+                    reason=reason if isinstance(reason, str) else None,
+                    recorded_at=_utc(latest.created_at),
+                )
+    if passed is None and not record:
+        return ValidationRecord(
+            validated_at=validated_at,
+            passed=None,
+            failures=[],
+            checks=[],
+            override=override,
+        )
     checks = []
     for item in _list(record.get("checks")):
         check = _mapping(item)
@@ -815,8 +867,11 @@ def _validation_record(
     return ValidationRecord(
         validated_at=validated_at,
         passed=passed,
-        failures=_messages(genome.validation_failures) if local else [],
+        failures=_messages(genome.validation_failures)
+        if native_run is not None
+        else [],
         checks=checks,
+        override=override,
     )
 
 
@@ -892,7 +947,7 @@ def _run_detail(db: Session, run: Run, total: int, closed: int) -> RunDetail:
         if genome
         else None
     )
-    validation = _validation_record(genome, folds, local=native_run is not None)
+    validation = _validation_record(db, genome, folds, native_run=native_run)
     strategy = DeployedStrategy(
         genome_id=genome_id,
         genome_created_at=_utc(genome.created_at) if genome else None,
