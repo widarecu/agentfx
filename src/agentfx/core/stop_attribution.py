@@ -69,9 +69,11 @@ def attribute_stop(
         exit_reason == "target" and hold_end_market_close and min_hold_bars > 0
     ):
         return StopAttribution(applied, attribution.explanation, True)
+    # The walk increments the completed-bar count before evaluating the exit.
+    rule_bars_held = bars_held + int(walk_exit) if bars_held is not None else None
     during_hold = (
-        bars_held < min_hold_bars
-        if bars_held is not None
+        rule_bars_held < min_hold_bars
+        if rule_bars_held is not None
         else False
         if min_hold_bars == 0
         else None
@@ -117,10 +119,10 @@ def attribute_stop(
             matches = False
         elif (
             exit_reason == "max_hold"
-            and bars_held is not None
+            and rule_bars_held is not None
             and max_hold_bars is not None
         ):
-            matches = bars_held >= max_hold_bars
+            matches = rule_bars_held >= max_hold_bars
         elif exit_reason == "opposite_flip":
             matches = False if opposite_signal is False else True if walk_exit else None
         elif (

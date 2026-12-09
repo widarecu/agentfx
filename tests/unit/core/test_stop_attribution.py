@@ -74,3 +74,18 @@ def test_attribute_stop(changes, verdict):
     result = attribute_stop(**(facts | changes))
     assert result.stop_applied == verdict
     assert result.explanation
+
+
+@pytest.mark.parametrize("exit_reason", ["max_hold", "target", "opposite_flip"])
+def test_walk_exit_counts_the_bar_on_which_the_rule_is_evaluated(exit_reason):
+    result = attribute_stop(
+        exit_reason=exit_reason,
+        bars_held=9,
+        min_hold_bars=10,
+        max_hold_bars=10,
+        target_pips=12,
+        opposite_signal=True,
+        stop_mode="close",
+        walk_exit=True,
+    )
+    assert result.follows_configuration is True
