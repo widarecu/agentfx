@@ -776,7 +776,12 @@ class _PaperAdviceGuard:
             return False
         explicit = explicit_id.strip()
         for sentence in _ADVICE_SENTENCE.split(text):
+            comparison = _ADVICE_COMPARISON.match(sentence.lstrip())
+            if comparison and "," in sentence:
+                sentence = sentence.split(",", 1)[1]
             clause = _ADVICE_COMPARISON.split(sentence, maxsplit=1)[0]
+            if comparison and not clause.strip():
+                clause = sentence
             if not _DEPLOYMENT_LANGUAGE.search(clause):
                 continue
             if explicit in self.active_ids:
