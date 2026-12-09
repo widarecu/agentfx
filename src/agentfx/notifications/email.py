@@ -860,61 +860,61 @@ def _not_filed_reason(action: str, reason: str = "") -> str:
 
 def format_filing_result_text(result: Any | None) -> str:
     """Plain-text / Markdown one-liner for a Linear filing result (AFX-149)."""
-    if result is None:
-        return f"Not filed: {_QA_FILING_ERROR}"
-    action = (getattr(result, "action", "") or "").strip()
-    ident = (getattr(result, "identifier", None) or "").strip()
-    url = (getattr(result, "url", None) or "").strip()
-    state_name = (getattr(result, "state_name", None) or "").strip()
-    safe_url = url if url.startswith(("https://", "http://")) else ""
-    ref = f"[{ident}]({safe_url})" if (ident and safe_url) else (ident or "(unknown)")
-
-    if action == "created" and ident:
-        return f"New: {ref}"
-    if action == "commented" and ident:
-        status_part = f" ({state_name})" if state_name else ""
-        return f"Known issue: {ref}{status_part}, evidence added"
-    if action == "reopened" and ident:
-        status_part = f" (was {state_name})" if state_name else ""
-        return f"Reopened: {ref}{status_part}, evidence added"
-    if action in ("benign", "skipped:benign"):
-        return "No ticket needed (benign)"
-    ticket_part = f" ({ref})" if ident else ""
-    reason = _not_filed_reason(action, getattr(result, "reason", "") or "")
-    return f"Not filed: {reason}{ticket_part}"
+    return _format_filing_result(result, html=False)
 
 
 def format_filing_result_html(result: Any | None) -> str:
     """Styled HTML one-liner for a Linear filing result (AFX-149)."""
-    if result is None:
-        return f'<span style="color:#6b7280;">Not filed: {_escape(_QA_FILING_ERROR)}</span>'
+    return _format_filing_result(result, html=True)
+
+
+def _format_filing_result(result: Any | None, *, html: bool) -> str:
     action = (getattr(result, "action", "") or "").strip()
+    filed = getattr(result, "filed", False)
     ident = (getattr(result, "identifier", None) or "").strip()
     url = (getattr(result, "url", None) or "").strip()
     state_name = (getattr(result, "state_name", None) or "").strip()
     safe_url = url if url.startswith(("https://", "http://")) else ""
-    if ident and safe_url:
-        ref_html = (
-            f'<a href="{_escape(safe_url)}" '
-            f'style="color:#2563eb;text-decoration:none;font-weight:600;">'
-            f"{_escape(ident)}</a>"
-        )
-    else:
-        ref_html = f"<strong>{_escape(ident or '(unknown)')}</strong>"
+    ref = ident or "(unknown)"
+    if html:
+        ref = _escape(ref)
+        state_name = _escape(state_name)
+        if ident and safe_url:
+            ref = (
+                f'<a href="{_escape(safe_url)}" '
+                f'style="color:#2563eb;text-decoration:none;font-weight:600;">{ref}</a>'
+            )
+        else:
+            ref = f"<strong>{ref}</strong>"
+    elif ident and safe_url:
+        ref = f"[{ident}]({safe_url})"
 
-    if action == "created" and ident:
-        return f"New: {ref_html}"
-    if action == "commented" and ident:
-        status_part = f" ({_escape(state_name)})" if state_name else ""
-        return f"Known issue: {ref_html}{status_part}, evidence added"
-    if action == "reopened" and ident:
-        status_part = f" (was {_escape(state_name)})" if state_name else ""
-        return f"Reopened: {ref_html}{status_part}, evidence added"
+    if action == "created" and (ident or filed):
+        return f"New: {ref}"
+    if action == "commented" and (ident or filed):
+        status_part = f" ({state_name})" if state_name else ""
+        return f"Known issue: {ref}{status_part}, evidence added"
+    if action == "reopened" and (ident or filed):
+        status_part = f" (was {state_name})" if state_name else ""
+        return f"Reopened: {ref}{status_part}, evidence added"
+    if filed:
+        note = (
+            "links to related tickets are incomplete"
+            if action == "skipped:relation_incomplete"
+            else f"filing outcome: {action or 'not specified'}"
+        )
+        return f"New: {ref} — {_escape(note) if html else note}"
     if action in ("benign", "skipped:benign"):
-        return '<span style="color:#6b7280;">No ticket needed (benign)</span>'
-    reason = _escape(_not_filed_reason(action, getattr(result, "reason", "") or ""))
-    ticket_part = f" ({ref_html})" if ident else ""
-    return f'<span style="color:#6b7280;">Not filed: {reason}{ticket_part}</span>'
+        message = "No ticket needed (benign)"
+    else:
+        reason = (
+            _QA_FILING_ERROR
+            if result is None
+            else _not_filed_reason(action, getattr(result, "reason", "") or "")
+        )
+        ticket_part = f" ({ref})" if ident else ""
+        message = f"Not filed: {_escape(reason) if html else reason}{ticket_part}"
+    return f'<span style="color:#6b7280;">{message}</span>' if html else message
 
 
 def render_qa_memory_text(body: str, summary: QAMemorySummary) -> str:
