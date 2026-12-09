@@ -916,6 +916,67 @@ class TestGenomeIdInBriefEmail:
         assert url_a in email["body"]
         assert f"/paper/approvals/{_GENOME_B}" not in email["body"]
 
+    @pytest.mark.parametrize("accepted", [True, False])
+    def test_evolution_outcomes_do_not_render_duplicate_deploy_advice(self, accepted):
+        from agentfx.agents.fleet import portfolio_manager as pm
+        from agentfx.agents.fleet.pm_scheduler import (
+            PMEvolutionAction,
+            ScheduledEvolutionResult,
+        )
+
+        rationale = f"Deploy {_GENOME_A} to paper before starting this evolution."
+        brief = pm.PMBrief(
+            headline="Investigate weaker performance",
+            evolution_actions=[
+                PMEvolutionAction(
+                    pair="AUD_USD",
+                    granularity="M30",
+                    rationale=rationale,
+                    expected_profit_impact=f"Compare with active {_GENOME_A}.",
+                    priority="now",
+                )
+            ],
+        )
+        with patch.object(
+            pm,
+            "schedule_evolution_from_pm_action",
+            return_value=ScheduledEvolutionResult(
+                accepted=accepted,
+                evo_run_id="evo-123" if accepted else None,
+                reason="" if accepted else "rate_limited",
+            ),
+        ) as schedule:
+            email = _send_brief_and_capture_email(
+                brief, _state_with_a_trading_and_b_waiting()
+            )
+        assert schedule.call_args.kwargs["action"].rationale == rationale
+        for part in (email["body"], email["html_body"]):
+            assert rationale not in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+            assert ("evo-123" if accepted else "rate_limited") in part
+
+    def test_active_genome_reference_does_not_link_to_approval_queue(self):
+        from agentfx.agents.fleet.portfolio_manager import PMBrief
+        from agentfx.agents.fleet.pm_scheduler import PMEvolutionAction
+
+        brief = PMBrief(
+            headline="Monitor drift",
+            evolution_actions=[
+                PMEvolutionAction(
+                    pair="AUD_USD",
+                    granularity="M30",
+                    rationale=f"Evaluate {_GENOME_A}'s results before starting another run.",
+                    priority="watch",
+                )
+            ],
+        )
+        email = _send_brief_and_capture_email(
+            brief, _state_with_a_trading_and_b_waiting()
+        )
+        for part in (email["body"], email["html_body"]):
+            assert _GENOME_A in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+
     def test_queued_champion_outside_shortlist_keeps_approval_advice(self):
         state = _state_with_a_trading_and_b_waiting()
         state["validated_genomes"] = [

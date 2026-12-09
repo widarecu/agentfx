@@ -667,12 +667,15 @@ def _snapshot_genome_index(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 }
         for run in state["paper_runs"].get("active", []):
             gid = run.get("genome_id")
-            if gid and gid not in index:
-                index[gid] = {
-                    "pair": run.get("pair"),
-                    "granularity": run.get("granularity"),
-                    "fitness": None,
-                }
+            if gid:
+                index.setdefault(
+                    gid,
+                    {
+                        "pair": run.get("pair"),
+                        "granularity": run.get("granularity"),
+                        "fitness": None,
+                    },
+                )["already_deployed"] = True
     except Exception:  # noqa: BLE001 — rendering aid only
         logger.exception("pm_agent: genome index build failed")
     return index
@@ -729,7 +732,9 @@ def _genome_refs(
                     "pair": facts.get("pair"),
                     "granularity": facts.get("granularity"),
                     "fitness": facts.get("fitness"),
-                    "approval_url": approval_row_url(gid),
+                    "approval_url": None
+                    if facts.get("already_deployed")
+                    else approval_row_url(gid),
                 }
             )
         return refs
@@ -789,9 +794,9 @@ class _PaperAdviceGuard:
 
 
 def _guard_paper_recommendations(
-    brief: PMBrief, state: dict[str, Any], today: date
+    brief: PMBrief, guard: _PaperAdviceGuard, today: date
 ) -> PMBrief:
-    blocked = _PaperAdviceGuard(state).blocks
+    blocked = guard.blocks
 
     return brief.model_copy(
         update={
@@ -839,10 +844,10 @@ def _genome_ref_markdown_lines(ref: dict[str, Any]) -> list[str]:
         note = f" ({facts})" if facts else ""
     else:
         note = " — ⚠️ not in today's snapshot; double-check before approving"
-    return [
-        f"  - _Genome:_ `{ref['id']}`{note}",
-        f"  - _Approval row:_ {ref['approval_url']}",
-    ]
+    lines = [f"  - _Genome:_ `{ref['id']}`{note}"]
+    if ref["approval_url"]:
+        lines.append(f"  - _Approval row:_ {ref['approval_url']}")
+    return lines
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -947,7 +952,8 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         output_tokens = llm.output_tokens
         cache_read = llm.cache_read_tokens
 
-    brief = _guard_paper_recommendations(brief, state, today)
+    paper_advice = _PaperAdviceGuard(state)
+    brief = _guard_paper_recommendations(brief, paper_advice, today)
     results_summary = _paper_results_summary(state)
     if results_summary:
         brief = brief.model_copy(
@@ -987,12 +993,18 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     # action's rationale points at, so Wilson can act from his phone.
     genome_index = _snapshot_genome_index(state)
     for result in scheduling_results:
+        texts = [
+            result.get("rationale") or "",
+            result.get("expected_profit_impact") or "",
+        ]
+        if paper_advice.blocks("\n".join(texts)):
+            # Redact only the user-facing copy, not the scheduler's rationale.
+            result["rationale"] = "Paper deployment advice omitted."
+            result["expected_profit_impact"] = "—"
+            texts = []
         result["genome_refs"] = _genome_refs(
             explicit_id="",
-            texts=[
-                result.get("rationale") or "",
-                result.get("expected_profit_impact") or "",
-            ],
+            texts=texts,
             index=genome_index,
         )
     if scheduling_results:
