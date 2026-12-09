@@ -119,12 +119,22 @@ def _decision_lines(
                 continue
             row = genome_facts[gid]
             run = active_runs.get(gid)
+            candidate = queue.get(gid)
             if run:
                 payload = run.parameters or {}
+            else:
+                payload = (candidate.dsl_json or {}) if candidate else {}
+            if rec.destination == "search":
+                path, link = _DESTINATIONS["search"]
+                url = portal_url(path)
+            elif run and rec.destination in {"", "paper"}:
                 path, link = _DESTINATIONS["paper"]
                 url = portal_url(f"{path}/{quote(run.id, safe='')}")
-            elif gid in queue and not row.get("already_deployed"):
-                payload = queue[gid].dsl_json or {}
+            elif (
+                candidate
+                and not row.get("already_deployed")
+                and rec.destination in {"", "approvals"}
+            ):
                 path, link = _DESTINATIONS["approvals"]
                 url = approval_row_url(gid)
             else:

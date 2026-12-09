@@ -949,6 +949,21 @@ class TestGenomeIdInBriefEmail:
         assert _GENOME_A not in email["body"]
         assert f"/paper/approvals/{_GENOME_B}" not in email["body"]
 
+    @pytest.mark.parametrize("active", [False, True])
+    def test_search_decision_links_to_search_even_if_it_names_a_strategy(self, active):
+        brief = self._deploy_brief(
+            headline="Start a fresh search using this strategy as a starting point",
+            destination="search",
+        )
+        state = _state_with_a_trading_and_b_waiting() if active else _afx38_state()
+        email = _send_brief_and_capture_email(brief, state)
+        for part in (email["body"], email["html_body"]):
+            assert "Start a fresh search" in part
+            assert "AUD/USD 30-minute — Range Rebound" in part
+            assert f"{_PORTAL}/evolution" in part
+            assert f"/paper/approvals/{_GENOME_A}" not in part
+            assert "/paper/paper-run" not in part
+
     def test_several_decisions_are_capped_and_have_action_links(self):
         from agentfx.agents.fleet.portfolio_manager import PMBrief, PMRecommendation
 
