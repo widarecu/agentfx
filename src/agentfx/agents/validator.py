@@ -602,6 +602,11 @@ class ValidatorAgent(BaseAgent):
                 train_frac=self.train_frac,
             )
         )
+        if original_folds is not None and (
+            not any(fold.is_oos for fold in folds)
+            or not any(not fold.is_oos for fold in folds)
+        ):
+            raise ValueError("original folds must include training and OOS windows")
         spec_params = {"spec": spec.model_dump(mode="json")}
         # Force the trade-ledger metric path so per-fold Gate B verdicts
         # are evaluated on the same risk-sized, compounded metrics that
