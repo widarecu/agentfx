@@ -167,6 +167,7 @@ def _outputs(path: Path) -> dict[str, str]:
         ("Dockerfile", {"backend"}),
         (".railway/railway.ts", {"backend"}),
         ("config/financing_fallback.yaml", {"backend"}),
+        ("scripts/revalidate_genomes.py", {"backend"}),
         ("scripts/seed_instruments.py", {"backend"}),
         ("scripts/pr_policy.py", set()),
         ("portal/web/src/App.tsx", {"frontend"}),

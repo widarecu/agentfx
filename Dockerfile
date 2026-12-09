@@ -18,6 +18,7 @@ COPY src/ ./src/
 COPY alembic.ini ./
 COPY migrations/ ./migrations/
 COPY scripts/seed_instruments.py ./scripts/seed_instruments.py
+COPY scripts/revalidate_genomes.py ./scripts/revalidate_genomes.py
 COPY config/ ./config/
 
 # Set PYTHONPATH so agentfx package is importable from src/

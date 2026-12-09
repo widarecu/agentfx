@@ -1648,16 +1648,7 @@ class OrchestratorAgent(BaseAgent):
         """
         assert genome.id is not None
         if self.holdout_window is None:
-            result.apply_holdout(
-                HoldoutEvidence(
-                    status="unavailable",
-                    reason=(
-                        "Sealed holdout unavailable: the data window is too "
-                        "short to reserve a final holdout, so nothing from "
-                        "this run can be approved"
-                    ),
-                )
-            )
+            result.apply_holdout(HoldoutEvidence.unavailable())
             return
         start, end = self.holdout_window
         window = {"window_start": start.isoformat(), "window_end": end.isoformat()}
