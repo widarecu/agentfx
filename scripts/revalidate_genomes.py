@@ -161,17 +161,27 @@ def _replay(
     if config.get("account_balance") is not None:
         inputs["account_balance"] = config["account_balance"]
 
-    missing = None
+    backtest_error = None
 
     def backtest(**kwargs):
-        nonlocal missing
+        nonlocal backtest_error
         try:
             return run_backtest_from_db(**{**kwargs, "require_complete_coverage": True})
         except FileNotFoundError as exc:
-            missing = f"missing candles for {kwargs['start']} to {kwargs['end']}"
+            backtest_error = f"missing candles for {kwargs['start']} to {kwargs['end']}"
             if isinstance(exc, IncompleteCandleWindow):
-                missing += f" ({exc})"
-            raise ReplayUnavailable(missing) from None
+                backtest_error += f" ({exc})"
+            raise ReplayUnavailable(backtest_error) from None
+        except Exception as exc:
+            backtest_error = (
+                f"backtest failed for {kwargs['start']} to {kwargs['end']} "
+                f"({type(exc).__name__}); see validator logs"
+            )
+            raise ReplayUnavailable(backtest_error) from exc
+
+    def require_successful_backtests():
+        if backtest_error:
+            raise ReplayUnavailable(backtest_error)
 
     validator = ValidatorAgent(backtest_fn=backtest)
     result = validator.validate(
@@ -182,6 +192,7 @@ def _replay(
         collect_dsr_sample=True,
         **inputs,
     )
+    require_successful_backtests()
     oos = oos_window(folds)
     trials = SqlAlchemyPersister(db).count_validation_attempts(
         run.instrument, run.granularity, oos
@@ -192,6 +203,7 @@ def _replay(
     if result.validator_passed:
         with reuse_candles():
             result.apply_robustness(validator.evaluate_robustness(result, **inputs))
+        require_successful_backtests()
 
     claim = None
     if result.validator_passed:
@@ -215,13 +227,13 @@ def _replay(
                 raise ReplayUnavailable(
                     "original sealed holdout overlaps validation or is empty"
                 )
-            result.apply_holdout(
-                validator.evaluate_holdout(
-                    spec, holdout_window=holdout, oos=oos, **inputs
-                )
+            holdout_evidence = validator.evaluate_holdout(
+                spec, holdout_window=holdout, oos=oos, **inputs
             )
-    if missing:
-        raise ReplayUnavailable(missing)
+            require_successful_backtests()
+            if holdout_evidence.status == "error":
+                raise ReplayUnavailable("sealed holdout backtest did not complete")
+            result.apply_holdout(holdout_evidence)
     return result, claim
 
 
