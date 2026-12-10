@@ -88,6 +88,10 @@ class CaseUnavailable(RuntimeError):
     pass
 
 
+class _SummaryBudgetReached(CaseUnavailable):
+    pass
+
+
 class _PullChanged(CaseUnavailable):
     pass
 
@@ -204,12 +208,24 @@ def _related(details: dict[str, list[dict]]) -> tuple[list[dict], dict | None]:
     return related, duplicate
 
 
+def _summary_input(
+    issue: dict, comments: list[dict], prs: list[dict], *, closed: bool
+) -> dict:
+    return {
+        "title": issue["title"],
+        "closed": closed,
+        "description": issue.get("description") or "",
+        "comments": comments,
+        "pull_requests": sorted(prs, key=lambda pull: pull["number"]),
+    }
+
+
 def _case_summary(
     db: Session, issue: dict, comments: list[dict], prs: list[dict], *, closed: bool
 ) -> CaseSummary:
-    description = issue.get("description") or ""
+    source = _summary_input(issue, comments, prs, closed=closed)
     if (
-        not description.strip()
+        not source["description"].strip()
         and not any(c["body"].strip() for c in comments)
         and not prs
     ):
@@ -222,7 +238,7 @@ def _case_summary(
     from agentfx.services.agent_orchestrator import is_within_daily_budget
 
     if not is_within_daily_budget(db, max_fraction=_CASE_SUMMARY_BUDGET_FRACTION):
-        raise CaseUnavailable(
+        raise _SummaryBudgetReached(
             f"Daily QA case summary budget reached before syncing {issue['identifier']}"
         )
     result = llm.structured_call(
@@ -234,18 +250,7 @@ def _case_summary(
             "If no reason was recorded for a closed issue, say so explicitly. "
             "Do not paraphrase Wilson's comments: they are stored separately verbatim."
         ),
-        user=json.dumps(
-            {
-                "title": issue["title"],
-                "closed": closed,
-                "description": description,
-                "comments": [
-                    c for c in comments if c["author_id"] != DEFAULT_WILSON_USER_ID
-                ],
-                "pull_requests": prs,
-            },
-            ensure_ascii=False,
-        ),
+        user=json.dumps(source, sort_keys=True, ensure_ascii=False),
         schema=CaseSummary,
         max_tokens=900,
         max_retries=0,
@@ -314,48 +319,23 @@ def _rebuild(
         ),
     )
 
-    def canonical_json(value):
-        return json.dumps(value, sort_keys=True, ensure_ascii=False)
-
-    def is_qa_comment(comment):
-        return (
-            qa_author_id is not None
-            and (comment.get("user") or {}).get("id") == qa_author_id
-        )
+    summary_comments = [
+        comment
+        for comment in comments
+        if comment["author_id"] != DEFAULT_WILSON_USER_ID
+        and (qa_author_id is None or comment["author_id"] != qa_author_id)
+    ]
+    closed = outcome != "open"
 
     source_hash = sha256(
-        canonical_json(
-            {
-                "issue": {
-                    key: value for key, value in issue.items() if key != "updatedAt"
-                },
-                "details": {
-                    key: sorted(
-                        (
-                            item
-                            for item in items
-                            if key != "comments" or not is_qa_comment(item)
-                        ),
-                        key=canonical_json,
-                    )
-                    for key, items in details.items()
-                },
-                "pulls": sorted(prs, key=lambda pull: pull["number"]),
-            }
+        json.dumps(
+            _summary_input(issue, summary_comments, prs, closed=closed),
+            sort_keys=True,
+            ensure_ascii=False,
         ).encode()
     ).hexdigest()
     if row.summary_source_hash != source_hash:
-        summary = _case_summary(
-            db,
-            issue,
-            [
-                c
-                for c in comments
-                if qa_author_id is None or c["author_id"] != qa_author_id
-            ],
-            prs,
-            closed=outcome != "open",
-        )
+        summary = _case_summary(db, issue, summary_comments, prs, closed=closed)
         row.summary_claimed = summary.claimed
         row.summary_cause = summary.cause
         row.summary_changed = summary.changed
@@ -696,6 +676,8 @@ def sync_case_files(
         fetched_pulls: dict[tuple, dict] = {}
         rebuilt = 0
         deferred = False
+        budget_deferred = 0
+        budget_reason = ""
         started = monotonic()
         pending = []
         for issue in issues:
@@ -710,9 +692,9 @@ def sync_case_files(
                 built += 1
             else:
                 pending.append((issue, row, inventory, cached))
-        for issue, row, inventory, cached in pending:
+        for attempted, (issue, row, inventory, cached) in enumerate(pending):
             if rebuilt >= max_rebuild or (
-                rebuilt
+                attempted
                 and rebuild_seconds is not None
                 and monotonic() - started >= rebuild_seconds
             ):
@@ -740,15 +722,20 @@ def sync_case_files(
                     prs.append(previous_by_number[number])
             # Commit only complete records. A later failure must not discard backfill progress.
             row = row if row is not None else QACaseFile(issue_id=issue["id"])
-            _rebuild(
-                db,
-                row,
-                issue,
-                details,
-                prs,
-                now,
-                qa_author_id=qa_author_id() if details["comments"] else None,
-            )
+            try:
+                _rebuild(
+                    db,
+                    row,
+                    issue,
+                    details,
+                    prs,
+                    now,
+                    qa_author_id=qa_author_id() if details["comments"] else None,
+                )
+            except _SummaryBudgetReached as exc:
+                budget_deferred += 1
+                budget_reason = budget_reason or str(exc)
+                continue
             db.add(row)
             db.commit()
             rebuilt += 1
@@ -756,6 +743,13 @@ def sync_case_files(
                 built += 1
             if issue["id"] not in by_id:
                 cases.append(row)
+        if budget_deferred:
+            logger.info(
+                "QA case sync deferred %d summaries: %s",
+                budget_deferred,
+                budget_reason,
+            )
+            return CaseReadiness(reason=budget_reason)
         try:
             check_completeness(cases, issues, pulls, skipped_pulls=skipped_pulls)
         except CaseUnavailable as exc:

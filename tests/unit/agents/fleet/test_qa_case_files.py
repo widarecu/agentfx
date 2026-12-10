@@ -154,7 +154,7 @@ def test_case_sync_refreshes_changes_preserves_archives_and_attaches_new_merge(
     assert stored["115"].identifiers["genome_ids"] == [GENOME]
     assert stored["115"].identifiers["files"] == [FILE]
     assert stored["115"].identifiers["functions"] == ["changed"]
-    assert summarize.call_count == 4
+    assert summarize.call_count == 3
 
 
 @pytest.fixture
@@ -343,6 +343,55 @@ def test_case_sync_leaves_daily_budget_for_qa_reports(case_sync, monkeypatch):
     assert case_files.llm.structured_call.call_count == 1
     assert set(case_sync.stored) == {"115"}
     assert agent_orchestrator.is_within_daily_budget(case_sync.db)
+
+
+def test_case_sync_at_budget_cap_still_rebuilds_later_model_free_cases(
+    case_sync, monkeypatch, caplog
+):
+    case_sync.sources[0]["description"] = "A case that needs a summary."
+    case_sync.sources.append(issue(116))
+    monkeypatch.setattr(case_files.settings, "AGENT_FLEET_DAILY_USD_CAP", 2.0)
+    spending = Mock(return_value=1.0)
+    monkeypatch.setattr(agent_orchestrator, "_usd_spent_on", spending)
+
+    with caplog.at_level("INFO", logger=case_files.__name__):
+        result = case_files.sync_case_files(case_sync.db)
+    assert not result.ready
+    assert set(case_sync.stored) == {"116"}
+    assert not case_files.case_sync_completed(case_sync.db)
+    assert "built 1 of 2" in caplog.text
+    assert not any(record.levelname == "WARNING" for record in caplog.records)
+    case_files.llm.structured_call.assert_not_called()
+
+    spending.return_value = 0.0
+    assert case_files.sync_case_files(case_sync.db).ready
+    assert case_files.case_sync_completed(case_sync.db)
+    case_files.llm.structured_call.assert_called_once()
+
+
+def test_case_sync_metadata_changes_do_not_regenerate_summary(case_sync):
+    source = case_sync.sources[0]
+    source["description"] = "A case that needs a summary."
+    assert case_files.sync_case_files(case_sync.db).ready
+
+    source["updatedAt"] = "2026-12-01T03:00:00Z"
+    source["archivedAt"] = source["updatedAt"]
+    case_sync.details["labels"].append({"id": "label", "name": "New label"})
+    case_sync.details["comments"].append(
+        {
+            "id": "comment",
+            "createdAt": source["updatedAt"],
+            "user": {"id": case_files.DEFAULT_WILSON_USER_ID, "name": "Wilson Reyes"},
+            "body": "A comment stored verbatim, not sent to the summarizer.",
+        }
+    )
+
+    assert case_files.sync_case_files(case_sync.db).ready
+    row = case_sync.stored["115"]
+    assert row.labels == ["New label"]
+    assert row.archived_at == case_files.timestamp(source["updatedAt"])
+    assert row.wilson_comments[0]["body"] == case_sync.details["comments"][0]["body"]
+    case_files.llm.structured_call.assert_called_once()
 
 
 def test_case_sync_refreshes_without_model_at_summary_budget_cap(

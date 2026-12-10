@@ -63,12 +63,17 @@ async def test_case_rebuild_is_dispatched_before_the_qa_report_tick(monkeypatch)
         (True, {"rebuild_seconds": 30}),
     ],
 )
-def test_qa_case_sync_uses_longer_cold_start_window(monkeypatch, completed, expected):
+@pytest.mark.parametrize("within_budget", [True, False])
+def test_qa_case_sync_uses_longer_cold_start_window(
+    monkeypatch, completed, expected, within_budget
+):
     session = MagicMock()
     db = session.return_value.__enter__.return_value
     monkeypatch.setattr(agent_orchestrator, "SessionLocal", session)
     monkeypatch.setattr(agent_orchestrator.settings, "AGENT_LINEAR_ENABLED", True)
-    monkeypatch.setattr(agent_orchestrator, "is_within_daily_budget", lambda _: True)
+    monkeypatch.setattr(
+        agent_orchestrator, "is_within_daily_budget", lambda _: within_budget
+    )
     monkeypatch.setattr(case_files, "case_sync_completed", lambda _: completed)
     sync = MagicMock()
     monkeypatch.setattr(case_files, "sync_case_files", sync)

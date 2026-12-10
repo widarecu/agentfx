@@ -378,15 +378,14 @@ def _qa_case_sync_tick() -> None:
     from agentfx.agents.fleet.case_files import case_sync_completed, sync_case_files
 
     with SessionLocal() as db:
-        if is_within_daily_budget(db):
-            if case_sync_completed(db):
-                sync_case_files(db, rebuild_seconds=_QA_CASE_REBUILD_SECONDS)
-            else:
-                sync_case_files(
-                    db,
-                    rebuild_seconds=_QA_CASE_COLD_REBUILD_SECONDS,
-                    max_rebuild=_QA_CASE_COLD_MAX_REBUILD,
-                )
+        if case_sync_completed(db):
+            sync_case_files(db, rebuild_seconds=_QA_CASE_REBUILD_SECONDS)
+        else:
+            sync_case_files(
+                db,
+                rebuild_seconds=_QA_CASE_COLD_REBUILD_SECONDS,
+                max_rebuild=_QA_CASE_COLD_MAX_REBUILD,
+            )
 
 
 async def _qa_scan_loop() -> None:
