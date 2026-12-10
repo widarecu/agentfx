@@ -109,7 +109,7 @@ def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
     )
     monkeypatch.setattr(qa, "load_case_readiness", readiness)
     monkeypatch.setattr(qa, "prepare_case_filer", prepare)
-    for name in ("write_memory_file", "record_decision", "_email_report"):
+    for name in ("write_memory_file", "record_decision"):
         monkeypatch.setattr(qa, name, Mock())
 
     assert qa.scan_and_run_reports(db=db) == 2
@@ -737,7 +737,9 @@ class TestTechHealthPoolFlags:
         ):
             assert qa._pool_health_anomalies(MagicMock(), now=datetime.now()) == []
 
-    def test_pool_flags_only_skip_llm_and_reach_email(self, tmp_path, monkeypatch):
+    def test_pool_flags_only_skip_llm_and_reach_stored_report(
+        self, tmp_path, monkeypatch
+    ):
         from agentfx.integrations.linear_client import FilingResult
 
         monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
@@ -752,8 +754,8 @@ class TestTechHealthPoolFlags:
                 "prepare_case_filer",
                 return_value=(MagicMock(return_value=FilingResult(filed=False)), ""),
             ) as prepare,
-            patch.object(qa, "record_decision"),
-            patch.object(qa, "_email_tech_report") as emailer,
+            patch.object(qa, "record_decision") as recorder,
+            patch.object(qa, "write_memory_file") as writer,
         ):
             qa._write_tech_report(
                 db=MagicMock(),
@@ -763,11 +765,10 @@ class TestTechHealthPoolFlags:
             )
         llm.assert_not_called()
         assert prepare.call_args.args[2][0].evidence == (item,)
-        emailer.assert_called_once()
-        report = emailer.call_args.kwargs["report"]
-        body = emailer.call_args.kwargs["body"]
-        assert [a.category for a in report.anomalies] == ["oanda_pool"]
-        assert "OANDA" in report.headline
+        report = recorder.call_args.args[1].outputs["report"]
+        body = writer.call_args.args[1]
+        assert [a["category"] for a in report["anomalies"]] == ["oanda_pool"]
+        assert "OANDA" in report["headline"]
         assert "IN_USE past lease expiry" in body
 
     def test_pool_flags_merged_with_llm_anomalies(self, tmp_path, monkeypatch):
@@ -787,8 +788,7 @@ class TestTechHealthPoolFlags:
         snapshot = {"window_hours": 24, "record_count": 15, "records": []}
         with (
             patch.object(qa, "_call_sonnet_tech", return_value=llm_result) as llm,
-            patch.object(qa, "record_decision"),
-            patch.object(qa, "_email_tech_report") as emailer,
+            patch.object(qa, "record_decision") as recorder,
         ):
             qa._write_tech_report(
                 db=MagicMock(),
@@ -797,20 +797,9 @@ class TestTechHealthPoolFlags:
                 pool_anomalies=[_pool_anomaly()],
             )
         llm.assert_called_once()
-        emailer.assert_called_once()
-        report = emailer.call_args.kwargs["report"]
-        assert [a.category for a in report.anomalies] == ["oanda_pool"]
-        assert "OANDA" in report.headline
-
-    def test_pool_flag_rendered_in_email_html(self):
-        from agentfx.notifications.email import render_qa_tech_health_html
-
-        report = qa.TechnicalHealthReport(
-            headline="h", summary="s", anomalies=[_pool_anomaly()]
-        )
-        html = render_qa_tech_health_html(report, "body")
-        assert "oanda_pool" in html
-        assert "IN_USE past lease expiry" in html
+        report = recorder.call_args.args[1].outputs["report"]
+        assert [a["category"] for a in report["anomalies"]] == ["oanda_pool"]
+        assert "OANDA" in report["headline"]
 
 
 class TestMarkdownRender:
@@ -1393,7 +1382,7 @@ class TestDivergenceReportTicketWiring:
                 evidence_items=spec.evidence_items,
             )
 
-        record, db, email, _ = self._run_divergence(
+        record, db, email, saved_md = self._run_divergence(
             tmp_path,
             monkeypatch,
             work_orders=[work_order],
@@ -1421,12 +1410,12 @@ class TestDivergenceReportTicketWiring:
             {"id": "genome_1", "observed_at": None},
         )
         db.commit.assert_called_once()
-        email.assert_called_once()
-        body = email.call_args.kwargs["body"]
-        assert "Not filed: finding matches a declined ticket" in body
-        assert "[AFX-52](https://linear.app/agentfx/issue/AFX-52)" in body
+        # AFX-235: the report is stored; Wilson gets the daily digest instead.
+        email.assert_not_called()
+        assert "Not filed: finding matches a declined ticket" in saved_md
+        assert "[AFX-52](https://linear.app/agentfx/issue/AFX-52)" in saved_md
 
-    def test_new_ticket_appears_in_email_html_plaintext_and_saved_file(
+    def test_new_ticket_appears_in_saved_file_without_a_per_run_email(
         self, tmp_path, monkeypatch
     ):
         from agentfx.integrations.linear_client import FilingResult
@@ -1448,13 +1437,8 @@ class TestDivergenceReportTicketWiring:
                 action="created",
             ),
         )
-        send_msg.assert_called_once()
-        body = send_msg.call_args.kwargs["body"]
-        html = send_msg.call_args.kwargs["html_body"]
-        assert "New: [AFX-150](https://linear.app/agentfx/issue/AFX-150)" in body
+        send_msg.assert_not_called()
         assert "New: [AFX-150](https://linear.app/agentfx/issue/AFX-150)" in saved_md
-        assert "New:" in html
-        assert 'href="https://linear.app/agentfx/issue/AFX-150"' in html
 
     def test_known_issue_and_reopened_appear_with_status_and_link(
         self, tmp_path, monkeypatch
@@ -1486,19 +1470,15 @@ class TestDivergenceReportTicketWiring:
                 ),
             ],
         )
-        body = send_msg.call_args.kwargs["body"]
-        html = send_msg.call_args.kwargs["html_body"]
+        send_msg.assert_not_called()
         assert (
             "Known issue: [AFX-51](https://linear.app/agentfx/issue/AFX-51) "
-            "(In Progress), evidence added" in body
+            "(In Progress), evidence added" in saved_md
         )
         assert (
             "Reopened: [AFX-52](https://linear.app/agentfx/issue/AFX-52) "
-            "(was Done), evidence added" in body
+            "(was Done), evidence added" in saved_md
         )
-        assert "Known issue:" in html and "(In Progress), evidence added" in html
-        assert "Reopened:" in html and "(was Done), evidence added" in html
-        assert "AFX-51" in saved_md and "AFX-52" in saved_md
 
     @pytest.mark.parametrize(
         "action,expected",
@@ -1508,7 +1488,7 @@ class TestDivergenceReportTicketWiring:
             ("skipped:create_failed", "Not filed: Linear error"),
         ],
     )
-    def test_not_filed_reasons_shown_and_email_still_sends(
+    def test_not_filed_reasons_shown_in_saved_report(
         self, tmp_path, monkeypatch, action, expected
     ):
         from agentfx.integrations.linear_client import FilingResult
@@ -1520,12 +1500,10 @@ class TestDivergenceReportTicketWiring:
             work_orders=[wo],
             filing_return=FilingResult(filed=False, action=action),
         )
-        send_msg.assert_called_once()
-        assert expected in send_msg.call_args.kwargs["body"]
-        assert expected in send_msg.call_args.kwargs["html_body"]
+        send_msg.assert_not_called()
         assert expected in saved_md
 
-    def test_linear_outage_still_sends_email_and_writes_decision_log(
+    def test_linear_outage_still_saves_report_and_writes_decision_log(
         self, tmp_path, monkeypatch
     ):
         wo = qa.QAWorkOrder(title="WO", category="cost_model", spec="s")
@@ -1537,15 +1515,7 @@ class TestDivergenceReportTicketWiring:
         )
         rec_dec.assert_called_once()
         db.commit.assert_called_once()
-        send_msg.assert_called_once()
-        assert (
-            "Not filed: QA hit an unexpected error while filing"
-            in send_msg.call_args.kwargs["body"]
-        )
-        assert (
-            "Not filed: QA hit an unexpected error while filing"
-            in send_msg.call_args.kwargs["html_body"]
-        )
+        send_msg.assert_not_called()
         assert "Not filed: QA hit an unexpected error while filing" in saved_md
 
 
@@ -1696,13 +1666,10 @@ class TestTechHealthLinearFiling:
         assert spec1.area_label == "Paper runner"
         assert "Staging" in spec1.extra_labels
 
-        # Email and saved markdown carry the ticket links
-        body = send_msg.call_args.kwargs["body"]
-        html = send_msg.call_args.kwargs["html_body"]
-        assert "New: [AFX-151](https://linear.app/agentfx/issue/AFX-151)" in body
+        # The saved report carries the ticket links; the daily digest emails.
+        send_msg.assert_not_called()
+        assert "New: [AFX-151](https://linear.app/agentfx/issue/AFX-151)" in saved_md
         assert "New: [AFX-152](https://linear.app/agentfx/issue/AFX-152)" in saved_md
-        assert 'href="https://linear.app/agentfx/issue/AFX-151"' in html
-        assert 'href="https://linear.app/agentfx/issue/AFX-152"' in html
 
     def test_benign_noted_and_noise_anomalies_are_not_filed(
         self, tmp_path, monkeypatch
@@ -1729,9 +1696,7 @@ class TestTechHealthLinearFiling:
             tmp_path, monkeypatch, anomalies=anomalies
         )
         file_mock.assert_not_called()
-        send_msg.assert_called_once()
-        assert "No ticket needed (benign)" in send_msg.call_args.kwargs["body"]
-        assert "No ticket needed (benign)" in send_msg.call_args.kwargs["html_body"]
+        send_msg.assert_not_called()
         assert "No ticket needed (benign)" in saved_md
 
     def test_cause_and_symptom_linked_land_on_one_ticket(self, tmp_path, monkeypatch):
@@ -1760,7 +1725,7 @@ class TestTechHealthLinearFiling:
                 caused_by_index=0,
             ),
         ]
-        _, _, file_mock, send_msg, _ = self._run_tech(
+        _, _, file_mock, _, saved_md = self._run_tech(
             tmp_path,
             monkeypatch,
             anomalies=anomalies,
@@ -1775,9 +1740,8 @@ class TestTechHealthLinearFiling:
         assert file_mock.call_count == 1
         spec = file_mock.call_args.args[0]
         assert "Two stuck PE work orders" in spec.body
-        # Both anomalies in the email show AFX-155.
-        html = send_msg.call_args.kwargs["html_body"]
-        assert html.count("AFX-155") >= 2
+        # Both anomalies in the saved report show AFX-155.
+        assert saved_md.count("AFX-155") >= 2
 
     def test_same_anomaly_on_two_consecutive_days_comments_on_first_ticket(
         self, tmp_path, monkeypatch
@@ -1927,7 +1891,7 @@ class TestTechHealthLinearFiling:
             {"id": cited.id, "observed_at": expiry.isoformat()},
         )
 
-    def test_linear_outage_on_tech_report_still_sends_email_and_writes_decision(
+    def test_linear_outage_on_tech_report_still_saves_report_and_writes_decision(
         self, tmp_path, monkeypatch
     ):
         anomalies = [
@@ -1948,13 +1912,5 @@ class TestTechHealthLinearFiling:
         )
         rec_dec.assert_called_once()
         db.commit.assert_called_once()
-        send_msg.assert_called_once()
-        assert (
-            "Not filed: QA hit an unexpected error while filing"
-            in send_msg.call_args.kwargs["body"]
-        )
-        assert (
-            "Not filed: QA hit an unexpected error while filing"
-            in send_msg.call_args.kwargs["html_body"]
-        )
+        send_msg.assert_not_called()
         assert "Not filed: QA hit an unexpected error while filing" in saved_md

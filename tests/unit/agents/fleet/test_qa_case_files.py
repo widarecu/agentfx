@@ -749,11 +749,8 @@ def test_sightings_require_post_close_evidence_and_exclude_old_trade_cost(outcom
     assert sighting.latest_example == "log_recent"
 
 
-@pytest.mark.parametrize("tech", [False, True])
 @pytest.mark.parametrize("has_sightings", [False, True])
-def test_analyst_email_shows_known_issues_only_after_logged_sightings(
-    monkeypatch, tech, has_sightings
-):
+def test_stored_report_shows_known_issues_only_after_logged_sightings(has_sightings):
     fixed, declined, by_design = case(38), case(52), case(91)
     by_design.outcome = declined.outcome = "declined"
     by_design.wilson_comments = [{"body": "**This is by design.**"}]
@@ -794,34 +791,19 @@ def test_analyst_email_shows_known_issues_only_after_logged_sightings(
     memory_summary = build_qa_memory_summary(
         db, CaseReadiness((fixed, declined, by_design)), (2, 3)
     )
-    send = Mock()
-    monkeypatch.setattr("agentfx.notifications.email.send_agent_message", send)
-    args = {"today": NOW.date(), "body": "Report", "memory_summary": memory_summary}
-    if tech:
-        qa._email_tech_report(report=qa.TechnicalHealthReport(), **args)
-    else:
-        qa._email_report(run_id=RUN, report=qa.QADivergenceReport(), **args)
-    send.assert_called_once()
-    for key in ("body", "html_body"):
-        body = send.call_args.kwargs[key]
-        assert "2 of 3 QA-filed tickets closed as Duplicate or Canceled (67%)" in body
-        assert ("Known issues seen again" in body) == has_sightings
-        if has_sightings:
-            assert body.index("AFX-52") < body.index("AFX-38")
-            pnl = "P&amp;L" if key == "html_body" else "P&L"
-            assert (
-                f"declined on 2026-11-28 · 2 seen since · cost (trade {pnl}): -9.50"
-                in body
-            )
-            assert "latest example: 2026-12-01: Order was " in body
-            assert "trade_2" in body
-            assert "by design on 2026-11-28" in body
+    from agentfx.notifications.email import render_qa_memory_text
+
+    # AFX-235: the memory summary is kept in the stored report, not emailed.
+    body = render_qa_memory_text("Report", memory_summary)
+    assert "2 of 3 QA-filed tickets closed as Duplicate or Canceled (67%)" in body
+    assert ("Known issues seen again" in body) == has_sightings
     if has_sightings:
-        assert "Order was &lt;delayed&gt;" in send.call_args.kwargs["html_body"]
-        assert (
-            'href="https://linear.app/agentfx/issue/AFX-52"'
-            in send.call_args.kwargs["html_body"]
-        )
+        assert body.index("AFX-52") < body.index("AFX-38")
+        assert "declined on 2026-11-28 · 2 seen since · cost (trade P&L): -9.50" in body
+        assert "latest example: 2026-12-01: Order was <delayed>" in body
+        assert "trade_2" in body
+        assert "by design on 2026-11-28" in body
+        assert "(https://linear.app/agentfx/issue/AFX-52)" in body
 
 
 def test_weekly_qa_closures_use_closure_dates_and_both_filing_labels(monkeypatch):
@@ -874,6 +856,82 @@ def test_weekly_qa_closures_use_closure_dates_and_both_filing_labels(monkeypatch
 
 
 @pytest.mark.parametrize("report_type", ["divergence", "tech"])
+def test_stored_report_includes_its_first_recurrence(
+    evidence_db, monkeypatch, tmp_path, report_type
+):
+    timestamp = case_files.timestamp
+
+    def sqlite_timestamp(value):
+        if isinstance(value, datetime) and value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return timestamp(value)
+
+    monkeypatch.setattr(case_files, "timestamp", sqlite_timestamp)
+    row = case()
+    row.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
+    readiness = CaseReadiness(cases=[row])
+    result = linear_client.FilingResult(
+        filed=False,
+        action="skipped:explained",
+        case_identifier=row.identifier,
+        evidence_items=(linear_client.FindingEvidence("recent", NOW.isoformat()),),
+    )
+    monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
+    monkeypatch.setattr(qa, "load_case_readiness", lambda _: readiness)
+    monkeypatch.setattr(qa, "prepare_case_filer", lambda *_, **__: (None, None))
+    monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
+    if report_type == "divergence":
+        monkeypatch.setattr(qa, "_file_work_orders_to_linear", lambda **_: [result])
+        monkeypatch.setattr(qa, "_snapshot_run", lambda *_, **__: {})
+        monkeypatch.setattr(
+            qa,
+            "_call_sonnet",
+            lambda _: SimpleNamespace(
+                output=qa.QADivergenceReport(
+                    work_orders=[qa.QAWorkOrder(title="Recurred")]
+                ),
+                reasoning="",
+                model="sonnet",
+                usd_cost=0,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+            ),
+        )
+        qa._write_divergence_report(db=evidence_db, run_id="r", today=NOW.date())
+        path = tmp_path / "paper_divergence" / f"r_{NOW.date()}.md"
+    else:
+        monkeypatch.setattr(qa, "_file_tech_anomalies_to_linear", lambda **_: [result])
+        monkeypatch.setattr(
+            qa,
+            "_call_sonnet_tech",
+            lambda _: SimpleNamespace(
+                output=qa.TechnicalHealthReport(
+                    anomalies=[
+                        qa.TechnicalAnomaly(severity="degraded", headline="Recurred")
+                    ]
+                ),
+                reasoning="",
+                model="sonnet",
+                usd_cost=0,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+            ),
+        )
+        qa._write_tech_report(
+            db=evidence_db,
+            today=NOW.date(),
+            snapshot={"window_hours": 24, "record_count": 100, "records": []},
+        )
+        path = tmp_path / "tech_health" / f"{NOW.date()}.md"
+    text = path.read_text()
+    assert "Known issues seen again" in text
+    assert row.identifier in text.split("Known issues seen again", 1)[1]
+    assert evidence_db.query(AgentDecision).count() == 1
+
+
+@pytest.mark.parametrize("report_type", ["divergence", "tech"])
 @pytest.mark.parametrize(
     "reason",
     [
@@ -882,7 +940,7 @@ def test_weekly_qa_closures_use_closure_dates_and_both_filing_labels(monkeypatch
         "Merged PR #192 is not attached to AFX-115",
     ],
 )
-def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
+def test_report_analyses_and_logs_when_case_filing_is_disabled(
     monkeypatch, tmp_path, report_type, reason
 ):
     monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
@@ -965,7 +1023,8 @@ def test_report_analyses_logs_and_emails_when_case_filing_is_disabled(
     )
     if report_type == "divergence":
         assert outputs["findings"][0]["cost_pnl"] == -5.0
-    send.assert_called_once()
+    # AFX-235: reports are stored; the QA digest is the only routine email.
+    send.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -332,6 +332,13 @@ def approval_row_url(genome_id: str, *, portal_base_url: str | None = None) -> s
     return portal_url(path, portal_base_url=portal_base_url)
 
 
+def paper_run_url(run_id: str, *, portal_base_url: str | None = None) -> str:
+    """Link to a paper run's portal page (/paper/:runId), AFX-235."""
+    base = portal_base_url or _infer_portal_base_url()
+    path = f"/paper/{quote(run_id, safe='')}"
+    return f"{base.rstrip('/')}{path}" if base else path
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Public entry point
 # ─────────────────────────────────────────────────────────────────────
@@ -439,8 +446,9 @@ __all__ = [
     "post_paper_run_alert",
     "send_agent_message",
     "render_pm_brief_html",
-    "render_qa_divergence_html",
-    "render_qa_tech_health_html",
+    "paper_run_url",
+    "render_qa_digest_html",
+    "render_qa_digest_text",
     "render_pe_proposal_html",
 ]
 
@@ -749,209 +757,166 @@ def render_qa_memory_text(body: str, summary: QAMemorySummary) -> str:
     return "\n".join(lines)
 
 
-def _render_qa_memory_html(summary: QAMemorySummary | None) -> str:
-    if summary is None:
-        return ""
-    html = []
-    if summary.sightings:
-        html.append(
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            'Known issues seen again</h3><ul style="margin:0;padding-left:18px;">'
-        )
-        for row in summary.sightings:
-            ticket = _escape(row.identifier)
-            if row.url.startswith(("https://", "http://")):
-                ticket = f'<a href="{_escape(row.url)}">{ticket}</a>'
-            html.append(f"<li>{ticket} — {_escape(row.details())}</li>")
-        html.append("</ul>")
-    html.append(f'<p style="margin:16px 0 0 0;">{_escape(summary.weekly_line())}</p>')
-    return "".join(html)
+def _digest_run_parts(run: Any) -> tuple[str, str, str]:
+    from agentfx.agents.fleet.qa_digest import money, percent
+
+    days = (
+        "started today"
+        if run.days == 0
+        else f"running {run.days} day{'s' if run.days != 1 else ''}"
+    )
+    pct = f" ({percent(run.pnl_pct)})" if run.pnl_pct is not None else ""
+    trades = f"{run.closed_trades} trade{'s' if run.closed_trades != 1 else ''}"
+    stats = f"{money(run.pnl)}{pct} · {trades} · {run.verdict}"
+    if run.halted_reason:
+        stats += f" · stopped: {run.halted_reason}"
+    return f"{run.market} · {run.strategy} · {days}", stats, run.readiness
 
 
-def render_qa_divergence_html(
-    report: Any,
-    plaintext_body: str,
-    filing_results: Any = None,
-    *,
-    memory_summary: QAMemorySummary | None = None,
-) -> str:
-    """Render a QA divergence report as styled HTML.
+def _digest_finding_parts(finding: Any) -> tuple[str, str, str]:
+    body = " ".join(
+        part for part in (finding.explanation, finding.label, finding.cost_text) if part
+    )
+    return finding.headline or finding.title, body, finding.ticket_text
 
-    Mirrors `render_pm_brief_html`'s shape so future refactoring
-    can collapse them if we grow more agents. Duck-typed on
-    `headline`, `summary`, `classifications`, `work_orders`.
-    """
-    try:
-        headline = _escape(getattr(report, "headline", "") or "")
-        summary = _escape(getattr(report, "summary", "") or "")
-        classifications = getattr(report, "classifications", []) or []
-        work_orders = getattr(report, "work_orders", []) or []
 
-        class_html_parts: list[str] = []
-        for c in classifications:
-            cat = _escape(getattr(c, "category", "") or "")
-            conf = getattr(c, "confidence", 0.0) or 0.0
-            desc = _escape(getattr(c, "description", "") or "")
-            class_html_parts.append(
-                f'<li style="margin:0 0 8px 0;">'
-                f'<span style="background:#4f46e5;color:#fff;padding:1px 7px;'
-                f'border-radius:10px;font-size:11px;margin-right:6px;">{cat}</span>'
-                f"<strong>confidence {conf:.0%}</strong><br/>"
-                f'<span style="color:#374151;font-size:13px;">{desc}</span>'
-                f"</li>"
+_DIGEST_FOOTER = "Each run name links to its page in the portal."
+_IMMEDIATE_NOTE = "Sent straight away. The daily summary still comes tomorrow."
+
+
+def render_qa_digest_text(digest: Any, *, immediate: bool = False) -> str:
+    """Plain-text QA email in Wilson's approved layout (AFX-235)."""
+    lines: list[str] = []
+    actions = digest.actions
+    if actions:
+        lines.append("ACTION NEEDED")
+        lines.extend(f"{i}. {action}" for i, action in enumerate(actions, start=1))
+    else:
+        lines.append("ACTION NEEDED: None")
+    lines += [f"PLATFORM: {digest.platform_line}", ""]
+    if not immediate:
+        lines += ["TODAY IN ONE LINE", digest.summary, ""]
+    if digest.runs:
+        lines.append("YOUR RUNS")
+        for run in digest.runs:
+            head, stats, ready = _digest_run_parts(run)
+            lines += [
+                head,
+                f"  {stats}",
+                f"  Live readiness: {ready}",
+                f"  {paper_run_url(run.run_id)}",
+                "",
+            ]
+    if digest.runs or digest.findings:
+        lines.append("WHAT I FOUND")
+        if not digest.findings:
+            lines.append("Nothing new today.")
+        for i, finding in enumerate(digest.findings, start=1):
+            head, body, ticket = _digest_finding_parts(finding)
+            lines += [f"{i}. {_ensure_stop(head)}", f"   {body}", f"   {ticket}"]
+        if digest.more_findings:
+            lines.append(
+                f"{digest.more_findings} smaller finding(s) are in the stored reports."
             )
-        class_html = (
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            "Divergence classifications</h3>"
-            f'<ul style="margin:0;padding-left:18px;">{"".join(class_html_parts)}</ul>'
-            if class_html_parts
-            else ""
-        )
+        lines.append("")
+    lines.append("TICKETS")
+    for prefix, ident, url, suffix in digest.ticket_lines():
+        link = f" ({url})" if url else ""
+        lines.append(f"{prefix}{ident}{suffix}{link}")
+    lines.append("")
+    if immediate:
+        lines.append(_IMMEDIATE_NOTE)
+    if digest.runs:
+        lines.append(_DIGEST_FOOTER)
+    return "\n".join(lines).rstrip() + "\n"
 
-        wo_html_parts: list[str] = []
-        for idx, w in enumerate(work_orders):
-            title = _escape(getattr(w, "title", "") or "")
-            file_target = _escape(getattr(w, "target_file", "") or "")
-            spec = _escape(getattr(w, "spec", "") or "")
-            ticket_html = ""
-            if filing_results is not None:
-                res = filing_results[idx] if idx < len(filing_results) else None
-                ticket_html = (
-                    f'<div style="color:#374151;font-size:12px;margin-top:4px;">'
-                    f"<strong>Ticket:</strong> {format_filing_result_html(res)}</div>"
-                )
-            wo_html_parts.append(
-                f'<li style="margin:0 0 10px 0;">'
-                f"<strong>{title}</strong>"
-                f"{ticket_html}"
-                f'<div style="color:#6b7280;font-size:12px;">target: '
-                f'<code style="background:#f3f4f6;padding:1px 4px;">{file_target}</code></div>'
-                f'<div style="color:#374151;font-size:13px;margin-top:2px;">{spec}</div>'
-                f"</li>"
+
+def _ensure_stop(text: str) -> str:
+    text = text.strip()
+    return text if not text or text[-1] in ".!?" else f"{text}."
+
+
+_H3 = '<h3 style="margin:20px 0 8px 0;font-size:13px;color:#374151;letter-spacing:0.5px;">'
+
+
+def render_qa_digest_html(digest: Any, *, immediate: bool = False) -> str:
+    """HTML twin of render_qa_digest_text; run names link to the portal."""
+    parts: list[str] = []
+    actions = digest.actions
+    if actions:
+        items = "".join(f"<li>{_escape(a)}</li>" for a in actions)
+        parts.append(
+            '<p style="margin:0;font-weight:600;color:#b91c1c;">ACTION NEEDED</p>'
+            f'<ol style="margin:4px 0 0 0;padding-left:20px;">{items}</ol>'
+        )
+    else:
+        parts.append(
+            '<p style="margin:0;font-weight:600;">ACTION NEEDED: '
+            '<span style="color:#059669;">None</span></p>'
+        )
+    parts.append(
+        f'<p style="margin:6px 0 0 0;"><strong>PLATFORM:</strong> '
+        f"{_escape(digest.platform_line)}</p>"
+    )
+    if not immediate:
+        parts.append(
+            f"{_H3}TODAY IN ONE LINE</h3>"
+            f'<p style="margin:0;line-height:1.5;">{_escape(digest.summary)}</p>'
+        )
+    if digest.runs:
+        parts.append(f"{_H3}YOUR RUNS</h3>")
+        for run in digest.runs:
+            head, stats, ready = _digest_run_parts(run)
+            url = paper_run_url(run.run_id)
+            name = (
+                f'<a href="{_escape(url)}" style="color:#2563eb;font-weight:600;">'
+                f"{_escape(head)}</a>"
+                if url.startswith(("https://", "http://"))
+                else f"<strong>{_escape(head)}</strong>"
             )
-        wo_html = (
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            "Work orders for Platform Engineer</h3>"
-            f'<ul style="margin:0;padding-left:18px;">{"".join(wo_html_parts)}</ul>'
-            if wo_html_parts
-            else ""
-        )
-
-        inner = (
-            f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
-            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
-            f"{class_html}"
-            f"{wo_html}"
-            f"{_render_qa_memory_html(memory_summary)}"
-        )
-
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Quant Analyst",
-            inner=inner,
-        )
-    except Exception:
-        safe = _escape(plaintext_body)
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Quant Analyst",
-            inner=f'<pre style="white-space:pre-wrap;margin:0;">{safe}</pre>',
-        )
-
-
-def render_qa_tech_health_html(
-    report: Any,
-    plaintext_body: str,
-    filing_results: Any = None,
-    *,
-    memory_summary: QAMemorySummary | None = None,
-) -> str:
-    """Render a QA technical-health report as styled HTML.
-
-    Mirrors the divergence template's shape. Duck-typed on
-    `headline`, `summary`, `anomalies` with per-anomaly fields
-    `category`, `severity`, `headline`, `occurrences`, `first_seen`,
-    `sample_log`, `recommended_action`.
-
-    One extra tile vs the divergence template: a `<pre>` sample log
-    line per anomaly so Wilson sees the raw signal without having
-    to open the markdown file.
-    """
-    try:
-        headline = _escape(getattr(report, "headline", "") or "")
-        summary = _escape(getattr(report, "summary", "") or "")
-        anomalies = getattr(report, "anomalies", []) or []
-
-        anomaly_html_parts: list[str] = []
-        for idx, a in enumerate(anomalies):
-            sev = _escape(getattr(a, "severity", "") or "")
-            cat = _escape(getattr(a, "category", "") or "")
-            head = _escape(getattr(a, "headline", "") or "")
-            occ = getattr(a, "occurrences", 0) or 0
-            first = _escape(getattr(a, "first_seen", "") or "")
-            sample = _escape((getattr(a, "sample_log", "") or "")[:400])
-            action = _escape(getattr(a, "recommended_action", "") or "")
-            sev_color = {
-                "critical": "#dc2626",
-                "degraded": "#d97706",
-                "noted": "#6b7280",
-            }.get(sev, "#6b7280")
-            ticket_html = ""
-            if filing_results is not None:
-                res = filing_results[idx] if idx < len(filing_results) else None
-                ticket_html = (
-                    f'<div style="color:#374151;font-size:12px;margin-top:4px;">'
-                    f"<strong>Ticket:</strong> {format_filing_result_html(res)}</div>"
-                )
-            anomaly_html_parts.append(
-                f'<li style="margin:0 0 14px 0;list-style:none;'
-                f'padding:10px 12px;background:#f9fafb;border-left:3px solid {sev_color};">'
-                f'<div><span style="background:{sev_color};color:#fff;'
-                f"padding:1px 7px;border-radius:10px;font-size:11px;"
-                f'margin-right:6px;">{sev}</span>'
-                f'<span style="background:#4f46e5;color:#fff;padding:1px 7px;'
-                f'border-radius:10px;font-size:11px;margin-right:6px;">{cat}</span>'
-                f"<strong>{head}</strong></div>"
-                f"{ticket_html}"
-                f'<div style="color:#6b7280;font-size:12px;margin-top:4px;">'
-                f"{occ}× &middot; first seen {first} &middot; action: {action}</div>"
-                f'<pre style="margin:6px 0 0 0;padding:8px 10px;'
-                f"background:#111827;color:#f9fafb;font-size:11px;"
-                f'overflow-x:auto;border-radius:4px;white-space:pre-wrap;">'
-                f"{sample}</pre>"
-                f"</li>"
+            parts.append(
+                f'<div style="margin:0 0 12px 0;">{name}'
+                f'<div style="margin-left:12px;">{_escape(stats)}</div>'
+                f'<div style="margin-left:12px;">Live readiness: {_escape(ready)}</div>'
+                "</div>"
             )
-        anomaly_html = (
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            "Anomalies</h3>"
-            f'<ul style="margin:0;padding:0;list-style:none;">'
-            f"{''.join(anomaly_html_parts)}</ul>"
-            if anomaly_html_parts
-            else (
-                '<p style="color:#059669;margin:16px 0 0 0;">'
-                "No anomalies classified in this window.</p>"
+    if digest.runs or digest.findings:
+        parts.append(f"{_H3}WHAT I FOUND</h3>")
+        if not digest.findings:
+            parts.append('<p style="margin:0;">Nothing new today.</p>')
+        else:
+            items = "".join(
+                f'<li style="margin:0 0 8px 0;"><strong>{_escape(_ensure_stop(h))}</strong>'
+                f"<div>{_escape(b)}</div><div>{_escape(t)}</div></li>"
+                for h, b, t in map(_digest_finding_parts, digest.findings)
             )
+            parts.append(f'<ol style="margin:0;padding-left:20px;">{items}</ol>')
+        if digest.more_findings:
+            parts.append(
+                f'<p style="margin:4px 0 0 0;color:#6b7280;">{digest.more_findings} '
+                "smaller finding(s) are in the stored reports.</p>"
+            )
+    parts.append(f"{_H3}TICKETS</h3>")
+    for prefix, ident, url, suffix in digest.ticket_lines():
+        ticket = _escape(ident)
+        if ident and url:
+            ticket = f'<a href="{_escape(url)}" style="color:#2563eb;">{ticket}</a>'
+        parts.append(
+            f'<div style="margin:0 0 4px 0;">{_escape(prefix)}{ticket}{_escape(suffix)}</div>'
         )
-
-        inner = (
-            f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
-            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
-            f"{anomaly_html}"
-            f"{_render_qa_memory_html(memory_summary)}"
+    notes = ([_IMMEDIATE_NOTE] if immediate else []) + (
+        [_DIGEST_FOOTER] if digest.runs else []
+    )
+    if notes:
+        parts.append(
+            '<p style="margin:16px 0 0 0;color:#6b7280;font-size:12px;">'
+            f"{' '.join(_escape(n) for n in notes)}</p>"
         )
-
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Quant Analyst &middot; Technical Health",
-            inner=inner,
-        )
-    except Exception:
-        safe = _escape(plaintext_body)
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Quant Analyst &middot; Technical Health",
-            inner=f'<pre style="white-space:pre-wrap;margin:0;">{safe}</pre>',
-        )
+    return _EMAIL_SHELL.format(
+        env_pill=_env_pill_html(),
+        role_label="Quant Analyst",
+        inner="".join(parts),
+    )
 
 
 def render_pe_proposal_html(
