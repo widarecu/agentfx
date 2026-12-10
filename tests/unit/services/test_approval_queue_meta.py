@@ -22,11 +22,14 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from fastapi import BackgroundTasks, HTTPException
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import Session
 
 from agentfx.api import models
 from agentfx.api.core.database import Base
+from agentfx.api.routers.paper import approve_paper_run
+from agentfx.api.schemas.paper import DeployPaperRequest
 from agentfx.api.services import paper as paper_service
 
 
@@ -352,3 +355,59 @@ def test_meta_ignores_other_users_evolutions(db):
     assert result.meta.evolution_run_count == 0
     assert result.meta.total_genomes == 0
     assert result.meta.passed_count == 0
+
+
+@pytest.mark.parametrize(
+    "existing_status",
+    [
+        models.RunStatus.APPROVED,
+        models.RunStatus.RUNNING,
+        models.RunStatus.AWAITING_APPROVAL,
+        models.RunStatus.HALTED_MANUAL,
+        models.RunStatus.COMPLETED,
+    ],
+)
+def test_approval_refuses_redeployment_on_another_account_even_after_run_ends(
+    db, existing_status
+):
+    user = _make_user(db)
+    evo = _make_run(db, user.id, "evorun_redeploy")
+    genome = _make_genome(db, evo.id, 1, validator_passed=True)
+    first_account, second_account = "101-004-00000-001", "101-004-00000-002"
+    db.add(
+        models.UserOandaCredentials(
+            user_id=user.id,
+            oanda_api_key_encrypted=b"stub",
+            verified_at=datetime.now(UTC),
+            accounts=[
+                models.UserOandaAccount(oanda_account_id=account, currency="USD")
+                for account in (first_account, second_account)
+            ],
+        )
+    )
+    db.commit()
+    body = DeployPaperRequest(
+        strategy_genome_id=genome.id,
+        instrument="EUR_USD",
+        granularity="H1",
+        oanda_account_id=first_account,
+    )
+    existing_run = paper_service.approve_and_deploy(db, body, current_user=user)
+    existing_run.status = existing_status
+    db.commit()
+    assert paper_service.list_approval_queue_for_user(db, user.id).items == []
+
+    background_tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as exc:
+        approve_paper_run(
+            body.model_copy(update={"oanda_account_id": second_account}),
+            background_tasks,
+            db,
+            user,
+        )
+
+    assert exc.value.status_code == 400
+    assert "already has a paper run" in exc.value.detail
+    assert existing_run.id in exc.value.detail
+    assert db.query(models.Run).count() == 1
+    assert background_tasks.tasks == []

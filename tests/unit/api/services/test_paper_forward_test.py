@@ -113,6 +113,8 @@ class TestApproveLocksForwardTestContract:
             oanda_account_id="101-004-00000-001",
         )
         db = MagicMock()
+        history_query = db.query.return_value.filter.return_value.order_by.return_value
+        history_query.first.return_value = None
         added: list[object] = []
         db.add.side_effect = added.append
 

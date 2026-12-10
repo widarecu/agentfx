@@ -128,6 +128,7 @@ class MockPersister:
         validation_dsr: dict[str, Any] | None = None,
         validation_holdout: dict[str, Any] | None = None,
         validation_robustness: dict[str, Any] | None = None,
+        walk_forward_checks: list[dict[str, Any]] | None = None,
     ) -> None:
         self.validations.append(
             {
@@ -138,6 +139,7 @@ class MockPersister:
                 "validation_dsr": validation_dsr,
                 "validation_holdout": validation_holdout,
                 "validation_robustness": validation_robustness,
+                "walk_forward_checks": walk_forward_checks,
             }
         )
 

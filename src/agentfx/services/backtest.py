@@ -737,6 +737,58 @@ _candle_cache: ContextVar[dict[tuple, pd.DataFrame] | None] = ContextVar(
 )
 
 
+class IncompleteCandleWindow(FileNotFoundError):
+    pass
+
+
+def _check_candle_coverage(
+    timestamps: pd.DatetimeIndex, granularity: str, start: datetime, end: datetime
+) -> None:
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+    from agentfx.api.workers.market_calendar import (
+        FX_ROLLOVER_NY,
+        NEW_YORK,
+        market_closure_at,
+    )
+
+    granularity = granularity.upper()
+    seconds = GRANULARITY_SECONDS.get(granularity)
+    if seconds is None:
+        raise IncompleteCandleWindow(f"cannot verify candle coverage for {granularity}")
+    if timestamps.empty:
+        raise IncompleteCandleWindow("window contains no candles")
+
+    start_utc, end_utc = pd.to_datetime([start, end], utc=True)
+    if seconds <= 3600:
+        step = pd.Timedelta(seconds=seconds)
+        expected = pd.date_range(start_utc.ceil(step), end_utc, freq=step)
+    else:
+        # OANDA's default daily alignment is 17:00 New York. Generate the
+        # grid in wall time before localizing so the DST shift is not a gap.
+        rollover = pd.Timedelta(hours=FX_ROLLOVER_NY.hour)
+        local_start, local_end = (
+            t.tz_convert(NEW_YORK).tz_localize(None) - rollover
+            for t in (start_utc, end_utc)
+        )
+        if granularity in ("W", "M"):
+            # Default weekly alignment is Friday; monthly starts on day 1.
+            freq = "W-FRI" if granularity == "W" else "MS"
+            aligned = pd.date_range(local_start.normalize(), local_end, freq=freq)
+        else:
+            step = pd.Timedelta(seconds=seconds)
+            aligned = pd.date_range(local_start.ceil(step), local_end, freq=step)
+        expected = (
+            (aligned[aligned >= local_start] + rollover)
+            .tz_localize(NEW_YORK, ambiguous="NaT", nonexistent="NaT")
+            .dropna()
+            .tz_convert("UTC")
+        )
+
+    for missing in expected.difference(timestamps):
+        if granularity in ("W", "M") or not market_closure_at(missing)[0]:
+            raise IncompleteCandleWindow(f"missing {granularity} candle at {missing}")
+
+
 @contextmanager
 def reuse_candles() -> Iterator[None]:
     """Within this block, ``run_backtest_from_db`` loads each candle
@@ -767,6 +819,7 @@ def run_backtest_from_db(
     position_size: int = 10000,
     leverage: int = DEFAULT_LEVERAGE,
     require_full_window: bool = False,
+    require_complete_coverage: bool = False,
 ) -> dict[str, Any]:
     """Run backtest using candle data from PostgreSQL database.
 
@@ -788,6 +841,7 @@ def run_backtest_from_db(
         capture_signals: If True, capture trade signals for visualization
         account_balance: Starting account balance in dollars
         position_size: Position size in units (10000 = 0.1 lot)
+        require_complete_coverage: Refuse windows missing scheduled OANDA candles.
 
     Returns:
         dict with backtest results including:
@@ -820,7 +874,15 @@ def run_backtest_from_db(
 
     # Load data from database (once per window inside `reuse_candles`)
     cache = _candle_cache.get()
-    cache_key = (instrument, granularity, start, end, require_full_window)
+    require_full_window |= require_complete_coverage
+    cache_key = (
+        instrument,
+        granularity,
+        start,
+        end,
+        require_full_window,
+        require_complete_coverage,
+    )
     if cache is not None and cache_key in cache:
         df = cache[cache_key]
     else:
@@ -831,6 +893,12 @@ def run_backtest_from_db(
             end=end,
             **({"require_full_window": True} if require_full_window else {}),
         )
+        if require_complete_coverage:
+            if start is None or end is None:
+                raise ValueError(
+                    "complete candle coverage requires explicit window bounds"
+                )
+            _check_candle_coverage(df.index, granularity, start, end)
         if cache is not None:
             cache[cache_key] = df
 

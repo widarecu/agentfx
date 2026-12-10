@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 import pytest
 
 from agentfx.agents.fleet import quant_analyst as qa
+from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 
 pytestmark = pytest.mark.unit
 
@@ -130,9 +131,11 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
         EvidenceCall,
         Run,
         RunEnvironment,
+        StrategyGenome,
         Trade,
         ValidationFold,
     )
+    from agentfx.api.models.evolution import GenomeOrigin
 
     entered = datetime(2026, 11, 20, tzinfo=UTC)
     exited = datetime(2026, 11, 21, tzinfo=UTC)
@@ -145,6 +148,14 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
                 pair="AUD_USD",
                 environment=RunEnvironment.PAPER,
                 parameters={"granularity": "M30"},
+            ),
+            StrategyGenome(
+                id="genome_1",
+                generation_id="gen1",
+                origin=GenomeOrigin.SEED,
+                dsl_json={},
+                validator_passed=True,
+                validation_dsr={"passed": True, "reason": "Deflated Sharpe passed"},
             ),
             Trade(
                 id="trade_1",
@@ -165,6 +176,7 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
                 fold_end=entered,
                 is_oos=True,
                 passed_gate_b=True,
+                cagr=0.08,
             ),
         ]
     )
@@ -177,6 +189,20 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
     assert snapshot["trades_recent"][0]["exit_time"] == exited.isoformat()
     assert snapshot["genome"]["id"] == "genome_1"
     assert snapshot["genome"]["validation_time"] == validated.isoformat()
+    [fold] = snapshot["validation_folds"]
+    assert fold["flag_rule"] == "earlier_rule_not_comparable"
+    assert fold["cagr"] == 0.08
+    assert "passed_gate_b" not in fold
+    validation = snapshot["validation"]
+    assert validation["passed"] is True
+    assert validation["validated_at"] == validated.isoformat().replace("+00:00", "Z")
+    assert {check["name"]: check["status"] for check in validation["checks"]} == {
+        "aggregate_oos_gate_b": "not_recorded",
+        "oos_fold_floor": "not_recorded",
+        "deflated_sharpe": "passed",
+        "parameter_robustness": "not_recorded",
+        "sealed_holdout": "not_recorded",
+    }
     calls = evidence_db.query(EvidenceCall).order_by(EvidenceCall.id).all()
     assert [
         (call.agent, call.question["endpoint"], call.item_count) for call in calls
@@ -194,6 +220,58 @@ def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db
     assert qa.observe(0, "Exit", [exit_id], snapshot).evidence == (
         qa.FindingEvidence(exit_id, exited.isoformat(), -7),
     )
+
+
+@pytest.mark.parametrize("min_hold_bars, expected", [(0, False), (10, True)])
+def test_snapshot_marks_stop_exit_against_deployed_strategy(
+    evidence_db, min_hold_bars, expected
+):
+    from agentfx.api.models import DecisionLog, Run, RunEnvironment, Trade
+
+    entered = datetime(2026, 12, 9, tzinfo=UTC)
+    exited = entered + timedelta(hours=5)
+    spec = MA_CROSSOVER_SEED.model_dump()
+    spec["exit"].update(stop_pips=9, min_hold_bars=min_hold_bars, eval_mode="wick")
+    evidence_db.add_all(
+        [
+            Run(
+                id="r1",
+                pair="AUD_USD",
+                environment=RunEnvironment.PAPER,
+                parameters={"granularity": "M30", "dsl_json": spec},
+            ),
+            Trade(
+                id="tr1",
+                run_id="r1",
+                entry_timestamp=entered,
+                exit_timestamp=exited,
+                entry_price=0.6600,
+                exit_price=0.6558,
+                exit_reason="stop",
+                side="buy",
+                quantity=100,
+            ),
+        ]
+    )
+    if min_hold_bars:
+        evidence_db.add(
+            DecisionLog(
+                id="hold_close",
+                agent_type="PAPER_RUNNER",
+                action="USER_POSITION_CLOSED",
+                created_at=exited,
+                outputs_json={
+                    "paper_run_id": "r1",
+                    "closed_trade_count": 1,
+                    "close_reason": "min_hold ended with price 0.65580 already past stop level 0.65910",
+                },
+            )
+        )
+    evidence_db.commit()
+
+    [trade] = qa._snapshot_run(evidence_db, run_id="r1")["trades_recent"]
+    assert trade["exit_distance_pips"] == 42
+    assert trade["follows_configuration"] is expected
 
 
 def test_evidence_timestamp_fallbacks_from_run_and_log_capture(

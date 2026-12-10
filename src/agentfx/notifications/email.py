@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 if TYPE_CHECKING:
+    from agentfx.agents.fleet.pm_brief import BriefLine, MorningEmail
     from agentfx.agents.fleet.qa_memory_summary import QAMemorySummary
 
 logger = logging.getLogger(__name__)
@@ -309,6 +310,11 @@ def _infer_portal_base_url() -> str | None:
     return None
 
 
+def portal_url(path: str, *, portal_base_url: str | None = None) -> str:
+    base = portal_base_url or _infer_portal_base_url()
+    return f"{base.rstrip('/')}{path}" if base else path
+
+
 def approval_row_url(genome_id: str, *, portal_base_url: str | None = None) -> str:
     """Deep link to one genome's row on the approval queue (AFX-38).
 
@@ -322,9 +328,8 @@ def approval_row_url(genome_id: str, *, portal_base_url: str | None = None) -> s
     inferred from ENVIRONMENT like the paper-run alerts); otherwise the
     bare path, so plain-text renders still say where to go.
     """
-    base = portal_base_url or _infer_portal_base_url()
     path = f"/paper/approvals/{quote(genome_id, safe='')}"
-    return f"{base.rstrip('/')}{path}" if base else path
+    return portal_url(path, portal_base_url=portal_base_url)
 
 
 def paper_run_url(run_id: str, *, portal_base_url: str | None = None) -> str:
@@ -599,227 +604,38 @@ def _escape(text: str) -> str:
     )
 
 
-def _genome_refs_html(refs: list[dict[str, Any]] | None) -> str:
-    """AFX-38: one line per genome a recommendation / action names.
+def render_pm_brief_html(brief: MorningEmail, plaintext_body: str) -> str:
+    """Render the same sections as the plain-text PM email."""
 
-    Each ref (resolved by `portfolio_manager._genome_refs`) carries
-    `id`, `verified`, `pair`, `granularity`, `fitness`, `approval_url`.
-    Renders the FULL id — genome ids share long prefixes (every genome
-    of a run shares its first ~36 chars), so a truncated id doesn't
-    identify the row. Verified refs show DB-sourced facts so Wilson can
-    sanity-check that the id matches PM's prose; ids PM wasn't shown
-    get a warning instead. Returns "" when there's nothing to show.
-    """
-    if not refs:
-        return ""
-    lines: list[str] = []
-    for ref in refs:
-        gid = _escape(str(ref.get("id") or ""))
-        if not gid:
-            continue
-        if ref.get("verified"):
-            facts = " ".join(
-                _escape(str(v)) for v in (ref.get("pair"), ref.get("granularity")) if v
-            )
-            fitness = ref.get("fitness")
-            if isinstance(fitness, (int, float)):
-                facts += f" &middot; fitness {fitness:.3f}"
-            note = f'<span style="color:#6b7280;"> {facts}</span>' if facts else ""
-        else:
-            note = (
-                '<span style="color:#d97706;"> &#9888; not in today\'s snapshot '
-                "&mdash; double-check before approving</span>"
-            )
-        url = str(ref.get("approval_url") or "")
-        if url.startswith(("https://", "http://")):
-            link = (
-                f' &middot; <a href="{_escape(url)}" '
-                f'style="color:#059669;font-weight:600;">Open approval row &rarr;</a>'
-            )
-        elif url:
-            # No portal base URL known: a relative href is dead in a
-            # mail client, so show the path as text.
-            link = f" &middot; <code>{_escape(url)}</code>"
-        else:
-            link = ""
-        lines.append(
-            f'<div style="color:#374151;font-size:12px;margin-top:4px;">Genome: '
-            f'<code style="background:#f3f4f6;padding:1px 4px;font-size:11px;'
-            f'word-break:break-all;">{gid}</code>{note}{link}</div>'
-        )
-    return "".join(lines)
+    def render_line(line: BriefLine) -> str:
+        text = _escape(line.text)
+        if line.url:
+            text += f' <a href="{_escape(line.url)}">{_escape(line.link_label)}</a>'
+        return text.strip()
 
-
-def render_pm_brief_html(
-    brief: Any,
-    plaintext_body: str,
-    scheduling_results: list[dict[str, Any]] | None = None,
-    recommendation_genome_refs: list[list[dict[str, Any]]] | None = None,
-) -> str:
-    """Render a `PMBrief` as styled HTML for the fleet email.
-
-    Takes `Any` on the type signature to avoid an import cycle —
-    the caller is `agents.fleet.portfolio_manager` and the model
-    class lives there. The function only reads duck-typed
-    attributes (`headline`, `summary`, `recommendations`,
-    `concerns`).
-
-    `scheduling_results` (v0.8.1): the per-action outcomes from
-    PM's evolution-scheduling tool invocations this tick. When
-    non-empty, rendered as a dedicated section with accept/reject
-    badges and the launched `evo_run_id` so Wilson can trace back
-    to the actual evolution. A result's optional `genome_refs`
-    (AFX-38) renders like `recommendation_genome_refs` below.
-
-    `recommendation_genome_refs` (AFX-38): parallel to
-    `brief.recommendations` — entry *i* lists the genomes
-    recommendation *i* names (see `_genome_refs_html`), rendered under
-    its rationale with a deep link to each approval row. Missing /
-    short lists render as no refs.
-
-    `plaintext_body` is accepted but unused in the main render
-    path — only shown as fallback if an exception breaks the
-    structured render.
-    """
     try:
-        headline = _escape(getattr(brief, "headline", "") or "")
-        summary = _escape(getattr(brief, "summary", "") or "")
-        recs = getattr(brief, "recommendations", []) or []
-        concerns = getattr(brief, "concerns", []) or []
-        rec_refs = recommendation_genome_refs or []
-
-        rec_html_parts: list[str] = []
-        for i, r in enumerate(recs):
-            prio = _escape(getattr(r, "priority", "") or "")
-            head = _escape(getattr(r, "headline", "") or "")
-            why = _escape(getattr(r, "rationale", "") or "")
-            refs_html = _genome_refs_html(rec_refs[i] if i < len(rec_refs) else None)
-            prio_color = {
-                "now": "#dc2626",
-                "this_week": "#d97706",
-                "watch": "#6b7280",
-            }.get(prio, "#6b7280")
-            rec_html_parts.append(
-                f'<li style="margin:0 0 10px 0;">'
-                f'<span style="background:{prio_color};color:#fff;'
-                f"padding:1px 7px;border-radius:10px;font-size:11px;"
-                f'margin-right:6px;">{prio}</span>'
-                f"<strong>{head}</strong>"
-                f'<div style="color:#6b7280;font-size:13px;margin-top:2px;">{why}</div>'
-                f"{refs_html}"
-                f"</li>"
+        sections = []
+        for heading, lines in brief.sections():
+            if len(lines) == 1 and not (
+                heading == "DECISIONS FOR YOU" and brief.decisions
+            ):
+                content = f"<p>{render_line(lines[0])}</p>"
+            else:
+                tag = "ol" if heading == "DECISIONS FOR YOU" else "ul"
+                items = "".join(f"<li>{render_line(line)}</li>" for line in lines)
+                content = f"<{tag}>{items}</{tag}>"
+            sections.append(
+                f'<h3 style="margin:20px 0 10px;font-size:14px;color:#374151;">'
+                f"{heading}</h3>{content}"
             )
-        rec_html = (
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            "Recommendations</h3>"
-            f'<ul style="margin:0;padding-left:18px;">{"".join(rec_html_parts)}</ul>'
-            if rec_html_parts
-            else ""
-        )
-
-        concern_html_parts: list[str] = []
-        for c in concerns:
-            sev = _escape(getattr(c, "severity", "") or "")
-            desc = _escape(getattr(c, "description", "") or "")
-            sev_color = {
-                "blocker": "#dc2626",
-                "degraded": "#d97706",
-                "noted": "#6b7280",
-            }.get(sev, "#6b7280")
-            concern_html_parts.append(
-                f'<li style="margin:0 0 8px 0;">'
-                f'<span style="background:{sev_color};color:#fff;'
-                f"padding:1px 7px;border-radius:10px;font-size:11px;"
-                f'margin-right:6px;">{sev}</span>'
-                f"{desc}</li>"
-            )
-        concern_html = (
-            '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-            "Concerns</h3>"
-            f'<ul style="margin:0;padding-left:18px;">{"".join(concern_html_parts)}</ul>'
-            if concern_html_parts
-            else ""
-        )
-
-        scheduling_html = _render_scheduling_results_html(scheduling_results)
-
-        inner = (
-            f'<h2 style="margin:0 0 8px 0;font-size:20px;color:#111827;">{headline}</h2>'
-            f'<p style="margin:0 0 16px 0;line-height:1.5;color:#374151;">{summary}</p>'
-            f"{rec_html}"
-            f"{concern_html}"
-            f"{scheduling_html}"
-        )
-
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Portfolio Manager",
-            inner=inner,
-        )
+        inner = "".join(sections) + f"<p>{render_line(brief.details)}</p>"
     except Exception:
-        # Rendering must not break the send — fall back to a plain
-        # <pre> dump of the plaintext body wrapped in the shell.
-        safe = _escape(plaintext_body)
-        return _EMAIL_SHELL.format(
-            env_pill=_env_pill_html(),
-            role_label="Portfolio Manager",
-            inner=f'<pre style="white-space:pre-wrap;margin:0;">{safe}</pre>',
-        )
+        inner = f'<pre style="white-space:pre-wrap;margin:0;">{_escape(plaintext_body)}</pre>'
 
-
-def _render_scheduling_results_html(
-    results: list[dict[str, Any]] | None,
-) -> str:
-    """Render the "evolution actions executed this tick" section.
-
-    Returns an empty string when PM scheduled nothing — the
-    section only appears when it actually has content.
-    """
-    if not results:
-        return ""
-    parts: list[str] = []
-    for r in results:
-        pair = _escape(r.get("pair") or "")
-        gran = _escape(r.get("granularity") or "")
-        priority = _escape(r.get("priority") or "")
-        rationale = _escape(r.get("rationale") or "")
-        impact = _escape(r.get("expected_profit_impact") or "")
-        # AFX-38: a rationale naming a specific genome gets its id +
-        # approval link even when the action was skipped (whose
-        # rationale isn't otherwise shown).
-        refs_html = _genome_refs_html(r.get("genome_refs"))
-        if r.get("accepted"):
-            evo_id = _escape(r.get("evo_run_id") or "")
-            parts.append(
-                f'<li style="margin:0 0 10px 0;">'
-                f'<span style="background:#059669;color:#fff;padding:1px 7px;'
-                f'border-radius:10px;font-size:11px;margin-right:6px;">started</span>'
-                f"<strong>{pair}/{gran}</strong> "
-                f'<code style="background:#f3f4f6;padding:1px 4px;font-size:11px;">'
-                f"{evo_id}</code>"
-                f'<div style="color:#6b7280;font-size:13px;margin-top:4px;">'
-                f"<em>Why:</em> {rationale}</div>"
-                f'<div style="color:#6b7280;font-size:13px;">'
-                f"<em>Expected:</em> {impact}</div>"
-                f"{refs_html}"
-                f"</li>"
-            )
-        else:
-            reason = _escape(r.get("reason") or "")
-            parts.append(
-                f'<li style="margin:0 0 10px 0;">'
-                f'<span style="background:#6b7280;color:#fff;padding:1px 7px;'
-                f'border-radius:10px;font-size:11px;margin-right:6px;">skipped</span>'
-                f"<strong>{pair}/{gran}</strong> "
-                f'<span style="color:#6b7280;">(priority={priority}, '
-                f"reason: <code>{reason}</code>)</span>"
-                f"{refs_html}"
-                f"</li>"
-            )
-    return (
-        '<h3 style="margin:20px 0 10px 0;font-size:14px;color:#374151;">'
-        "Evolution actions executed this tick</h3>"
-        f'<ul style="margin:0;padding-left:18px;">{"".join(parts)}</ul>'
+    return _EMAIL_SHELL.format(
+        env_pill=_env_pill_html(),
+        role_label="Portfolio Manager",
+        inner=inner,
     )
 
 

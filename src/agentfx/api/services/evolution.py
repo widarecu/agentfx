@@ -89,6 +89,26 @@ def generate_validation_fold_id(genome_id: str, fold_index: int) -> str:
     return f"fold_{genome_id}_{fold_index}"
 
 
+def validation_fold_values(genome_id: str, fe: FoldEvaluation) -> dict[str, Any]:
+    return {
+        "id": generate_validation_fold_id(genome_id, fe.fold.index),
+        "genome_id": genome_id,
+        "fold_index": fe.fold.index,
+        "fold_start": fe.fold.start,
+        "fold_end": fe.fold.end,
+        "is_oos": fe.fold.is_oos,
+        "sharpe": fe.metrics.get("sharpe"),
+        "max_drawdown": fe.metrics.get("max_drawdown"),
+        "hit_rate": fe.metrics.get("hit_rate"),
+        "n_trades": fe.metrics.get("n_trades"),
+        "cagr": fe.metrics.get("cagr"),
+        "passed_gate_b": fe.passed_gate_b,
+        "regime_volatility": fe.regime.volatility if fe.regime is not None else None,
+        "regime_trend": fe.regime.trend if fe.regime is not None else None,
+        "regime_direction": fe.regime.direction if fe.regime is not None else None,
+    }
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # Run CRUD
 # ─────────────────────────────────────────────────────────────────────────
@@ -1262,6 +1282,15 @@ class SqlAlchemyPersister:
                     for genome_id in genome_ids
                 ],
             )
+        trial_count = self.count_validation_attempts(instrument, granularity, window)
+        self.db.commit()
+        return trial_count
+
+    def count_validation_attempts(
+        self, instrument: str, granularity: str, window: tuple[datetime, datetime]
+    ) -> int:
+        start, end = map(_as_utc, window)
+        attempt = models.ValidationAttempt
         windows = self.db.execute(
             select(attempt.oos_start, attempt.oos_end, func.count())
             .where(
@@ -1272,13 +1301,11 @@ class SqlAlchemyPersister:
             )
             .group_by(attempt.oos_start, attempt.oos_end)
         )
-        trial_count = sum(
+        return sum(
             count
             for other_start, other_end, count in windows
             if _shares_dsr_window(start, end, _as_utc(other_start), _as_utc(other_end))
         )
-        self.db.commit()
-        return trial_count
 
     def save_validation(
         self,
@@ -1290,6 +1317,7 @@ class SqlAlchemyPersister:
         validation_dsr: dict[str, Any] | None = None,
         validation_holdout: dict[str, Any] | None = None,
         validation_robustness: dict[str, Any] | None = None,
+        walk_forward_checks: list[dict[str, Any]] | None = None,
     ) -> None:
         # Persist each fold row
         for fe in folds:
@@ -1302,31 +1330,7 @@ class SqlAlchemyPersister:
             if existing is not None:
                 continue
 
-            row = models.ValidationFold(
-                id=fold_id,
-                genome_id=genome_id,
-                fold_index=fe.fold.index,
-                fold_start=fe.fold.start,
-                fold_end=fe.fold.end,
-                is_oos=fe.fold.is_oos,
-                sharpe=fe.metrics.get("sharpe"),
-                max_drawdown=fe.metrics.get("max_drawdown"),
-                hit_rate=fe.metrics.get("hit_rate"),
-                n_trades=fe.metrics.get("n_trades"),
-                cagr=fe.metrics.get("cagr"),
-                passed_gate_b=fe.passed_gate_b,
-                # v0.4.0: per-fold regime label. None when the orchestrator
-                # couldn't compute it (e.g. candle load failed) — the UI
-                # renders "—" in that case.
-                regime_volatility=(
-                    fe.regime.volatility if fe.regime is not None else None
-                ),
-                regime_trend=(fe.regime.trend if fe.regime is not None else None),
-                regime_direction=(
-                    fe.regime.direction if fe.regime is not None else None
-                ),
-            )
-            self.db.add(row)
+            self.db.add(models.ValidationFold(**validation_fold_values(genome_id, fe)))
 
         # Update the genome's validator status
         genome = (
@@ -1340,6 +1344,15 @@ class SqlAlchemyPersister:
             genome.validation_dsr = validation_dsr
             genome.validation_holdout = validation_holdout
             genome.validation_robustness = validation_robustness
+            genome.validation_walk_forward = (
+                {
+                    "validated_at": datetime.now(UTC).isoformat(),
+                    "passed": validator_passed,
+                    "checks": walk_forward_checks,
+                }
+                if walk_forward_checks is not None
+                else None
+            )
 
         # Close this genome's holdout claim with the verdict. A claim whose
         # backtest crashed stays open (passed NULL): spent, no verdict.

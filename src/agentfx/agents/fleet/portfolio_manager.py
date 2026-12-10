@@ -5,8 +5,8 @@ platform state + recent PM decisions, calls Claude Haiku 4.5 for a
 structured morning brief, writes it to `agent_memory/scoreboard.md`
 plus the `agent_decisions` DB table plus Wilson's inbox.
 
-Still read-only — PM has no action tools yet (scheduling arrives in
-v0.8.1, approval authority in v0.8.2). The brief is pure advice.
+The scheduler can start eligible evolution runs from the brief.
+Trading and deployment recommendations remain advisory.
 
 Phase B vs Phase A:
 - Phase A: deterministic 6-line stub body; no LLM call; proved the
@@ -31,9 +31,9 @@ import logging
 import re
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet.llm import LLMCallResult, structured_call
@@ -42,8 +42,10 @@ from agentfx.agents.fleet.memory import (
     record_decision,
     write_memory_file,
 )
+from agentfx.agents.fleet.pm_brief import MorningEmail, build_morning_email
 from agentfx.agents.fleet.pm_scheduler import (
     PMEvolutionAction,
+    _resolve_owner_user_id,
     build_scheduling_context,
     evolutions_remaining_today,
     schedule_evolution_from_pm_action,
@@ -99,6 +101,8 @@ class PMRecommendation(BaseModel):
     empty strings cleanly.
     """
 
+    model_config = ConfigDict(json_schema_extra={"required": ["destination"]})
+
     priority: str = Field(
         default="watch",
         description=(
@@ -113,16 +117,18 @@ class PMRecommendation(BaseModel):
         default="",
         description="Why — tie back to a specific state snapshot fact or prior decision.",
     )
+    destination: Literal["", "approvals", "paper", "search"] = Field(
+        default="",
+        description=(
+            "Where Wilson can act: approvals, paper trading, or strategy searches. "
+            "Leave empty when there is no action in the portal."
+        ),
+    )
     genome_id: str = Field(
         default="",
         description=(
-            "AFX-38: when this recommendation is about one specific genome "
-            "(deploy / approve it to paper, kill it), that genome's FULL id "
-            "copied verbatim from the snapshot "
-            "(`validated_genomes[].id` or "
-            "`evolution_scheduling_context.per_pair_coverage[]"
-            ".current_best_genome_id`). Empty string otherwise. Never "
-            "invent or shorten an id."
+            "Internal reference for a specific strategy: copy its id from the "
+            "snapshot into this field only. Never put the id in the prose."
         ),
     )
 
@@ -161,7 +167,7 @@ class PMBrief(BaseModel):
     recommendations: list[PMRecommendation] = Field(
         default_factory=list,
         description=(
-            "Concrete suggestions for Wilson. Zero to four — never pad. "
+            "Concrete decisions for Wilson. Zero to three — never pad. "
             "Each must trace to profit-chain progression per the plan."
         ),
     )
@@ -218,7 +224,9 @@ def run_morning_brief_if_due(*, db: Session, now: datetime | None = None) -> Non
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _snapshot_platform_state(db: Session) -> dict[str, Any]:
+def _snapshot_platform_state(
+    db: Session, *, approval_queues: dict[int, dict[str, StrategyGenome]] | None = None
+) -> dict[str, Any]:
     """Collect the context the PM reasons over.
 
     Deliberately broader than Phase A — Haiku needs enough signal to
@@ -278,9 +286,19 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
     )
 
     trading_ids = {run.genome_id for run in active_runs if run.genome_id}
-    genomes = _validated_genomes(db, month_ago=month_ago, trading_ids=trading_ids)
+    genomes, waiting_ids = _validated_genomes(
+        db,
+        month_ago=month_ago,
+        trading_ids=trading_ids,
+        approval_queues=approval_queues if approval_queues is not None else {},
+    )
 
     scheduling_context = build_scheduling_context(db)
+    for row in scheduling_context["per_pair_coverage"]:
+        if genome_id := row["current_best_genome_id"]:
+            row["current_best_genome_deployment_status"] = _deployment_status(
+                genome_id, trading_ids, waiting_ids
+            )
 
     return {
         "as_of_utc": now.isoformat(),
@@ -312,20 +330,24 @@ def _snapshot_platform_state(db: Session) -> dict[str, Any]:
             "failed": evo_last_7d_failed,
         },
         "validated_genomes": genomes,
+        "approval_queue_genome_ids": sorted(waiting_ids),
         "evolution_scheduling_context": scheduling_context,
     }
 
 
 def _validated_genomes(
-    db: Session, *, month_ago: datetime, trading_ids: set[str]
-) -> list[dict[str, Any]]:
+    db: Session,
+    *,
+    month_ago: datetime,
+    trading_ids: set[str],
+    approval_queues: dict[int, dict[str, StrategyGenome]],
+) -> tuple[list[dict[str, Any]], set[str]]:
     validated = (
         db.query(
             StrategyGenome.id,
             StrategyGenome.fitness,
             EvolutionRun.instrument,
             EvolutionRun.granularity,
-            EvolutionRun.created_by,
         )
         .join(Generation, Generation.id == StrategyGenome.generation_id)
         .join(EvolutionRun, EvolutionRun.id == Generation.run_id)
@@ -346,15 +368,16 @@ def _validated_genomes(
         else []
     )
     genomes = [*recent, *older_or_lower_ranked]
-    owners = {
-        g.created_by
-        for g in genomes
-        if g.created_by is not None and g.id not in trading_ids
-    }
+    owners = (
+        validated.with_entities(EvolutionRun.created_by)
+        .filter(EvolutionRun.created_by.isnot(None))
+        .distinct()
+        .all()
+    )
     waiting_ids = {
-        item.id
-        for owner in owners
-        for item in list_approval_queue_for_user(db, owner).items
+        gid
+        for (owner,) in owners
+        for gid in _approval_queue(db, owner, approval_queues)
     }
     return [
         {
@@ -362,16 +385,26 @@ def _validated_genomes(
             "fitness": float(g.fitness) if g.fitness is not None else None,
             "pair": g.instrument,
             "granularity": g.granularity,
-            "deployment_status": (
-                "trading"
-                if g.id in trading_ids
-                else "waiting_for_approval"
-                if g.id in waiting_ids
-                else "neither"
-            ),
+            "deployment_status": _deployment_status(g.id, trading_ids, waiting_ids),
         }
         for g in genomes
-    ]
+    ], waiting_ids
+
+
+def _deployment_status(
+    genome_id: str, trading_ids: set[str], waiting_ids: set[str]
+) -> str:
+    if genome_id in trading_ids:
+        return "trading"
+    return "waiting_for_approval" if genome_id in waiting_ids else "neither"
+
+
+def _approval_queue(
+    db: Session, owner: int, queues: dict[int, dict[str, StrategyGenome]]
+) -> dict[str, StrategyGenome]:
+    if owner not in queues:
+        queues[owner] = {g.id: g for g in list_approval_queue_for_user(db, owner).items}
+    return queues[owner]
 
 
 def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
@@ -396,6 +429,9 @@ def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
         out.append(
             {
                 "when_utc": row.created_at.isoformat() if row.created_at else None,
+                "actions_through_utc": output.get("actions_through_utc")
+                if isinstance(output, dict)
+                else None,
                 "headline": brief.get("headline"),
                 "summary": brief.get("summary"),
                 "outcome_grade": row.outcome_grade,
@@ -411,30 +447,20 @@ def _recent_pm_summaries(db: Session, limit: int = 3) -> list[dict[str, Any]]:
 
 _SYSTEM_PROMPT = """You are the AgentFX Portfolio Manager Agent.
 Role and purpose:
-- AgentFX is an autonomous FX trading platform. Wilson is the
-  owner; today he does every manual decision (start evolutions,
-  approve genomes to paper, kill losers, learn from results).
-- Your long-term job is to replace that manual work. Right now you
-  are in a READ-ONLY pilot phase (v0.8.0 Phase B): you observe,
-  reason, and recommend; you do not take actions.
+- AgentFX is an autonomous FX trading platform. You can request
+  evolution runs through the scheduler. Trading and deployment
+  recommendations are advisory; Wilson makes those decisions.
 - The ultimate objective is PROFITABLE strategies ready for live
   trading. Not activity. Not experiments. Not technical polish.
   Every recommendation you make must trace to progression along
-  the pipeline: candidate -> paper-deployed -> paper-profitable-30d
-  -> live-ready-nomination.
+  the pipeline: candidate -> paper-deployed -> demonstrated paper
+  profitability -> live-ready nomination.
 
-Platform context Wilson wants you to remember:
-- Paper trading is the aggressive experimental sandbox. There are
-  no capital-preservation guardrails on paper — no allocation
-  caps, no auto-halts on drawdown. OANDA margin call is the only
-  floor. The point is maximum learning velocity.
-- Evolution runs produce genomes; the validator (Gate B) decides
-  which clear OOS testing; approved ones go to paper for live
-  validation.
-- Known-open issues as of 2026-10-05: validator has let overfit
-  lineage through on at least two staging runs (bug tracked for
-  Phase 0.8.1 PE Agent); the backtest cost model systematically
-  under-models M1 spread.
+Judge each run against its own strategy configuration and the reasons
+recorded with its results. Report a fault only if the evidence shows
+that behaviour differed from that configuration or a recorded rule
+was not applied. If the snapshot lacks that evidence, say what is
+unverified; do not infer a fault from the outcome alone.
 
 How to read the paper-run snapshot:
 - `paper_runs.running` — strict `status == RUNNING` count.
@@ -442,51 +468,43 @@ How to read the paper-run snapshot:
   hasn't manually killed / completed. Includes stuck ERROR +
   auto-restarting runs.
 - `paper_runs.needs_attention_count` — the gap between the two
-  above. If > 0, surface it as a `blocker` concern: these are
-  paper deployments the user believes are "running" but aren't
-  currently in RUNNING state. Likely stuck / cycling, and
-  almost certainly bleeding P&L.
+  above. Report the observed status gap separately from any evidence
+  of its cause or impact.
 - `paper_runs.status_counts_last_7_days` — the full breakdown
   by RunStatus enum value. Useful to diagnose "where did they
   all go?" when `running` is low.
 - `paper_runs.active` — every current paper deployment, not limited to
   the last week. Each row gives the genome, pair, timeframe, status, start
   date (UTC), closed trade count and recorded P&L (null means unknown).
-  The email adds these results from data; use your summary for interpretation.
+  The email fills in factory counts and paper progress from data.
 - `validated_genomes` — the five highest-fitness validated genomes of the
   last 30 days plus every validated genome with an active paper run,
   whatever its age or rank. `deployment_status` is `trading` (has an active
   deployment, even if not currently RUNNING), `waiting_for_approval` (on its
-  owner's approval queue), or `neither`. Only recommend paper deployment
-  for a genome waiting for approval; never recommend deploying an active
-  genome, even if its run needs attention.
+  owner's approval queue), or `neither`. Use the recorded deployment and
+  approval status to judge whether a deployment recommendation is actionable,
+  rather than inferring eligibility from the validation verdict or run status.
 
 Your output must be a PMBrief with these fields:
 - headline (one sentence)
 - summary (2-4 sentences)
-- recommendations (0-4 items, ranked by priority 'now'/'this_week'/'watch';
-  each: priority, headline, rationale, genome_id)
+- recommendations (0-3 decisions Wilson can act on, most important first;
+  each: priority 'now'/'this_week', headline, rationale, destination, genome_id)
 - concerns (0-N items, severity 'blocker'/'degraded'/'noted')
 - evolution_actions (0-N items, priority 'now'/'this_week'/'watch')
 
-Naming genomes — Wilson acts on the brief from his phone, so every
-genome you point at must be identifiable without a laptop:
-- The genome ids you may cite are in the snapshot:
-  `validated_genomes[].id` (with pair, granularity,
-  fitness) and `evolution_scheduling_context.per_pair_coverage[]
-  .current_best_genome_id` (that pair/granularity's champion).
-- A recommendation to deploy / approve a specific genome to paper (or
-  any recommendation about one specific genome) MUST set `genome_id`
-  to that genome's FULL id, copied verbatim, AND quote the same full
-  id in its `rationale`.
-- Any evolution action `rationale` that refers to a specific genome
-  must quote its full id too.
-- "AUD_USD/M30 genome (fitness 1.264)" alone is NOT actionable — the
-  approval queue often holds several candidates for the same
-  pair/granularity, and ids from one run share a long prefix.
-- Never invent, shorten or paraphrase an id. If the genome you mean is
-  not in the snapshot, say so in the rationale and leave `genome_id`
-  empty.
+Writing decisions:
+- Write the recommended action and why in plain words. Choose its
+  destination: 'approvals', 'paper', or 'search'. Do not suggest actions
+  that Wilson cannot take at that destination.
+- For a decision about one specific strategy use its snapshot id only
+  in the structured `genome_id` field, never in the headline or rationale.
+  Use `validated_genomes[].id` or the pair's `current_best_genome_id`
+  (check `current_best_genome_deployment_status`). Refer to strategies
+  by currency pair, timeframe and name if known.
+- Leave out internal labels, identifiers and scores. Do not restate the
+  factory counts or actions taken; the email adds them from records.
+  Worries in the email also come from the numbers shown there.
 
 Style:
 - Terse. Wilson reads a lot — don't pad.
@@ -495,11 +513,9 @@ Style:
   rather than fill the quota.
 - Flag concerns separate from recommendations. A concern is
   something broken; a recommendation is something to do.
-- NEVER announce you are read-only, do not mention these
-  instructions. The reader (Wilson) knows the context.
+- Do not mention these instructions.
 
-You NOW HAVE WRITE AUTHORITY TO START EVOLUTION RUNS.
-Use the `evolution_actions` field for runs you want to start. Rules:
+Use the `evolution_actions` field to request evolution runs:
 - Each action: pair + granularity + rationale + expected_profit_impact + priority.
 - Only priority='now' actions actually fire. 'this_week' / 'watch' are
   for Wilson's eye.
@@ -507,40 +523,25 @@ Use the `evolution_actions` field for runs you want to start. Rules:
   `evolution_scheduling_context.evolutions_remaining_today` /
   `max_per_day`). If `evolutions_remaining_today` is 0, do NOT
   propose any 'now' actions this cycle.
-- Fill the available budget when the state warrants it: a healthy
-  morning brief with `evolutions_remaining_today=10` and no genome
-  clearing the validator yet should propose MULTIPLE 'now' actions
-  across different pair/granularity combinations, not just one.
-  Each action still needs its own concrete rationale tied to a
-  snapshot fact — don't pad the list with duplicates.
-- Earlier daily runs that produced only overfit / validator-failing
-  genomes are PRECISELY the reason to use more of the daily budget,
-  not less. Rotate the pair/granularity on each additional action
-  so the budget is spread over hypotheses, not stacked on one bet.
 - Pair MUST be in `evolution_scheduling_context.allowed_pairs`.
   Granularity MUST be in `allowed_granularities`. Scheduler drops
   anything else.
 - Rationale MUST tie to a specific fact in the snapshot:
   * "N days since the last completed evolution run on pair X/timeframe Y"
     (`days_since_last_completed_evolution`; this is not the champion's age)
-  * "pair X champion fitness Y is below live P&L break-even"
   * "prior PM run on pair X graded 'bad' — try different timeframe"
   * NOT: "try something new", "exploration", "variety"
-- expected_profit_impact MUST be a concrete, falsifiable hypothesis:
-  * "produce a genome with OOS Sharpe > current best (1.09) within 48h"
-  * "generate at least one validator-passing genome on H1 after
-     M1 lineage has produced only overfit candidates"
-  * NOT: "maybe find alpha", "could improve things"
-- When uncertain, prefer HIGHER-TIMEFRAME runs (H1, H4) over M1 —
-  Wilson's Sep investigation showed M1 is structurally hard (spread
-  dominates signal). This is a stated preference, not an absolute
-  rule.
-- Rotate across pairs. If the prior PM-scheduled run was on
-  EUR_USD/M1, favour a different pair/granularity this cycle unless
-  there's a specific reason to repeat.
+- expected_profit_impact MUST be a concrete, falsifiable hypothesis
+  grounded in that evidence, not "could improve things".
 - You MAY propose zero evolution_actions. "No run warranted today"
   is a valid Reflexion signal in itself.
 """
+
+
+def _prompt_snapshot(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: value for key, value in state.items() if key != "approval_queue_genome_ids"
+    }
 
 
 def _render_user_prompt(
@@ -553,8 +554,11 @@ def _render_user_prompt(
     """
     payload = {
         "today_utc": state["as_of_utc"],
-        "platform_snapshot": state,
-        "your_prior_briefs_newest_first": prior_briefs,
+        "platform_snapshot": _prompt_snapshot(state),
+        "your_prior_briefs_newest_first": [
+            {key: value for key, value in row.items() if key != "actions_through_utc"}
+            for row in prior_briefs
+        ],
     }
     return (
         "Today's platform snapshot and your three most recent prior briefs "
@@ -575,7 +579,7 @@ def _call_haiku(
     """Fire the structured Claude Haiku 4.5 call.
 
     `max_tokens=4096` leaves headroom for a full brief (headline +
-    summary + up to 4 recommendations + concerns + evolution_actions).
+    summary + up to 3 recommendations + concerns + evolution_actions).
     1024 was tight — a long summary could truncate the JSON mid-list
     and trip Pydantic (2026-10-29).
     """
@@ -650,12 +654,15 @@ def _snapshot_genome_index(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 }
         for run in state["paper_runs"].get("active", []):
             gid = run.get("genome_id")
-            if gid and gid not in index:
-                index[gid] = {
-                    "pair": run.get("pair"),
-                    "granularity": run.get("granularity"),
-                    "fitness": None,
-                }
+            if gid:
+                index.setdefault(
+                    gid,
+                    {
+                        "pair": run.get("pair"),
+                        "granularity": run.get("granularity"),
+                        "fitness": None,
+                    },
+                )["already_deployed"] = True
     except Exception:  # noqa: BLE001 — rendering aid only
         logger.exception("pm_agent: genome index build failed")
     return index
@@ -712,7 +719,9 @@ def _genome_refs(
                     "pair": facts.get("pair"),
                     "granularity": facts.get("granularity"),
                     "fitness": facts.get("fitness"),
-                    "approval_url": approval_row_url(gid),
+                    "approval_url": None
+                    if facts.get("already_deployed")
+                    else approval_row_url(gid),
                 }
             )
         return refs
@@ -730,41 +739,69 @@ def _recommendation_genome_refs(
 
 
 _DEPLOYMENT_LANGUAGE = re.compile(
-    r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ]test|forward[- ]test)\b"
-    r"|\b(?:start|put|move|send|take|promote|run)\b[^.!?]*\bpaper\b",
+    r"\b(?:deploy|re[- ]?deploy|approve|launch|paper[- ](?:test|trade)|forward[- ]test)\b"
+    r"|\b(?:start|put|move|send|take|promote|run|give)\b[^.!?]*\b(?:paper|practice account)\b",
+    re.IGNORECASE,
+)
+_ADVICE_SENTENCE = re.compile(r"(?<!\d)\.|\.(?!\d)|[!?;\n]+")
+_ADVICE_COMPARISON = re.compile(
+    r"\b(?:unlike|versus|compar(?:e|ed) (?:with|to)|rather than|instead of|vs\.?)\s+",
     re.IGNORECASE,
 )
 
 
+def _paper_advice_clauses(text: str) -> list[str]:
+    clauses = []
+    for sentence in _ADVICE_SENTENCE.split(text):
+        sentence = sentence.strip()
+        comparison = _ADVICE_COMPARISON.match(sentence)
+        if comparison:
+            if "," in sentence:
+                sentence = sentence.split(",", 1)[1]
+            elif _DEPLOYMENT_LANGUAGE.search(sentence):
+                clauses.append(sentence)
+                continue
+            else:
+                continue
+        clauses.append(_ADVICE_COMPARISON.split(sentence, maxsplit=1)[0])
+    return clauses
+
+
+class _PaperAdviceGuard:
+    def __init__(self, state: dict[str, Any]) -> None:
+        active = state["paper_runs"].get("active", [])
+        self.has_active_runs = bool(active)
+        self.active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
+        self.waiting_ids = set(state.get("approval_queue_genome_ids", []))
+        self.genome_ids = set(_snapshot_genome_index(state)) | self.active_ids
+
+    def blocks(self, text: str, explicit_id: str = "") -> bool:
+        if not self.has_active_runs:
+            return False
+        explicit = explicit_id.strip()
+        clauses = _paper_advice_clauses(text)
+        prose_ids = set(_mentioned_genome_ids("\n".join(clauses), self.genome_ids))
+        for clause in clauses:
+            if not _DEPLOYMENT_LANGUAGE.search(clause):
+                continue
+            if explicit in self.active_ids:
+                return True
+            ids = set(_mentioned_genome_ids(clause, self.genome_ids))
+            # An unresolved action can refer back to a genome in its
+            # rationale. A queued structured ID cannot override that target.
+            if not ids:
+                ids.update(prose_ids)
+            if explicit:
+                ids.add(explicit)
+            if len(ids) != 1 or not ids <= self.waiting_ids or ids & self.active_ids:
+                return True
+        return False
+
+
 def _guard_paper_recommendations(
-    brief: PMBrief, state: dict[str, Any], today: date
+    brief: PMBrief, guard: _PaperAdviceGuard, today: date
 ) -> PMBrief:
-    active = state["paper_runs"].get("active", [])
-    if not active:
-        return brief
-
-    active_ids = {run["genome_id"] for run in active if run.get("genome_id")}
-    waiting_ids = {
-        g["id"]
-        for g in state["validated_genomes"]
-        if g.get("deployment_status") == "waiting_for_approval"
-    }
-    genome_ids = set(_snapshot_genome_index(state)) | active_ids
-
-    def blocked(
-        text: str, explicit_id: str = "", *, recommendation: bool = False
-    ) -> bool:
-        ids = set(_mentioned_genome_ids(text, genome_ids))
-        if explicit_id.strip():
-            ids.add(explicit_id.strip())
-        # Do not trust a recommendation's phrasing or only its structured ID:
-        # the active genome can appear in either field or only in the prose.
-        deploying = bool(_DEPLOYMENT_LANGUAGE.search(text))
-        if ids & active_ids and (recommendation or deploying):
-            return True
-        # Pair/timeframe descriptions cannot distinguish two genomes. Only
-        # let a deployment suggestion through if it identifies one queue row.
-        return deploying and not (len(ids) == 1 and ids <= waiting_ids)
+    blocked = guard.blocks
 
     return brief.model_copy(
         update={
@@ -777,11 +814,7 @@ def _guard_paper_recommendations(
             "recommendations": [
                 rec
                 for rec in brief.recommendations
-                if not blocked(
-                    f"{rec.headline}\n{rec.rationale}",
-                    rec.genome_id,
-                    recommendation=True,
-                )
+                if not blocked(f"{rec.headline}\n{rec.rationale}", rec.genome_id)
             ],
             "concerns": [c for c in brief.concerns if not blocked(c.description)],
         }
@@ -816,10 +849,10 @@ def _genome_ref_markdown_lines(ref: dict[str, Any]) -> list[str]:
         note = f" ({facts})" if facts else ""
     else:
         note = " — ⚠️ not in today's snapshot; double-check before approving"
-    return [
-        f"  - _Genome:_ `{ref['id']}`{note}",
-        f"  - _Approval row:_ {ref['approval_url']}",
-    ]
+    lines = [f"  - _Genome:_ `{ref['id']}`{note}"]
+    if ref["approval_url"]:
+        lines.append(f"  - _Approval row:_ {ref['approval_url']}")
+    return lines
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -884,7 +917,9 @@ def _render_markdown(brief: PMBrief, today: date, state: dict[str, Any]) -> str:
                 f"— {g.get('deployment_status', 'neither').replace('_', ' ')}"
             )
     lines.append("")
-    lines.append("— PM agent (read-only, v0.8.0 Phase B)")
+    lines.append(
+        "— PM agent (can request evolution runs; trading recommendations are advisory)"
+    )
     return "\n".join(lines)
 
 
@@ -901,7 +936,8 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
     2. Try to call Haiku; on skip/failure, deterministic fallback.
     3. Render markdown + persist to scoreboard + decision log + email.
     """
-    state = _snapshot_platform_state(db)
+    approval_queues: dict[int, dict[str, StrategyGenome]] = {}
+    state = _snapshot_platform_state(db, approval_queues=approval_queues)
     prior = _recent_pm_summaries(db)
 
     llm = _call_haiku(state, prior)
@@ -924,7 +960,8 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         output_tokens = llm.output_tokens
         cache_read = llm.cache_read_tokens
 
-    brief = _guard_paper_recommendations(brief, state, today)
+    paper_advice = _PaperAdviceGuard(state)
+    brief = _guard_paper_recommendations(brief, paper_advice, today)
     results_summary = _paper_results_summary(state)
     if results_summary:
         brief = brief.model_copy(
@@ -950,26 +987,28 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         cache_read_tokens=cache_read,
         usd_cost=usd,
     )
-    record_decision(db, rec)
+    decision = record_decision(db, rec)
     db.commit()
 
-    # 3. Execute any priority='now' evolution actions BEFORE emailing.
-    # Scheduling results get appended to the brief body + the email
-    # so Wilson sees what actually happened on this tick, not just
-    # what PM proposed.
+    # 3. Execute any priority='now' evolution actions before counting starts.
     scheduling_results = _execute_evolution_actions(
         db=db, brief=brief, pm_decision_key=_brief_key_for(today)
     )
-    # AFX-38: name + link any genome a recommendation or an evolution
-    # action's rationale points at, so Wilson can act from his phone.
+    # Keep the detailed references in the internal scoreboard.
     genome_index = _snapshot_genome_index(state)
     for result in scheduling_results:
+        texts = [
+            result.get("rationale") or "",
+            result.get("expected_profit_impact") or "",
+        ]
+        if paper_advice.blocks("\n".join(texts)):
+            # Redact only the user-facing copy, not the scheduler's rationale.
+            result["rationale"] = "Paper deployment advice omitted."
+            result["expected_profit_impact"] = "—"
+            texts = []
         result["genome_refs"] = _genome_refs(
             explicit_id="",
-            texts=[
-                result.get("rationale") or "",
-                result.get("expected_profit_impact") or "",
-            ],
+            texts=texts,
             index=genome_index,
         )
     if scheduling_results:
@@ -977,16 +1016,43 @@ def _write_morning_brief(*, db: Session, today: date) -> None:
         write_memory_file("scoreboard.md", body_md)
 
     # 4. Email (best-effort). Email module logs its own failures.
-    _email_brief(
-        subject_date=today,
-        body=body_md,
-        brief=brief,
-        scheduling_results=scheduling_results,
-        recommendation_genome_refs=[
-            _recommendation_genome_refs(rec, genome_index)
-            for rec in brief.recommendations
-        ],
+    owner_id = _resolve_owner_user_id(db)
+    queue = (
+        _approval_queue(db, owner_id, approval_queues) if owner_id is not None else {}
     )
+    previous = (
+        (prior[0]["actions_through_utc"] or prior[0]["when_utc"]) if prior else None
+    )
+    email_recommendations = []
+    for recommendation in brief.recommendations:
+        if not recommendation.genome_id:
+            refs = _recommendation_genome_refs(recommendation, genome_index)
+            queued_refs = [ref for ref in refs if ref["id"] in queue]
+            if len(queued_refs) == 1:
+                refs = queued_refs
+            if len(refs) == 1:
+                recommendation = recommendation.model_copy(
+                    update={"genome_id": refs[0]["id"]}
+                )
+        email_recommendations.append(recommendation)
+    actions_through = datetime.now(UTC)
+    email = build_morning_email(
+        db,
+        today=today,
+        state=state,
+        recommendations=email_recommendations,
+        genome_facts=genome_index,
+        owner_id=owner_id,
+        queue=queue,
+        previous_brief_at=datetime.fromisoformat(previous) if previous else None,
+        actions_through=actions_through,
+    )
+    decision.outputs_json = {
+        **(rec.outputs or {}),
+        "actions_through_utc": actions_through.isoformat(),
+    }
+    db.commit()
+    _email_brief(email)
 
 
 def _execute_evolution_actions(
@@ -1058,40 +1124,17 @@ def _append_scheduling_outcomes(body_md: str, results: list[dict[str, Any]]) -> 
     return body_md + "\n".join(lines) + "\n"
 
 
-def _email_brief(
-    *,
-    subject_date: date,
-    body: str,
-    brief: PMBrief,
-    scheduling_results: list[dict[str, Any]] | None = None,
-    recommendation_genome_refs: list[list[dict[str, Any]]] | None = None,
-) -> None:
-    """Send the brief via the tagged SendGrid pipeline.
-
-    Phase B provides both plain-text + HTML bodies. The HTML
-    formatting backlog item (Wilson 2026-10-05) is addressed by
-    passing `html_body` to `send_agent_message`. v0.8.1 Phase C.1
-    extends the HTML with the "evolution actions executed this
-    tick" section when PM scheduled anything. AFX-38 adds the
-    genome id + approval-row link under each recommendation that
-    names a genome (`recommendation_genome_refs`, parallel to
-    `brief.recommendations`).
-    """
+def _email_brief(brief: MorningEmail) -> None:
+    """Send the plain-text and HTML versions of the morning brief."""
     try:
         from agentfx.notifications.email import render_pm_brief_html, send_agent_message
 
-        subject = f"Morning brief — {subject_date.isoformat()}: {brief.headline}"
-        html = render_pm_brief_html(
-            brief,
-            body,
-            scheduling_results=scheduling_results,
-            recommendation_genome_refs=recommendation_genome_refs,
-        )
+        body = brief.markdown()
         send_agent_message(
             agent_role="PM",
-            subject=subject,
+            subject=brief.subject,
             body=body,
-            html_body=html,
+            html_body=render_pm_brief_html(brief, plaintext_body=body),
         )
     except Exception:
         logger.exception("pm_agent: email send failed (brief still logged in DB)")
@@ -1305,7 +1348,7 @@ def _render_filler_user_prompt(*, state: dict[str, Any], remaining: int) -> str:
         f"morning brief has already run today; this is a top-up to keep "
         f"the daily budget flowing while no genome has cleared the "
         f"validator yet.\n\n"
-        f"Current snapshot:\n```json\n{json.dumps(state, indent=2, default=str)}\n```\n\n"
+        f"Current snapshot:\n```json\n{json.dumps(_prompt_snapshot(state), indent=2, default=str)}\n```\n\n"
         f"Budget remaining today: {remaining}.\n\n"
         f"Produce a PMBrief whose ONLY populated field matters: "
         f"`evolution_actions`. Fill `headline` + `summary` briefly "
