@@ -1094,8 +1094,6 @@ def _verified_configured_exits(
                     snapshot["granularity"],
                     [strategy[field] for field in rule_fields],
                     sorted(exit_types),
-                    " ".join(observation.title.casefold().split()),
-                    " ".join(observation.observation.casefold().split()),
                 ]
             )
         verified.append((observation, fact))

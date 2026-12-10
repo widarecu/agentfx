@@ -646,7 +646,10 @@ def test_configured_exits_reach_digest_without_a_work_order(
     monkeypatch.setattr(qa, "load_case_readiness", lambda _: qa.CaseReadiness())
     monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
     monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
-    for run_id, hold in (("first", 10), ("second", second_hold)):
+    for run_id, hold, loss, title in (
+        ("first", 10, 40, "Configured hold ended at a loss"),
+        ("second", second_hold, 70, "Trade closed after the configured hold"),
+    ):
         run = _run(
             evidence_db,
             run_id,
@@ -654,13 +657,13 @@ def test_configured_exits_reach_digest_without_a_work_order(
             granularity="M10",
             name="Example",
             days=1,
-            pnl=-50.0,
+            pnl=-float(loss),
         )
         report = qa.QADivergenceReport(
             configured_exits=[
                 qa.QAConfiguredExit(
-                    title="Configured hold ended at a loss",
-                    observation="The run waited for the configured hold to end.",
+                    title=title,
+                    observation=f"The run held for {hold} bars and lost ${loss}.",
                     evidence_ids=[f"exit-{run_id}"],
                 ),
                 qa.QAConfiguredExit(title="Unverified exit", evidence_ids=["missing"]),
@@ -687,7 +690,7 @@ def test_configured_exits_reach_digest_without_a_work_order(
                     "exit_reason": "stop",
                     "stop_applied": "strategy_at_hold_end",
                     "follows_configuration": True,
-                    "pnl": -50.0,
+                    "pnl": -float(loss),
                 },
                 {
                     "id": f"contradicted-{run_id}",
@@ -713,17 +716,21 @@ def test_configured_exits_reach_digest_without_a_work_order(
         )
         qa._write_divergence_report(db=evidence_db, run_id=run.id, today=TODAY)
         stored = (tmp_path / "paper_divergence" / f"{run_id}_{TODAY}.md").read_text()
-        assert "Configured hold ended at a loss" in stored
+        assert title in stored
         assert "Unverified exit" not in stored
         assert "Contradicted exit" not in stored
     assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
     body = outbox.call_args.kwargs["body"]
     if second_hold == 10:
-        assert body.count("Configured hold ended at a loss") == 1
-        assert "The trades involved lost $100 across 2 runs." in body
+        assert "The trades involved lost $110 across 2 runs." in body
+        assert "The trades involved lost $40." not in body
+        assert "The trades involved lost $70." not in body
     else:
-        assert body.count("Configured hold ended at a loss") == 2
-        assert body.count("The trades involved lost $50.") == 2
+        assert "Configured hold ended at a loss" in body
+        assert "Trade closed after the configured hold" in body
+        assert body.index("The trades involved lost $70.") < body.index(
+            "The trades involved lost $40."
+        )
         assert "across 2 runs" not in body
     assert "This is how the strategy is configured, not a fault." in body
     assert "Nothing to fix." in body
