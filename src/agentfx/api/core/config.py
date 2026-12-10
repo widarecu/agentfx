@@ -459,6 +459,10 @@ class Settings(BaseSettings):
         env="AGENT_PM_MODEL",
         description="Portfolio Manager Agent model (daily brief).",
     )
+    AGENT_PM_REVIEW_MODEL: str = Field(
+        default="claude-sonnet-5",
+        description="Portfolio Manager weekly factory review model (fleet daily budget).",
+    )
     AGENT_QA_MODEL: str = Field(
         default="claude-sonnet-5",
         env="AGENT_QA_MODEL",
