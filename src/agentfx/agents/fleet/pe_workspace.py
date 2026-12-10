@@ -1193,6 +1193,13 @@ def resume_managed_session(
             ),
         )
 
+    # The token cap measures this turn, not the session's lifetime (AFX-241).
+    # A message into a session still working continues that turn's
+    # budget; an idle session (done, or waiting on input) starts a new one.
+    if status not in _WORKING_SESSION_STATUSES:
+        base_in, base_out = _session_token_usage(session)
+        row.session_input_tokens_at_start = base_in
+        row.session_output_tokens_at_start = base_out
     row.status = AgentWorkspaceRunStatus.RUNNING
     row.ended_at = None
     row.elicitation_sent_at = None
@@ -1621,8 +1628,8 @@ _PR_OPEN_COST_REFRESH_HOURS = 24
 
 
 def _max_tokens_per_session() -> int:
-    """Per-session cap, applied separately to input and output
-    tokens. `0` disables the cap."""
+    """Token cap for one turn of a session (the dispatch, or one resume),
+    applied separately to input and output tokens. `0` disables it."""
     val = getattr(settings, "AGENT_PE_WORKSPACE_MAX_TOKENS_PER_SESSION", 100_000)
     return int(val if val is not None else 100_000)
 
@@ -1910,6 +1917,17 @@ def _session_token_usage(session: object) -> tuple[int, int]:
         in_tok if isinstance(in_tok, int) else 0,
         out_tok if isinstance(out_tok, int) else 0,
     )
+
+
+def _turn_token_usage(
+    row: AgentWorkspaceRun, session_in: int, session_out: int
+) -> tuple[int, int]:
+    """Tokens spent since this row started or last resumed the session
+    (AFX-241): the session's cumulative usage minus the totals recorded
+    on the row at resume. Never negative."""
+    base_in = row.session_input_tokens_at_start or 0
+    base_out = row.session_output_tokens_at_start or 0
+    return max(0, session_in - base_in), max(0, session_out - base_out)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -2980,27 +2998,32 @@ def poll_running_dispatches(db: Session, *, now: datetime | None = None) -> dict
                 row.elicitation_sent_at = None
 
             # Still working, or waiting on input: leave the row open. The
-            # per-session cost cap and the 4h sweeper still apply.
+            # per-turn token cap and the 4h sweeper still apply. A resumed
+            # session keeps its lifetime totals, so the cap counts only
+            # what this turn spent (AFX-241).
             cap = _max_tokens_per_session()
-            in_tok, out_tok = _session_token_usage(session)
+            total_in, total_out = _session_token_usage(session)
+            in_tok, out_tok = _turn_token_usage(row, total_in, total_out)
             if cap > 0 and (in_tok > cap or out_tok > cap):
                 logger.warning(
                     "pe_workspace[poll]: cost cap hit session=%s input=%d "
-                    "output=%d cap=%d",
+                    "output=%d cap=%d session_input=%d session_output=%d",
                     session_id,
                     in_tok,
                     out_tok,
                     cap,
+                    total_in,
+                    total_out,
                 )
                 _reclaim_stuck_session(
                     db,
                     row,
                     reason=(
-                        f"cost-cap — exceeded {cap} tokens "
+                        f"cost-cap — exceeded {cap} tokens in this turn "
                         f"(input={in_tok}, output={out_tok})"
                     ),
                     summary_line=(
-                        f"[cost-cap] exceeded {cap} tokens "
+                        f"[cost-cap] exceeded {cap} tokens in this turn "
                         f"(input={in_tok}, output={out_tok})"
                     ),
                     now=now,

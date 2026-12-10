@@ -172,6 +172,14 @@ class AgentWorkspaceRun(Base):
         Boolean, nullable=False, default=False, server_default="false"
     )
 
+    # Managed Agents `usage` totals are cumulative for the whole session,
+    # and a resumed session (review feedback, CI fix, Linear reply) keeps
+    # its totals (AFX-241). The token cap measures the current turn: usage
+    # minus these totals, recorded when the session is resumed. Null means
+    # the session started fresh with this row.
+    session_input_tokens_at_start = Column(Integer, nullable=True)
+    session_output_tokens_at_start = Column(Integer, nullable=True)
+
     # Daily-cap query hits this heavily; indexed accordingly.
     __table_args__ = (
         Index("idx_agent_workspace_runs_created_status", "created_at", "status"),

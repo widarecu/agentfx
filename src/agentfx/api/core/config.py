@@ -556,9 +556,11 @@ class Settings(BaseSettings):
         default=100_000,
         env="AGENT_PE_WORKSPACE_MAX_TOKENS_PER_SESSION",
         description=(
-            "Per-session token cap, applied separately to cumulative "
-            "input and output tokens (`sessions.retrieve().usage`). A "
-            "running Managed Agents session over either cap is "
+            "Token cap for one turn of a PE session (the first dispatch, "
+            "or one resume for review feedback, a CI fix or a Linear "
+            "reply), applied separately to input and output tokens "
+            "(`sessions.retrieve().usage` minus the totals when the turn "
+            "began). A running Managed Agents session over either cap is "
             "interrupted + archived, marked WORKSPACE_FAILED, and its "
             "Linear issue recovered. 0 disables."
         ),
