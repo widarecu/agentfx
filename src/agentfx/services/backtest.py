@@ -4,12 +4,12 @@ import glob
 import logging
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -32,6 +32,11 @@ from agentfx.core.strategy import (
     Strategy,
 )
 from agentfx.services.paper_sizing import compute_failsafe_sl_pips
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
+
+    from agentfx.api.models import Candle
 
 logger = logging.getLogger(__name__)
 _DEFAULT_ACCOUNT_BALANCE = 10_000.0
@@ -105,6 +110,7 @@ def load_price_df_from_db(
     exchange: str = "oanda",
     *,
     require_full_window: bool = False,
+    require_complete_coverage: bool = False,
 ) -> pd.DataFrame:
     """Load price data from PostgreSQL candles table.
 
@@ -114,6 +120,7 @@ def load_price_df_from_db(
         start: Start datetime (UTC). If None, fetch all available data.
         end: End datetime (UTC). If None, fetch up to now.
         exchange: Exchange identifier (default: oanda)
+        require_complete_coverage: Verify replay gaps without adding synthetic candles.
 
     Returns:
         DataFrame with columns [open, high, low, close, volume] indexed by time
@@ -124,17 +131,24 @@ def load_price_df_from_db(
     from agentfx.api.core.database import SessionLocal
     from agentfx.api.services.market_data import MarketDataService
 
+    if require_complete_coverage and (start is None or end is None):
+        raise ValueError("complete candle coverage requires explicit window bounds")
+
     db = SessionLocal()
     try:
         # Get candles from database (large limit to get all data)
-        candles, total = MarketDataService.get_candles(
+        candle_instrument = instrument.upper().replace("/", "_")
+        candle_granularity = granularity.upper()
+        candles, _ = MarketDataService.get_candles(
             db=db,
             exchange=exchange,
-            instrument=instrument.upper().replace("/", "_"),
-            timeframe=granularity.upper(),
+            instrument=candle_instrument,
+            timeframe=candle_granularity,
             from_time=start,
             to_time=end,
-            limit=None if require_full_window else 1_000_000,
+            limit=None
+            if require_full_window or require_complete_coverage
+            else 1_000_000,
         )
 
         if not candles:
@@ -162,6 +176,23 @@ def load_price_df_from_db(
         df = df.sort_values("time")
         df = df.set_index("time").loc[:, ["open", "high", "low", "close", "volume"]]
 
+        if require_complete_coverage and start is not None and end is not None:
+            _check_candle_coverage(
+                df.index,
+                candle_granularity,
+                start,
+                end,
+                exchange=exchange,
+                prove_quiet=_quiet_candle_proof(
+                    db,
+                    exchange,
+                    candle_instrument,
+                    candle_granularity,
+                    start,
+                    end,
+                    candles,
+                ),
+            )
         return df
     finally:
         db.close()
@@ -741,23 +772,19 @@ class IncompleteCandleWindow(FileNotFoundError):
     pass
 
 
-def _check_candle_coverage(
-    timestamps: pd.DatetimeIndex, granularity: str, start: datetime, end: datetime
-) -> None:
+def _candle_starts(
+    granularity: str, start: datetime, end: datetime
+) -> pd.DatetimeIndex:
     from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
     from agentfx.api.workers.market_calendar import (
         FX_ROLLOVER_NY,
         NEW_YORK,
-        market_closure_at,
     )
 
     granularity = granularity.upper()
     seconds = GRANULARITY_SECONDS.get(granularity)
     if seconds is None:
         raise IncompleteCandleWindow(f"cannot verify candle coverage for {granularity}")
-    if timestamps.empty:
-        raise IncompleteCandleWindow("window contains no candles")
-
     start_utc, end_utc = pd.to_datetime([start, end], utc=True)
     if seconds <= 3600:
         step = pd.Timedelta(seconds=seconds)
@@ -784,9 +811,185 @@ def _check_candle_coverage(
             .tz_convert("UTC")
         )
 
+    return expected
+
+
+def _check_candle_coverage(
+    timestamps: pd.DatetimeIndex,
+    granularity: str,
+    start: datetime,
+    end: datetime,
+    *,
+    exchange: str = "oanda",
+    prove_quiet: Callable[[pd.Timestamp], bool] | None = None,
+) -> None:
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    granularity = granularity.upper()
+    if timestamps.empty:
+        raise IncompleteCandleWindow("window contains no candles")
+    expected = _candle_starts(granularity, start, end)
     for missing in expected.difference(timestamps):
-        if granularity in ("W", "M") or not market_closure_at(missing)[0]:
+        if exchange == "oanda" and granularity not in ("W", "M"):
+            seconds = GRANULARITY_SECONDS[granularity]
+            last = _next_candle_start(granularity, missing, seconds) - timedelta(
+                microseconds=1
+            )
+            if _within_fx_closure(missing, last):
+                continue
+        if prove_quiet is None or not prove_quiet(missing):
             raise IncompleteCandleWindow(f"missing {granularity} candle at {missing}")
+
+
+def _within_fx_closure(start: pd.Timestamp, last: pd.Timestamp) -> bool:
+    from agentfx.api.workers.market_calendar import NEW_YORK, market_closure_at
+
+    closure = market_closure_at(start)
+    if closure[0] and market_closure_at(last) == closure:
+        return True
+    local_start, local_last = (ts.tz_convert(NEW_YORK) for ts in (start, last))
+    # OANDA's FX session has a 16:59–17:05 New York rollover break.
+    return (
+        local_start.date() == local_last.date()
+        and local_start.hour * 60 + local_start.minute >= 16 * 60 + 59
+        and local_last.hour * 60 + local_last.minute < 17 * 60 + 5
+    )
+
+
+def _next_candle_start(
+    granularity: str, start: pd.Timestamp, seconds: int
+) -> pd.Timestamp:
+    if seconds <= 3600:
+        return start + timedelta(seconds=seconds)
+    return _candle_starts(granularity, start, start + timedelta(seconds=2 * seconds))[1]
+
+
+_VOLUME_PARENT = {
+    "S5": "S10",
+    "S10": "S30",
+    "S15": "S30",
+    "S30": "M1",
+    "M1": "M5",
+    "M2": "M10",
+    "M4": "H1",
+    "M5": "M10",
+    "M10": "M30",
+    "M15": "M30",
+    "M30": "H1",
+    "H1": "H4",
+    "H2": "D",
+    "H3": "D",
+    "H4": "D",
+    "H6": "D",
+    "H8": "D",
+    "H12": "D",
+    "D": "W",
+}
+
+
+def _quiet_candle_proof(
+    db: Session,
+    exchange: str,
+    instrument: str,
+    granularity: str,
+    start: datetime,
+    end: datetime,
+    candles: list[Candle],
+) -> Callable[[pd.Timestamp], bool]:
+    from agentfx.api.models import Candle
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    parent = _VOLUME_PARENT.get(granularity) if exchange == "oanda" else None
+    if parent is None:
+        return lambda _: False
+
+    child_seconds = GRANULARITY_SECONDS[granularity]
+    parent_step = timedelta(seconds=GRANULARITY_SECONDS[parent])
+    finer = [
+        name for name, seconds in GRANULARITY_SECONDS.items() if seconds < child_seconds
+    ]
+    start_utc, end_utc = pd.to_datetime([start, end], utc=True)
+    parents = None
+    child_volumes = pd.Series(dtype=object)
+    accounted = {}
+    series = db.query(Candle).filter(
+        Candle.exchange == exchange, Candle.instrument == instrument
+    )
+
+    def volume(candle) -> int | None:
+        value = candle.volume
+        if (
+            candle.complete is True
+            and value is not None
+            and 0 < value <= 2**53
+            and float(value).is_integer()
+        ):
+            return int(value)
+        return None
+
+    def prove(missing: pd.Timestamp) -> bool:
+        nonlocal parents, child_volumes
+        if parents is None:
+            parents = _candle_starts(parent, start_utc, end_utc + 2 * parent_step)
+            child_volumes = pd.Series(
+                [volume(row) for row in candles],
+                index=pd.to_datetime([row.timestamp for row in candles], utc=True),
+                dtype=object,
+            ).sort_index()
+        position = parents.searchsorted(missing, side="right") - 1
+        if position < 0:
+            return False
+        left, right = parents[position : position + 2]
+        if left not in accounted:
+            child_starts = _candle_starts(
+                granularity, left, right - timedelta(microseconds=1)
+            )
+            observed = child_volumes.iloc[
+                child_volumes.index.searchsorted(
+                    left
+                ) : child_volumes.index.searchsorted(right)
+            ]
+            # A partial parent cannot explain a gap at a replay window edge.
+            if (
+                child_starts.empty
+                or child_starts[0] != left
+                or _next_candle_start(granularity, child_starts[-1], child_seconds)
+                != right
+                or child_starts[-1] > end_utc
+                or not observed.index.isin(child_starts).all()
+            ):
+                accounted[left] = False
+            else:
+                parent_row = (
+                    series.with_entities(Candle.volume, Candle.complete)
+                    .filter(Candle.timeframe == parent, Candle.timestamp == left)
+                    .one_or_none()
+                )
+                accounted[left] = (
+                    parent_row is not None
+                    and not observed.empty
+                    and observed.notna().all()
+                    and sum(observed) == volume(parent_row)
+                )
+        if not accounted[left]:
+            return False
+        if finer:
+            # A matching parent is not proof if another stored series saw ticks.
+            stop = _next_candle_start(granularity, missing, child_seconds)
+            if (
+                series.with_entities(Candle.timestamp)
+                .filter(
+                    Candle.timeframe.in_(finer),
+                    Candle.timestamp >= missing,
+                    Candle.timestamp < stop,
+                )
+                .first()
+                is not None
+            ):
+                return False
+        return True
+
+    return prove
 
 
 @contextmanager
@@ -841,7 +1044,7 @@ def run_backtest_from_db(
         capture_signals: If True, capture trade signals for visualization
         account_balance: Starting account balance in dollars
         position_size: Position size in units (10000 = 0.1 lot)
-        require_complete_coverage: Refuse windows missing scheduled OANDA candles.
+        require_complete_coverage: Refuse windows with unexplained OANDA candle gaps.
 
     Returns:
         dict with backtest results including:
@@ -892,13 +1095,10 @@ def run_backtest_from_db(
             start=start,
             end=end,
             **({"require_full_window": True} if require_full_window else {}),
+            **(
+                {"require_complete_coverage": True} if require_complete_coverage else {}
+            ),
         )
-        if require_complete_coverage:
-            if start is None or end is None:
-                raise ValueError(
-                    "complete candle coverage requires explicit window bounds"
-                )
-            _check_candle_coverage(df.index, granularity, start, end)
         if cache is not None:
             cache[cache_key] = df
 

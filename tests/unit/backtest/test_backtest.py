@@ -6,7 +6,11 @@ from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
+from agentfx.api.core import database
+from agentfx.api.models import Candle
 from agentfx.core.dsl.grammar import (
     Comparison,
     EntryConditions,
@@ -20,17 +24,47 @@ from agentfx.services import backtest as bt_module
 from agentfx.services.backtest import run_backtest
 
 
+@pytest.fixture
+def candle_rows(monkeypatch):
+    engine = create_engine("sqlite://")
+    Candle.__table__.create(engine)
+    sessions = sessionmaker(bind=engine)
+    monkeypatch.setattr(database, "SessionLocal", sessions)
+
+    def store(timeframe, start, volumes, *, pair="EUR_USD", complete=True):
+        from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+        with sessions.begin() as db:
+            db.add_all(
+                Candle(
+                    exchange="oanda",
+                    instrument=pair,
+                    timeframe=timeframe,
+                    timestamp=start
+                    + timedelta(seconds=i * GRANULARITY_SECONDS[timeframe]),
+                    open=1.0,
+                    high=1.0,
+                    low=1.0,
+                    close=1.0,
+                    volume=volume,
+                    complete=complete,
+                )
+                for i, volume in enumerate(volumes)
+                if volume is not None
+            )
+
+    yield store
+    engine.dispose()
+
+
 @pytest.mark.parametrize("missing_index", [0, 2, 4])
 def test_complete_coverage_rejects_missing_open_market_candles(
-    monkeypatch, missing_index
+    candle_rows, missing_index
 ):
     start = datetime(2025, 6, 16, tzinfo=UTC)
-    prices = _make_sample_df(start, minutes=5).set_index("time")
-    monkeypatch.setattr(
-        bt_module,
-        "load_price_df_from_db",
-        lambda **_: prices.drop(prices.index[missing_index]),
-    )
+    volumes = [1] * 5
+    volumes[missing_index] = None
+    candle_rows("M1", start, volumes)
     with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M1 candle"):
         bt_module.run_backtest_from_db(
             "EUR_USD",
@@ -41,10 +75,107 @@ def test_complete_coverage_rejects_missing_open_market_candles(
         )
 
 
+@pytest.mark.parametrize(
+    ("start", "child", "parent", "volumes", "minutes"),
+    [
+        (datetime(2021, 11, 4, 21, 30, tzinfo=UTC), "M10", "M30", [5, None, 8], 10),
+        (
+            datetime(2024, 7, 1, 20, 20, tzinfo=UTC),
+            "M1",
+            "M5",
+            [4, 2, None, 6, None],
+            1,
+        ),
+    ],
+)
+def test_coverage_accepts_quiet_bars_without_synthesizing_rows(
+    monkeypatch, candle_rows, start, child, parent, volumes, minutes
+):
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    candle_rows(child, start, volumes)
+    candle_rows(parent, start, [sum(v for v in volumes if v is not None)])
+
+    result = bt_module.run_backtest_from_db(
+        "EUR_USD",
+        child,
+        start,
+        start + timedelta(minutes=minutes * (len(volumes) - 1)),
+        spread_pips=0.5,
+        require_complete_coverage=True,
+    )
+    assert result["n"] == sum(v is not None for v in volumes)
+
+
+@pytest.mark.parametrize("parent_volume", [291, 11893])
+def test_coverage_rejects_missing_m30_when_finer_bars_have_updates(
+    candle_rows, parent_volume
+):
+    start = datetime(2022, 5, 4, 19, tzinfo=UTC)
+    candle_rows("M30", start, [291, None, None, 1], pair="AUD_USD")
+    candle_rows("H1", start, [parent_volume, 1], pair="AUD_USD")
+    window_end = start + timedelta(minutes=90)
+    if parent_volume == 291:
+        assert bt_module.load_price_df_from_db(
+            "AUD_USD", "M30", start, window_end, require_complete_coverage=True
+        )["volume"].tolist() == [291, 1]
+    candle_rows(
+        "M1",
+        start + timedelta(minutes=30),
+        [386] * 29 + [408] + [104] * 29 + [120],
+        pair="AUD_USD",
+    )
+    with pytest.raises(
+        bt_module.IncompleteCandleWindow, match="missing M30 candle at 2022-05-04 19:30"
+    ):
+        bt_module.run_backtest_from_db(
+            "AUD_USD",
+            "M30",
+            start,
+            window_end,
+            spread_pips=0.5,
+            require_complete_coverage=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("first_minute", "last_minute", "parent_volume", "complete"),
+    [(1, 4, 4, True), (0, 3, 4, True), (0, 4, 5, True), (0, 4, 4, False)],
+)
+def test_coverage_rejects_partial_or_ambiguous_parent(
+    candle_rows, first_minute, last_minute, parent_volume, complete
+):
+    start = datetime(2024, 7, 1, 20, 20, tzinfo=UTC)
+    candle_rows("M1", start, [1, 1, None, 1, 1])
+    candle_rows("M5", start, [parent_volume], complete=complete)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M1 candle"):
+        bt_module.load_price_df_from_db(
+            "EUR_USD",
+            "M1",
+            start + timedelta(minutes=first_minute),
+            start + timedelta(minutes=last_minute),
+            require_complete_coverage=True,
+        )
+
+
 def test_complete_coverage_accepts_weekend_closure():
     start = datetime(2025, 6, 13, 20, tzinfo=UTC)
     end = datetime(2025, 6, 15, 21, tzinfo=UTC)
     bt_module._check_candle_coverage(pd.DatetimeIndex([start, end]), "H1", start, end)
+
+
+def test_complete_coverage_only_exempts_bars_wholly_inside_rollover():
+    start = pd.Timestamp("2025-06-16 20:58", tz="UTC")
+    reopen = start + timedelta(minutes=7)
+    bt_module._check_candle_coverage(
+        pd.DatetimeIndex([start, reopen]), "M1", start, reopen
+    )
+
+    start = start.floor("10min")
+    end = start + timedelta(minutes=20)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M10"):
+        bt_module._check_candle_coverage(
+            pd.DatetimeIndex([start, end]), "M10", start, end
+        )
 
 
 @pytest.mark.parametrize(
