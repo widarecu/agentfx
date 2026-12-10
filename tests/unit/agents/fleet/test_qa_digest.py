@@ -9,7 +9,8 @@ import pytest
 
 from agentfx.agents.fleet import qa_digest
 from agentfx.agents.fleet import quant_analyst as qa
-from agentfx.api.models import AgentDecision, Run, RunEnvironment, RunStatus
+from agentfx.api.models import AgentDecision, Run, RunEnvironment, RunStatus, Trade
+from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 from agentfx.core.forward_test import ForwardTestContract, evaluate_forward_test
 
 pytestmark = pytest.mark.unit
@@ -554,6 +555,213 @@ def test_finding_facts_read_the_cited_trades():
         {"follows_configuration": None, "cited_pnl": -40.0, "cited_trades": 1},
         {"follows_configuration": None, "cited_pnl": None, "cited_trades": 0},
     ]
+
+
+@pytest.mark.parametrize(
+    "exit_reason, exit_price, flag, label",
+    [
+        ("target", 1.102, True, "This is how the strategy is configured, not a fault."),
+        ("stop", 1.098, False, "This is a fault:"),
+        ("broker_other", 1.098, None, "Not confirmed as a fault:"),
+    ],
+)
+def test_finding_label_uses_real_trade_evidence(
+    evidence_db, exit_reason, exit_price, flag, label
+):
+    run = _run(
+        evidence_db,
+        "run",
+        pair="EUR_USD",
+        granularity="M10",
+        name="Example",
+        days=1,
+        pnl=-20.0,
+    )
+    spec = MA_CROSSOVER_SEED.model_dump()
+    spec["exit"].update(eval_mode="wick", min_hold_bars=0, stop_pips=9, target_pips=10)
+    run.parameters = {**run.parameters, "dsl_json": spec}
+    evidence_db.add(
+        Trade(
+            id="tr_exit",
+            run_id=run.id,
+            side="buy",
+            quantity=100,
+            entry_timestamp=NOW - timedelta(hours=1),
+            exit_timestamp=NOW,
+            entry_price=1.10,
+            exit_price=exit_price,
+            exit_reason=exit_reason,
+            pnl=-20.0,
+        )
+    )
+    evidence_db.commit()
+
+    snapshot = qa._snapshot_run(evidence_db, run_id=run.id, now=NOW)
+    [trade] = snapshot["trades_recent"]
+    assert trade["follows_configuration"] is flag
+    report = qa.QADivergenceReport(
+        work_orders=[qa.QAWorkOrder(evidence_ids=[trade["exit_evidence_id"]])]
+    )
+    facts = qa._finding_facts(report, snapshot)
+    assert facts == [
+        {"follows_configuration": flag, "cited_pnl": -20.0, "cited_trades": 1}
+    ]
+    _report(evidence_db, run.id, [_HOLD], facts=facts)
+    [finding] = qa_digest.collect_findings(evidence_db, TODAY, [run.id])
+    assert finding.label.startswith(label)
+
+
+def test_successful_retry_records_delivery_on_the_same_day(evidence_db, outbox):
+    key = qa_digest.digest_key_for(TODAY)
+    outbox.side_effect = [False, True]
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 0
+    assert evidence_db.query(AgentDecision).filter_by(decision_key=key).count() == 0
+    assert (
+        qa_digest.deliver_qa_emails(db=evidence_db, now=NOW + timedelta(minutes=30))
+        == 1
+    )
+    assert (
+        evidence_db.query(AgentDecision)
+        .filter_by(decision_key=key)
+        .one()
+        .outputs_json["sent"]
+        is True
+    )
+    assert (
+        qa_digest.deliver_qa_emails(db=evidence_db, now=NOW + timedelta(minutes=60))
+        == 0
+    )
+    assert outbox.call_count == 2
+
+
+def test_capped_digest_still_delivers_halt_fault_and_platform_alerts(
+    evidence_db, outbox
+):
+    halted, fault = (
+        _run(
+            evidence_db,
+            run_id,
+            pair=pair,
+            granularity="M10",
+            name=run_id,
+            days=1,
+            pnl=0.0,
+        )
+        for run_id, pair in (("halt", "EUR_USD"), ("fault", "AUD_USD"))
+    )
+    # A platform issue already found by the first scan was never delivered.
+    evidence_db.add(
+        AgentDecision(
+            id="tech",
+            agent_role="QA",
+            action="technical_health",
+            decision_key=qa._tech_health_key_for(TODAY),
+            outputs_json={
+                "report": {
+                    "anomalies": [
+                        {
+                            "category": "external_api",
+                            "severity": "degraded",
+                            "headline": "API degraded",
+                        }
+                    ]
+                }
+            },
+            created_at=NOW - timedelta(minutes=5),
+        )
+    )
+    evidence_db.commit()
+
+    outbox.return_value = False
+    for minutes in (0, 30, 60):
+        assert (
+            qa_digest.deliver_qa_emails(
+                db=evidence_db, now=NOW + timedelta(minutes=minutes)
+            )
+            == 0
+        )
+    assert outbox.call_count == qa_digest.MAX_SEND_ATTEMPTS
+
+    event_time = NOW + timedelta(minutes=75)
+    halted.status = RunStatus.ERROR
+    halted.stop_reason = "process_crashed"
+    halted.completed_at = event_time
+    _report(
+        evidence_db,
+        fault.id,
+        [_HOLD],
+        facts=[{"follows_configuration": False}],
+        at=event_time,
+    )
+    outbox.reset_mock()
+    outbox.return_value = True
+    later = NOW + timedelta(minutes=90)
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 3
+    assert [call.kwargs["subject"] for call in outbox.call_args_list] == [
+        "Paper trading, 9 Dec: action needed. EUR/USD 10-min has stopped.",
+        "Paper trading, 9 Dec: action needed. Fault found on AUD/USD 10-min.",
+        "Paper trading, 9 Dec: action needed. Platform problem found.",
+    ]
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 0
+    assert outbox.call_count == 3
+
+
+def test_noted_platform_anomaly_is_not_an_action_or_alert(evidence_db, outbox):
+    qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
+    evidence_db.query(AgentDecision).one().created_at = NOW
+    evidence_db.add(
+        AgentDecision(
+            id="tech",
+            agent_role="QA",
+            action="technical_health",
+            decision_key=qa._tech_health_key_for(TODAY),
+            outputs_json={
+                "report": {
+                    "anomalies": [
+                        {
+                            "category": "external_api",
+                            "severity": "noted",
+                            "headline": "Slow response",
+                        }
+                    ]
+                }
+            },
+            created_at=NOW + timedelta(minutes=10),
+        )
+    )
+    evidence_db.commit()
+    outbox.reset_mock()
+
+    later = NOW + timedelta(minutes=30)
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=later) == 0
+    assert (
+        qa_digest.build_digest(evidence_db, today=TODAY, now=later, runs=[]).actions
+        == []
+    )
+    outbox.assert_not_called()
+
+
+def test_partial_stored_filing_renders_in_both_email_formats(evidence_db, outbox):
+    run = _run(
+        evidence_db,
+        "run",
+        pair="EUR_USD",
+        granularity="M10",
+        name="Example",
+        days=1,
+        pnl=0.0,
+    )
+    _report(
+        evidence_db,
+        run.id,
+        [_HOLD],
+        [{"action": "skipped:case_unavailable", "state_name": 42}],
+        [{"follows_configuration": False}],
+    )
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+    email = outbox.call_args.kwargs
+    assert email["body"].count("Not filed: QA's memory check failed.") == 3
+    assert "Not filed: QA's memory check failed." in email["html_body"]
 
 
 def test_failed_send_is_retried_on_later_scans(evidence_db, outbox):

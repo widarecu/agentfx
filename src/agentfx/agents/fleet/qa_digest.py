@@ -21,8 +21,7 @@ import logging
 import re
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 from pydantic import Field
@@ -46,6 +45,7 @@ from agentfx.api.models.agent_decision import AgentDecision, AgentRole
 from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 from agentfx.api.services.evidence import active_paper_deployments, run_granularity
 from agentfx.core.forward_test import ForwardTestEvaluation, compute_sharpe_divergence
+from agentfx.integrations.linear_client import FilingResult
 
 logger = logging.getLogger(__name__)
 
@@ -171,19 +171,20 @@ class QADigest:
         from agentfx.notifications.email import format_filing_result_text
 
         created, known, not_filed, seen = [], [], [], set()
-        for title, filing in self.filings:
-            ident = filing.get("identifier") or ""
-            url = filing.get("url") or ""
+        for title, stored in self.filings:
+            filing = _filing_result(stored)
+            ident = filing.identifier or ""
+            url = filing.url or ""
             url = url if url.startswith(("https://", "http://")) else None
-            action = filing.get("action") or ""
+            action = filing.action
             if ident and ident in seen:
                 continue
             if ident and action == "created":
                 created.append(("Filed today: ", ident, url, f" · {plain(title)}"))
-            elif ident and (filing.get("filed") or action in ("commented", "reopened")):
+            elif ident and (filing.filed or action in ("commented", "reopened")):
                 known.append(("Evidence added: ", ident, url, f" · {plain(title)}"))
             elif action not in ("benign", "skipped:benign"):
-                reason = format_filing_result_text(SimpleNamespace(**filing))
+                reason = format_filing_result_text(filing)
                 not_filed.append(
                     (f"{_sentence(plain(title))} {_sentence(reason)}", "", None, "")
                 )
@@ -460,18 +461,34 @@ def _main_filing(finding: Finding) -> dict[str, Any] | None:
     return finding.filings[0] if finding.filings else None
 
 
-def _ticket_note(filing: dict[str, Any] | None) -> str:
-    if not filing:
+def _filing_result(stored: dict[str, Any]) -> FilingResult:
+    def string(key: str) -> str:
+        value = stored.get(key)
+        return value.strip() if isinstance(value, str) else ""
+
+    return FilingResult(
+        filed=stored.get("filed") is True,
+        action=string("action"),
+        identifier=string("identifier") or None,
+        url=string("url") or None,
+        reason=string("reason"),
+        state_name=string("state_name") or None,
+    )
+
+
+def _ticket_note(stored: dict[str, Any] | None) -> str:
+    if not stored:
         return ""
-    ident = filing.get("identifier")
-    action = filing.get("action") or ""
+    filing = _filing_result(stored)
+    ident = filing.identifier
+    action = filing.action
     if ident and action == "created":
         return f"New ticket: {ident}."
-    if ident and (filing.get("filed") or action in ("commented", "reopened")):
+    if ident and (filing.filed or action in ("commented", "reopened")):
         return f"Tracked: {ident}."
     from agentfx.notifications.email import format_filing_result_text
 
-    return _sentence(format_filing_result_text(SimpleNamespace(**filing)))
+    return _sentence(format_filing_result_text(filing))
 
 
 def _merge_follows(values: list[bool | None]) -> bool | None:
@@ -791,26 +808,25 @@ def _reported_since(db: Session, today: date, since: datetime) -> list[str]:
 def deliver_qa_emails(*, db: Session, now: datetime | None = None) -> int:
     """Send today's digest once, then immediate emails for new problems.
 
-    Called after each QA scan. Returns how many emails were attempted.
+    Called after each QA scan. Returns how many emails were delivered.
     Never raises.
     """
     now = now or datetime.now(UTC)
     today = now.date()
     try:
-        digest_row = _qa_decision(db, digest_key_for(today))
-        if digest_row is None:
-            if _failed_attempts(db, digest_key_for(today)) >= MAX_SEND_ATTEMPTS:
-                return 0
-            digest = build_digest(db, today=today, now=now, runs=_active_runs(db))
-            _send(
-                db,
-                digest,
-                action="daily_digest",
-                key=digest_key_for(today),
-                immediate=False,
+        key = digest_key_for(today)
+        digest_row = _qa_decision(db, key)
+        if digest_row is not None:
+            return _deliver_immediate(
+                db, today=today, now=now, since=digest_row.created_at
             )
-            return 1
-        return _deliver_immediate(db, today=today, now=now, since=digest_row.created_at)
+        if _failed_attempts(db, key) >= MAX_SEND_ATTEMPTS:
+            # No digest reached Wilson, so today's earlier urgent events still count.
+            return _deliver_immediate(
+                db, today=today, now=now, since=datetime.combine(today, time.min, UTC)
+            )
+        digest = build_digest(db, today=today, now=now, runs=_active_runs(db))
+        return int(_send(db, digest, action="daily_digest", key=key, immediate=False))
     except Exception:
         logger.exception("qa_digest: email delivery failed")
         with suppress(Exception):
