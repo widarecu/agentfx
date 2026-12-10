@@ -11,9 +11,10 @@ import pytest
 from agentfx.agents.fleet import qa_digest
 from agentfx.agents.fleet import quant_analyst as qa
 from agentfx.api.models import AgentDecision, Run, RunEnvironment, RunStatus, Trade
+from agentfx.api.models.platform_log_event import PlatformLogEvent
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 from agentfx.core.forward_test import ForwardTestContract, evaluate_forward_test
-from agentfx.services import agent_orchestrator
+from agentfx.services import agent_orchestrator, platform_warnings
 
 pytestmark = pytest.mark.unit
 
@@ -81,11 +82,24 @@ def outbox(monkeypatch):
         "agentfx.notifications.email._infer_portal_base_url",
         lambda: "https://portal.example",
     )
-    monkeypatch.setattr(qa_digest, "_warnings_24h", lambda now: 4)
+    monkeypatch.setattr(qa_digest, "count_warnings", lambda db, now: 4)
     monkeypatch.setattr(
         qa_digest, "_call_narrative", Mock(side_effect=RuntimeError("offline"))
     )
     return sent
+
+
+def test_daily_email_still_sends_if_stored_warning_source_fails(
+    evidence_db, outbox, monkeypatch
+):
+    monkeypatch.setattr(qa_digest, "count_warnings", platform_warnings.count_warnings)
+    PlatformLogEvent.__table__.drop(evidence_db.get_bind())
+
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+    email = outbox.call_args.kwargs
+    assert "warnings in 24h: unknown." in email["body"]
+    assert "warnings in 24h: unknown." in email["html_body"]
+    assert evidence_db.query(AgentDecision).filter_by(action="daily_digest").one()
 
 
 def _evaluations(monkeypatch, by_run):

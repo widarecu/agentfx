@@ -12,7 +12,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from agentfx.services.platform_warnings import (
+    start_warning_logging,
+    stop_warning_logging,
+)
+
 from .core.config import settings
+from .core.database import engine
 from .routers import (
     auth,
     evidence,
@@ -148,19 +154,23 @@ async def lifespan(app: FastAPI):
         shutdown_lifespan_tasks as shutdown_agent_fleet,
     )
 
-    fleet_tasks = register_agent_fleet()
-    if fleet_tasks:
-        logger.info(f"Agent fleet started with {len(fleet_tasks)} task(s)")
-
+    start_warning_logging(engine)
     try:
+        fleet_tasks = register_agent_fleet()
+        if fleet_tasks:
+            logger.info(f"Agent fleet started with {len(fleet_tasks)} task(s)")
+
         yield  # App runs here
     finally:
-        logger.info("Shutting down...")
-        recovery_task.cancel()
-        supervisor_task.cancel()
-        await asyncio.gather(recovery_task, supervisor_task, return_exceptions=True)
-        await shutdown_agent_fleet()
-        await stop_ingestion_worker()
+        try:
+            logger.info("Shutting down...")
+            recovery_task.cancel()
+            supervisor_task.cancel()
+            await asyncio.gather(recovery_task, supervisor_task, return_exceptions=True)
+            await shutdown_agent_fleet()
+            await stop_ingestion_worker()
+        finally:
+            await asyncio.to_thread(stop_warning_logging)
 
 
 app = FastAPI(
