@@ -374,6 +374,29 @@ def test_empty_week_has_an_evidence_note_and_no_model_call(db, monkeypatch):
     assert len(db.scalars(select(AgentDecision)).all()) == 2
 
 
+def test_review_brief_accepts_naive_prior_timestamp_and_aware_cutoff(db):
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: False)
+    decision = db.scalars(select(AgentDecision)).one()
+    stored_at = decision.created_at.replace(tzinfo=None)
+    through = stored_at.replace(tzinfo=UTC) + timedelta(seconds=1)
+
+    assert _brief(
+        db, through=through, previous=stored_at - timedelta(seconds=1)
+    ).factory_review
+    assert not _brief(
+        db, through=through, previous=stored_at + timedelta(seconds=1)
+    ).factory_review
+
+
+def test_review_model_can_be_overridden_by_environment(monkeypatch):
+    monkeypatch.setenv("AGENT_PM_REVIEW_MODEL", "operator-selected-model")
+
+    assert (
+        type(review.settings)(_env_file=None).AGENT_PM_REVIEW_MODEL
+        == "operator-selected-model"
+    )
+
+
 @pytest.mark.parametrize("has_budget", [False, True])
 def test_skip_or_failed_model_keeps_facts_and_accounts_for_any_spend(
     db, monkeypatch, has_budget

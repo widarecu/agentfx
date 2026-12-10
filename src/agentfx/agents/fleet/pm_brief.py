@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -191,6 +191,14 @@ def _decision_lines(
     return tuple(decisions)
 
 
+def _as_utc(value: datetime) -> datetime:
+    return (
+        value.replace(tzinfo=UTC)
+        if value.utcoffset() is None
+        else value.astimezone(UTC)
+    )
+
+
 def build_morning_email(
     db: Session,
     *,
@@ -203,6 +211,9 @@ def build_morning_email(
     previous_brief_at: datetime | None,
     actions_through: datetime,
 ) -> MorningEmail:
+    actions_through = _as_utc(actions_through)
+    if previous_brief_at is not None:
+        previous_brief_at = _as_utc(previous_brief_at)
     now = datetime.fromisoformat(state["as_of_utc"])
     week_ago = now - timedelta(days=7)
     searches = db.query(EvolutionRun).filter(
