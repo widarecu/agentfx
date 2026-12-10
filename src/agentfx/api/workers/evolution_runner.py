@@ -28,6 +28,7 @@ import os
 import signal
 import threading
 from datetime import UTC, datetime, timedelta
+from time import sleep
 from typing import TYPE_CHECKING
 
 from agentfx.agents.evolution import ResourceLimits, apply_resource_limits
@@ -45,6 +46,9 @@ logger = logging.getLogger(__name__)
 # the FastAPI event loop + threads, which causes hangs and exhausted DB
 # connections in the child. Spawn gives a clean Python process.
 _MP_CONTEXT = multiprocessing.get_context("spawn")
+
+# Seconds between watchdog lock attempts, including the immediate attempt.
+_WATCHDOG_LOCK_RETRY_DELAYS = (0, 1, 2, 4, 8, 15)
 
 # ─────────────────────────────────────────────────────────────────────────
 # Public entry points
@@ -102,10 +106,24 @@ def _mark_run_failed_after_crash(
 
         db = SessionLocal()
         try:
-            if pid is not None and not try_recovery_lock(
-                db, f"agentfx:evolution:{run_id}"
-            ):
-                return
+            if pid is not None:
+                # PostgreSQL may finish an in-flight query before noticing
+                # that the child disconnected and releasing its run lock.
+                for delay in _WATCHDOG_LOCK_RETRY_DELAYS:
+                    if delay:
+                        sleep(delay)
+                    if try_recovery_lock(db, f"agentfx:evolution:{run_id}"):
+                        break
+                    db.rollback()
+                else:
+                    logger.error(
+                        "watchdog: could not acquire run lock for %s after child exit "
+                        "(pid=%s exit_code=%s)",
+                        run_id,
+                        pid,
+                        exit_code,
+                    )
+                    return
             run = evolution_service.get_run(db, run_id, for_update=True)
             if run is None:
                 logger.warning(

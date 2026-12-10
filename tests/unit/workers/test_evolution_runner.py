@@ -95,6 +95,40 @@ def test_watchdog_reports_deadline_instead_of_generic_crash(
     db.commit.assert_called_once()
 
 
+@pytest.mark.parametrize("lock_released", [True, False])
+def test_watchdog_retries_if_postgres_still_holds_worker_lock(
+    monkeypatch, caplog, lock_released
+):
+    from agentfx.api.core import database
+    from agentfx.api.services import evolution
+
+    db = Mock()
+    run = Mock(status=EvolutionRunStatus.RUNNING, process_pid=123)
+    get_run = Mock(return_value=run)
+    try_lock = (
+        Mock(side_effect=[False, True]) if lock_released else Mock(return_value=False)
+    )
+    monkeypatch.setattr(database, "SessionLocal", Mock(return_value=db))
+    monkeypatch.setattr(evolution, "get_run", get_run)
+    monkeypatch.setattr(evolution_runner, "try_recovery_lock", try_lock)
+    monkeypatch.setattr(evolution_runner, "sleep", Mock())
+
+    evolution_runner._mark_run_failed_after_crash("run", -signal.SIGALRM, pid=123)
+
+    if lock_released:
+        assert try_lock.call_count == 2
+        db.rollback.assert_called_once()
+        get_run.assert_called_once_with(db, "run", for_update=True)
+        assert run.status == EvolutionRunStatus.FAILED
+        db.commit.assert_called_once()
+    else:
+        assert try_lock.call_count == 6
+        assert db.rollback.call_count == 6
+        get_run.assert_not_called()
+        db.commit.assert_not_called()
+        assert "could not acquire run lock" in caplog.text
+
+
 def test_min_cagr_pct_round_trips_from_config_dict():
     """The exact regression that hid through evorun_20260524_e2e7c243:
     user submitted min_cagr_pct=0.09, DB stored 0.09, worker dropped it,
