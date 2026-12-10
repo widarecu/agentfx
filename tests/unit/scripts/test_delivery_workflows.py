@@ -155,6 +155,7 @@ class TestRequiredSuite:
     @pytest.mark.parametrize(
         ("job", "command"),
         [
+            ("credential-scan", "make check-secrets"),
             ("backend", "ruff check src/ tests/"),
             ("backend", "pytest tests/unit/"),
             ("backend", "pytest tests/integration/"),
@@ -166,6 +167,11 @@ class TestRequiredSuite:
     )
     def test_check_is_present(self, ci, job, command):
         assert command in _runs(ci["jobs"][job])
+
+    def test_credential_scan_also_runs_on_docs_only_prs(self, ci):
+        job = ci["jobs"]["credential-scan"]
+        assert "if" not in job
+        assert "needs" not in job
 
     def test_ci_and_make_lint_share_ruff_format_scope(self, ci):
         def dry_run(target):
@@ -203,10 +209,17 @@ class TestRequiredSuite:
     def test_required_check_needs_every_job(self, ci):
         gate = ci["jobs"]["ci-required"]
         assert gate["name"] == "CI required"
-        assert set(gate["needs"]) == {"changes", "backend", "frontend", "e2e"}
+        assert set(gate["needs"]) == {
+            "changes",
+            "credential-scan",
+            "backend",
+            "frontend",
+            "e2e",
+        }
         assert gate["if"] == "always()"
         env = gate["steps"][0]["env"]
         assert env["DOCS_ONLY"] == "${{ " + _DOCS_ONLY + " }}"
+        assert env["CREDENTIAL_SCAN"] == "${{ needs.credential-scan.result }}"
         for job in ("backend", "frontend", "e2e"):
             assert env[job.upper()] == "${{ needs." + job + ".result }}"
 
@@ -227,12 +240,35 @@ class TestRequiredSuite:
         env = dict(zip(("BACKEND", "FRONTEND", "E2E"), results, strict=True))
         result = subprocess.run(
             ["bash", "-e", "-c", _runs(ci["jobs"]["ci-required"])],
-            env={**os.environ, **env, "DOCS_ONLY": docs_only},
+            env={
+                **os.environ,
+                **env,
+                "DOCS_ONLY": docs_only,
+                "CREDENTIAL_SCAN": "success",
+            },
             capture_output=True,
             text=True,
             check=False,
         )
         assert result.returncode == returncode, result.stdout
+
+    def test_failed_scan_blocks_even_docs_only_prs(self, ci):
+        result = subprocess.run(
+            ["bash", "-e", "-c", _runs(ci["jobs"]["ci-required"])],
+            env={
+                **os.environ,
+                "DOCS_ONLY": "true",
+                "CREDENTIAL_SCAN": "failure",
+                "BACKEND": "skipped",
+                "FRONTEND": "skipped",
+                "E2E": "skipped",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode == 1
+        assert "credential scan did not pass" in result.stdout
 
 
 class TestE2ESafety:
