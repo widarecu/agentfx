@@ -25,6 +25,8 @@ _FAKE_GITHUB = b"ghp_" + b"FAKE00" * 6
         (b"sk-ant-" + b"FAKE00" * 5, "Anthropic or OpenAI API key"),
         (b"SG." + b"X" * 22 + b"." + b"Y" * 43, "SendGrid API key"),
         (b"-----BEGIN RSA PRIVATE KEY-----\n" + b"FAKE" * 8, "PEM private key"),
+        (rb"-----BEGIN RSA PRIVATE KEY-----\n" + b"FAKE" * 8, "PEM private key"),
+        (rb"-----BEGIN RSA PRIVATE KEY-----\r\n" + b"FAKE" * 8, "PEM private key"),
     ],
 )
 def test_detects_credential_formats(value, rule):

@@ -29,7 +29,7 @@ TOKEN_RULES = {
     ),
 }
 PRIVATE_KEY = re.compile(
-    rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[ \t]*\r?\n[A-Za-z0-9+/]{32,}"
+    rb"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[ \t]*(?:\r?\n|(?:\\r)?\\n)[A-Za-z0-9+/]{32,}"
 )
 
 # Exact hashes of synthetic GitHub fixtures used by the token-handling tests.
