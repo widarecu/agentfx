@@ -79,16 +79,21 @@ def _usd_spent_month_to_date(db: Session, *, today: date) -> float:
 
 
 def is_within_daily_budget(
-    db: Session, *, today: date | None = None, max_fraction: float = 1.0
+    db: Session,
+    *,
+    today: date | None = None,
+    max_fraction: float = 1.0,
+    reserve_usd: float = 0.0,
 ) -> bool:
     """Return True iff today's cumulative fleet spend is under the cap.
 
     The cap is `settings.AGENT_FLEET_DAILY_USD_CAP` scaled by `max_fraction`.
-    Callers can use a smaller fraction to leave headroom for other work.
+    Callers can use a smaller fraction to leave headroom for other work
+    or reserve the estimated cost of the next call.
     """
     today = today or datetime.now(UTC).date()
     spent = _usd_spent_on(db, day=today)
-    return spent < settings.AGENT_FLEET_DAILY_USD_CAP * max_fraction
+    return spent + reserve_usd < settings.AGENT_FLEET_DAILY_USD_CAP * max_fraction
 
 
 def should_alert_monthly_overspend(db: Session, *, today: date | None = None) -> bool:
@@ -140,9 +145,23 @@ async def _run_qa_case_sync_tick() -> None:
 
 
 def _pm_daily_tick() -> None:
+    from agentfx.agents.fleet.pm_factory_review import run_factory_review_if_due
     from agentfx.agents.fleet.portfolio_manager import run_morning_brief_if_due
 
     with SessionLocal() as db:
+        now = datetime.now(UTC)
+        try:
+            run_factory_review_if_due(
+                db=db,
+                now=now,
+                can_spend=lambda reserve: is_within_daily_budget(
+                    db, today=now.date(), reserve_usd=reserve
+                ),
+            )
+        except Exception:
+            logger.exception("agent_orchestrator: PM weekly factory review failed")
+            db.rollback()
+
         if not is_within_daily_budget(db):
             logger.warning(
                 "agent_orchestrator: PM run skipped — daily budget exceeded for %s",
@@ -153,7 +172,7 @@ def _pm_daily_tick() -> None:
 
 
 async def _pm_daily_loop() -> None:
-    """Fire the Portfolio Manager daily brief once per 24 hours.
+    """Poll for the Portfolio Manager daily brief and weekly factory review.
 
     Simple sleep loop — on wake, checks whether today's brief has
     been written yet, and if not, invokes the PM. On error, logs and
