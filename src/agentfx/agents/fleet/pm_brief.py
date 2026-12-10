@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
+from agentfx.agents.fleet.pm_factory_review import recent_factory_review_lines
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
 from agentfx.api.models.evolution import EvolutionRun, Generation, StrategyGenome
 from agentfx.api.models.run import Run, RunEnvironment, RunStatus
@@ -43,9 +44,10 @@ class MorningEmail:
     actions: str
     worries: tuple[str, ...]
     details: BriefLine
+    factory_review: tuple[str, ...] = ()
 
     def sections(self) -> tuple[tuple[str, tuple[BriefLine, ...]], ...]:
-        return (
+        sections = (
             (
                 "DECISIONS FOR YOU",
                 self.decisions or (BriefLine("No decisions for you today."),),
@@ -57,6 +59,11 @@ class MorningEmail:
                 tuple(map(BriefLine, self.worries)) or (BriefLine("Nothing to flag."),),
             ),
         )
+        if self.factory_review:
+            sections += (
+                ("WEEKLY FACTORY REVIEW", tuple(map(BriefLine, self.factory_review))),
+            )
+        return sections
 
     def markdown(self) -> str:
         blocks = []
@@ -184,6 +191,14 @@ def _decision_lines(
     return tuple(decisions)
 
 
+def _as_utc(value: datetime) -> datetime:
+    return (
+        value.replace(tzinfo=UTC)
+        if value.utcoffset() is None
+        else value.astimezone(UTC)
+    )
+
+
 def build_morning_email(
     db: Session,
     *,
@@ -196,6 +211,9 @@ def build_morning_email(
     previous_brief_at: datetime | None,
     actions_through: datetime,
 ) -> MorningEmail:
+    actions_through = _as_utc(actions_through)
+    if previous_brief_at is not None:
+        previous_brief_at = _as_utc(previous_brief_at)
     now = datetime.fromisoformat(state["as_of_utc"])
     week_ago = now - timedelta(days=7)
     searches = db.query(EvolutionRun).filter(
@@ -311,6 +329,7 @@ def build_morning_email(
         if count
         else "nothing for you today"
     )
+    review_floor = actions_through - timedelta(days=7)
     return MorningEmail(
         subject=f"Morning brief, {today.day} {today:%b}: {ending}",
         decisions=decisions,
@@ -318,4 +337,9 @@ def build_morning_email(
         actions=actions,
         worries=tuple(worries[:2]),
         details=BriefLine("", "Details in the portal", portal_url("/")),
+        factory_review=recent_factory_review_lines(
+            db,
+            since=max(previous_brief_at or review_floor, review_floor),
+            through=actions_through,
+        ),
     )
