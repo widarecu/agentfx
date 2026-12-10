@@ -204,6 +204,7 @@ def test_classify_success_docs_only_failure_and_cancelled():
         ("AFX-12: thing", "agent/afx-12-thing", "AFX-12"),
         ("fix: thing", "agent/AFX-12-thing", "AFX-12"),
         ("AFX-12: thing", "devin/123-thing", "AFX-12"),
+        ("fix: thing", "agent/AFX-12_thing", "AFX-12"),
     ],
 )
 def test_ticket_for_pr_one_id_from_title_or_head(title, head, expected):

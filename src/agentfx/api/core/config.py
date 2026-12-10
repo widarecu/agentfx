@@ -615,10 +615,10 @@ class Settings(BaseSettings):
         default=300, ge=1, validation_alias="AGENT_REVIEWER_POLL_SECONDS"
     )
     AGENT_REVIEWER_MAX_REVIEWS_PER_DAY: int = Field(
-        default=20, ge=0, validation_alias="AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
+        default=60, ge=0, validation_alias="AGENT_REVIEWER_MAX_REVIEWS_PER_DAY"
     )
     AGENT_REVIEWER_MAX_USD_PER_DAY: float = Field(
-        default=5.0,
+        default=40.0,
         ge=0,
         allow_inf_nan=False,
         validation_alias="AGENT_REVIEWER_MAX_USD_PER_DAY",
