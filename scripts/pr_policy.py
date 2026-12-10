@@ -289,7 +289,11 @@ def evaluate_review(
     if not decision.ok:
         return decision
     ok, reason = review_state(pr, reviews, approver, reviewer)
-    return decision if ok else replace(decision, ok=False, reason=reason)
+    # A pass names the approval, so the sweep can tell it from a pass
+    # written before every PR needed one.
+    return replace(
+        decision, ok=ok, reason=f"{decision.reason}; {reason}" if ok else reason
+    )
 
 
 def touches_migrations(files: list[dict], changed_files: object) -> bool:
@@ -545,7 +549,8 @@ def needs_recheck(
 ) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
     its migration base, conflict or review state: never checked;
-    says conflicted but no longer is; clean with an unresolved review or
+    says conflicted but no longer is; passed without naming an independent
+    approval (written before AFX-243); clean with an unresolved review or
     Money-path status and a review submitted since (missed relay); conflicted, the
     status doesn't say so and `main` moved since it was written; or
     conflicted and reviewed since (the relay never ran). Each re-check
@@ -567,6 +572,10 @@ def needs_recheck(
     if mergeable is True:
         if says_conflict:
             return True
+        if status.get("state") == "success" and (
+            f"approved {pr['head']['sha'][:7]}" not in description
+        ):
+            return True  # passed before every PR needed an independent review
         if (
             description.startswith(REVIEW_PHRASES)
             or MONEY_PATH_WAIT_PHRASE in description

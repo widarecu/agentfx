@@ -397,7 +397,8 @@ class TestPolicy:
                 {
                     "state": "success",
                     "context": "pr-policy",
-                    "description": f"AFX-1 is {state}",
+                    "description": f"AFX-1 is {state}; "
+                    f"independent review approved {HEAD[:7]}",
                 },
             )
         ]
@@ -1328,6 +1329,34 @@ class TestSweep:
         assert _run(gh, lin, "--sweep") == pp.EXIT_OK
         assert len(gh.statuses) == 1
         assert not any("/reviews" in path for _, path in gh.calls[before:])
+
+    def test_pass_written_before_every_pr_needed_review_is_rechecked(self, gh, lin):
+        lin.add("AFX-1", "In Review")
+        gh.reviews[7].clear()
+        gh.statuses.append(
+            (
+                HEAD,
+                {
+                    "context": pp.CONTEXT,
+                    "state": "success",
+                    "description": "AFX-1 is In Review",
+                    "created_at": gh.now,
+                    "updated_at": gh.now,
+                },
+            )
+        )
+        assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
+        assert gh.last["state"] == "failure"
+        assert gh.last["description"] == f"independent review pending on {HEAD[:7]}"
+
+    def test_pass_names_the_approval_and_is_left_by_the_sweep(self, gh, lin):
+        lin.add("AFX-1", "In Review")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+        assert gh.last["description"] == (
+            f"AFX-1 is In Review; independent review approved {HEAD[:7]}"
+        )
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 1
 
     def test_money_path_waiting_pr_with_newer_review_is_rechecked(self, gh, lin):
         gh.now = "2026-11-26T09:40:00Z"
