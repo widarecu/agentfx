@@ -64,6 +64,12 @@ class Settings(BaseSettings):
         description="Minimum full-OOS Deflated Sharpe probability for Gate B",
     )
 
+    EVOLUTION_WORKER_GRACE_SECONDS: int = Field(
+        default=7200,
+        gt=0,
+        description="Evolution worker startup limit and extra wall time for generation and validation shutdown",
+    )
+
     ENVIRONMENT: Literal["development", "staging", "production", "test", "uat"] = Field(
         default="development",
         env="ENVIRONMENT",
