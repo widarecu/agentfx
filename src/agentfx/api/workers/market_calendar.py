@@ -10,6 +10,7 @@ Source: SIFMA Holiday Schedule (https://www.sifma.org/resources/guides-playbooks
 """
 
 import logging
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
@@ -104,6 +105,26 @@ def is_early_close(d: date) -> bool:
     year_early_closes = early_closes.get(d.year, [])
     date_str = d.strftime("%m-%d")
     return date_str in year_early_closes
+
+
+def weekend_closures(
+    start: datetime, end: datetime
+) -> Iterator[tuple[datetime, datetime]]:
+    """Yield weekly closure windows overlapping the half-open UTC range."""
+    if start >= end:
+        return
+    local_start = start.astimezone(NEW_YORK)
+    friday = local_start.date() - timedelta(days=(local_start.weekday() - 4) % 7)
+    while True:
+        close = datetime.combine(friday, FX_ROLLOVER_NY, NEW_YORK).astimezone(UTC)
+        if close >= end:
+            return
+        reopen = datetime.combine(
+            friday + timedelta(days=2), FX_ROLLOVER_NY, NEW_YORK
+        ).astimezone(UTC)
+        if reopen > start:
+            yield close, reopen
+        friday += timedelta(days=7)
 
 
 def _spans_weekend(gap_start: datetime, gap_end: datetime) -> bool:

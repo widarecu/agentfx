@@ -16,10 +16,13 @@ import asyncio
 import logging
 import threading
 import time
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 
 from ..core.config import settings
-from .market_calendar import is_market_closure
+from .market_calendar import is_market_closure, weekend_closures
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +45,8 @@ LARGE_GAP_THRESHOLD_SECONDS = (
     7 * 86400
 )  # 7 days - gaps larger than this use chunked healing
 
-# Gap detection sensitivity: flag gaps exceeding this many candle intervals.
-# For M1 (60s): gaps > 300s (5 min). For H1 (3600s): gaps > 18000s (5 hours).
-# The market_calendar then filters out weekends/holidays/early closes.
+# Preserve the legacy tolerance for coarse candles that straddle session
+# boundaries and do not have fixed UTC spacing.
 GAP_DETECTION_MULTIPLIER = 5
 
 # Adaptive health check: re-run after this many seconds when gaps remain
@@ -141,6 +143,8 @@ def fetch_candles_range(
     from_time: datetime,
     to_time: datetime | None = None,
     max_retries: int = 3,
+    *,
+    require_success: bool = False,
 ) -> list[dict]:
     """Fetch candles for a time range from OANDA.
 
@@ -153,6 +157,8 @@ def fetch_candles_range(
         from_time: Start of the time range
         to_time: End of the time range (defaults to now)
         max_retries: Maximum number of retry attempts for transient errors
+        require_success: Fetch an exact half-open range and raise on provider
+            failure rather than returning a possibly empty partial result.
 
     Returns:
         List of candle dictionaries
@@ -213,10 +219,14 @@ def fetch_candles_range(
                 else:
                     # Non-retryable error or max retries exceeded
                     logger.warning(f"OANDA API error during backfill: {e}")
+                    if require_success:
+                        raise
                     return all_candles  # Return what we have so far
 
         if candles is None:
             # All retries failed
+            if require_success:
+                raise OandaError("No candle response for requested range")
             return all_candles
 
         if not candles:
@@ -239,8 +249,17 @@ def fetch_candles_range(
             if c_time_str.endswith("Z"):
                 c_time_str = c_time_str[:-1] + "+00:00"
             c_time = datetime.fromisoformat(c_time_str)
-            if c_time >= current_from_utc:
+            if c_time >= current_from_utc and (
+                not require_success or c_time < chunk_end
+            ):
                 valid_candles.append(c)
+
+        if require_success:
+            # Each window fits in a single OANDA response. Sparse candles
+            # don't require asking for the tail of the same window again.
+            all_candles.extend(valid_candles)
+            current_from = chunk_end
+            continue
 
         if not valid_candles:
             # All returned candles were before the requested start
@@ -429,7 +448,7 @@ def heal_large_gap(
     gap_start: datetime,
     gap_end: datetime,
     db=None,
-) -> int:
+) -> tuple[int, bool]:
     """
     Heal a large gap by processing in chunks with retry logic.
 
@@ -440,12 +459,12 @@ def heal_large_gap(
     Args:
         instrument: The instrument symbol (e.g., EUR_USD)
         granularity: The candle granularity (e.g., M1, H1)
-        gap_start: Start of the gap (last candle before gap)
+        gap_start: Inclusive start of the missing range
         gap_end: End of the gap (first candle after gap)
         db: Optional database session for testing
 
     Returns:
-        Number of candles stored
+        Number of candles stored and whether the entire range returned no candles
     """
     from agentfx.adapters.oanda import OandaError
 
@@ -454,7 +473,8 @@ def heal_large_gap(
     RATE_LIMIT_DELAY = 0.05  # seconds between chunks
 
     total_stored = 0
-    current = gap_start + timedelta(seconds=1)
+    verified_empty = True
+    current = gap_start
     chunk_count = 0
 
     gap_days = (gap_end - gap_start).total_seconds() / 86400
@@ -471,9 +491,15 @@ def heal_large_gap(
         for attempt in range(MAX_RETRIES):
             try:
                 candles = fetch_candles_range(
-                    instrument, granularity, current, chunk_end
+                    instrument,
+                    granularity,
+                    current,
+                    chunk_end,
+                    max_retries=1,
+                    require_success=True,
                 )
                 if candles:
+                    verified_empty = False
                     stored = store_candles(instrument, granularity, candles, db)
                     total_stored += stored
                     if stored > 0:
@@ -509,6 +535,7 @@ def heal_large_gap(
                     time.sleep(backoff)
                 else:
                     # Non-retryable error or max retries exceeded
+                    verified_empty = False
                     logger.error(
                         f"Failed to heal chunk {current.date()} to {chunk_end.date()} "
                         f"after {attempt + 1} attempts: {e}"
@@ -517,11 +544,11 @@ def heal_large_gap(
                     break
 
             except Exception as e:
+                verified_empty = False
                 logger.error(f"Unexpected error healing chunk: {e}")
                 break
 
-        # Advance past chunk_end to avoid refetching the last candle
-        current = chunk_end + timedelta(seconds=1)
+        current = chunk_end
         # Rate limiting between chunks to avoid overwhelming the API
         time.sleep(RATE_LIMIT_DELAY)
 
@@ -529,7 +556,7 @@ def heal_large_gap(
         f"Finished healing gap for {instrument}:{granularity}: "
         f"{total_stored} candles across {chunk_count} chunks"
     )
-    return total_stored
+    return total_stored, verified_empty and chunk_count > 0
 
 
 def backfill_instrument(
@@ -660,6 +687,8 @@ def _merge_nearby_gaps(
     gaps: list[dict],
     granularity_seconds: int,
     merge_threshold_seconds: int | None = None,
+    *,
+    respect_weekends: bool = False,
 ) -> list[dict]:
     """Merge gaps that are close together into larger fetch ranges.
 
@@ -671,7 +700,9 @@ def _merge_nearby_gaps(
         gaps: List of gap dicts with 'from', 'to', 'duration_seconds' keys.
         granularity_seconds: Candle interval in seconds.
         merge_threshold_seconds: Gaps separated by less than this are merged.
-            Defaults to 10 * granularity_seconds.
+            Defaults to 60 * granularity_seconds.
+        respect_weekends: Keep intraday fetch ranges on either side of a
+            weekend closure separate.
 
     Returns:
         List of merged gap dicts.
@@ -691,7 +722,10 @@ def _merge_nearby_gaps(
     for gap in sorted_gaps[1:]:
         last = merged[-1]
         separation = (gap["from"] - last["to"]).total_seconds()
-        if separation <= merge_threshold_seconds:
+        if separation <= merge_threshold_seconds and not (
+            respect_weekends
+            and next(weekend_closures(last["to"], gap["from"]), None) is not None
+        ):
             last["to"] = gap["to"]
             last["duration_seconds"] = (last["to"] - last["from"]).total_seconds()
             last["duration_hours"] = last["duration_seconds"] / 3600
@@ -699,6 +733,35 @@ def _merge_nearby_gaps(
             merged.append(gap.copy())
 
     return merged
+
+
+def _missing_ranges(
+    previous: datetime, following: datetime, interval: timedelta
+) -> Iterator[tuple[datetime, datetime]]:
+    if interval.total_seconds() > _JUST_CLOSED_MAX_GRANULARITY_SECONDS:
+        if following - previous > interval * GAP_DETECTION_MULTIPLIER:
+            if not is_market_closure(previous, following)[0]:
+                yield previous + timedelta(seconds=1), following
+        return
+
+    start = previous + interval
+    if start >= following:
+        return
+    crosses_weekend = False
+    for close, reopen in weekend_closures(start, following):
+        crosses_weekend = True
+        if start < close:
+            yield start, close
+        start = reopen
+    if start < following:
+        if crosses_weekend:
+            yield start, following
+        else:
+            closed, reason = is_market_closure(start, following)
+            # Neither sparse trading nor a coarse weekend heuristic
+            # establishes that an intraday window was closed.
+            if not closed or reason in ("low_liquidity", "weekend"):
+                yield start, following
 
 
 def detect_and_heal_gaps(
@@ -719,12 +782,14 @@ def detect_and_heal_gaps(
         Tuple of (candles_healed, hit_max_limit) where hit_max_limit indicates
         more gaps remain to be processed.
     """
+    from agentfx.adapters.oanda import OandaError
+
     from ..core.database import SessionLocal
     from ..services.market_data import MarketDataService
     from ..services.verified_gap import VerifiedGapService
 
     granularity_seconds = GRANULARITY_SECONDS.get(granularity, 60)
-    max_gap_seconds = granularity_seconds * GAP_DETECTION_MULTIPLIER
+    interval = timedelta(seconds=granularity_seconds)
 
     should_close = db is None
     if db is None:
@@ -739,31 +804,30 @@ def detect_and_heal_gaps(
             return 0, False
 
         # Load verified empty gaps to skip during detection
-        verified_set = VerifiedGapService.get_verified_gaps(
+        verified_ranges = VerifiedGapService.get_verified_gaps(
             db, "oanda", instrument, granularity
         )
+        # Legacy records include the previous stored candle and can cover
+        # several gaps at once. Match by containment, not exact endpoints.
+        verified_starts: list[datetime] = []
+        verified_ends: list[datetime] = []
+        for start, end in sorted(verified_ranges):
+            verified_starts.append(start)
+            verified_ends.append(max(verified_ends[-1], end) if verified_ends else end)
 
         small_gaps = []
+        small_windows: list[tuple[datetime, datetime]] = []
         large_gaps = []
-        market_closures_skipped = 0
         verified_skipped = 0
 
-        for i in range(1, len(timestamps)):
-            delta = (timestamps[i] - timestamps[i - 1]).total_seconds()
-            if delta > max_gap_seconds:
-                gap_start = timestamps[i - 1]
-                gap_end = timestamps[i]
-
-                # Skip market closures - weekends, holidays, low-liquidity
-                is_closure, closure_reason = is_market_closure(gap_start, gap_end)
-                if is_closure:
-                    logger.debug(
-                        f"Skipping gap {gap_start} to {gap_end} "
-                        f"({delta / 3600:.1f}h): {closure_reason}"
-                    )
-                    market_closures_skipped += 1
+        for previous, following in pairwise(timestamps):
+            for gap_start, gap_end in _missing_ranges(previous, following, interval):
+                i = bisect_right(verified_starts, gap_start) - 1
+                if i >= 0 and verified_ends[i] >= gap_end:
+                    verified_skipped += 1
                     continue
 
+                delta = (gap_end - gap_start).total_seconds()
                 gap_info = {
                     "from": gap_start,
                     "to": gap_end,
@@ -776,36 +840,22 @@ def detect_and_heal_gaps(
                     large_gaps.append(gap_info)
                 else:
                     small_gaps.append(gap_info)
-
-        if market_closures_skipped > 0:
-            logger.debug(
-                f"Skipped {market_closures_skipped} market closure gaps for {instrument}:{granularity}"
-            )
+                    small_windows.append((gap_start, gap_end))
 
         # Merge nearby small gaps to reduce OANDA API calls
         if small_gaps:
             original_count = len(small_gaps)
-            small_gaps = _merge_nearby_gaps(small_gaps, granularity_seconds)
+            small_gaps = _merge_nearby_gaps(
+                small_gaps,
+                granularity_seconds,
+                respect_weekends=granularity_seconds
+                <= _JUST_CLOSED_MAX_GRANULARITY_SECONDS,
+            )
             if len(small_gaps) < original_count:
                 logger.info(
                     f"Merged {original_count} small gaps into {len(small_gaps)} "
                     f"fetch ranges for {instrument}:{granularity}"
                 )
-
-        # Filter verified gaps AFTER merging — verified records store merged boundaries
-        if small_gaps:
-            pre_filter = len(small_gaps)
-            small_gaps = [
-                g for g in small_gaps if (g["from"], g["to"]) not in verified_set
-            ]
-            verified_skipped += pre_filter - len(small_gaps)
-
-        if large_gaps:
-            pre_filter = len(large_gaps)
-            large_gaps = [
-                g for g in large_gaps if (g["from"], g["to"]) not in verified_set
-            ]
-            verified_skipped += pre_filter - len(large_gaps)
 
         if verified_skipped > 0:
             logger.info(
@@ -842,8 +892,10 @@ def detect_and_heal_gaps(
                     f"for {instrument}:{granularity}, deferring remaining gaps"
                 )
                 break
-            healed = heal_large_gap(instrument, granularity, gap["from"], gap["to"], db)
-            if healed == 0:
+            healed, verified_empty = heal_large_gap(
+                instrument, granularity, gap["from"], gap["to"], db
+            )
+            if verified_empty:
                 VerifiedGapService.mark_gap_verified(
                     db,
                     "oanda",
@@ -864,49 +916,19 @@ def detect_and_heal_gaps(
                     f"for {instrument}:{granularity}, deferring remaining gaps"
                 )
                 break
-            candles = fetch_candles_range(
-                instrument,
-                granularity,
-                from_time=gap["from"] + timedelta(seconds=1),
-                to_time=gap["to"],
-            )
-            if candles:
-                stored = store_candles(instrument, granularity, candles, db)
-                total_healed += stored
-                if stored > 0:
-                    logger.info(
-                        f"Healed gap {gap['from']} to {gap['to']}: {stored} candles"
-                    )
-                    # Remove from verified table if it was previously verified empty
-                    VerifiedGapService.remove_healed_gap(
-                        db,
-                        "oanda",
-                        instrument,
-                        granularity,
-                        gap["from"],
-                        gap["to"],
-                    )
-                else:
-                    # Data returned but all candles already exist — mark as verified
-                    # so we don't re-fetch this gap every cycle
-                    logger.info(
-                        f"Gap {gap['from']} to {gap['to']}: data already exists, "
-                        f"marking as verified"
-                    )
-                    VerifiedGapService.mark_gap_verified(
-                        db,
-                        "oanda",
-                        instrument,
-                        granularity,
-                        gap["from"],
-                        gap["to"],
-                        reason="data_exists",
-                    )
-            else:
-                logger.info(
-                    f"No data for gap {gap['from']} to {gap['to']}, "
-                    f"marking as verified empty"
+            gaps_processed += 1
+            try:
+                candles = fetch_candles_range(
+                    instrument,
+                    granularity,
+                    from_time=gap["from"],
+                    to_time=gap["to"],
+                    require_success=True,
                 )
+            except OandaError:
+                continue
+
+            if not candles:
                 VerifiedGapService.mark_gap_verified(
                     db,
                     "oanda",
@@ -916,7 +938,40 @@ def detect_and_heal_gaps(
                     gap["to"],
                     reason="no_data",
                 )
-            gaps_processed += 1
+                continue
+
+            first = bisect_left(small_windows, (gap["from"],))
+            last = bisect_left(small_windows, (gap["to"],))
+            windows = small_windows[first:last]
+            starts = [start for start, _ in windows]
+            populated = set()
+            missing = []
+            for candle in candles:
+                timestamp = datetime.fromisoformat(candle["time"])
+                i = bisect_right(starts, timestamp) - 1
+                if i >= 0 and timestamp < windows[i][1]:
+                    populated.add(i)
+                    missing.append(candle)
+            stored = (
+                store_candles(instrument, granularity, missing, db) if missing else 0
+            )
+            total_healed += stored
+
+            for i, (start, end) in enumerate(windows):
+                if i not in populated:
+                    VerifiedGapService.mark_gap_verified(
+                        db,
+                        "oanda",
+                        instrument,
+                        granularity,
+                        start,
+                        end,
+                        reason="no_data",
+                    )
+                elif stored:
+                    VerifiedGapService.remove_healed_gap(
+                        db, "oanda", instrument, granularity, start, end
+                    )
 
         hit_max = gaps_processed >= settings.MAX_GAPS_PER_HEALTH_CHECK
         return total_healed, hit_max
