@@ -287,6 +287,19 @@ class TestApprove:
         gates against the shared balance delta. The API layer must
         reject the second deploy with a clear 400.
         """
+        from src.agentfx.api.models import StrategyGenome
+
+        first_genome = alice_validated_genome["genome"]
+        second_genome = StrategyGenome(
+            id=f"genome_{first_genome.generation_id}_1",
+            generation_id=first_genome.generation_id,
+            dsl_json=first_genome.dsl_json,
+            origin=first_genome.origin,
+            validator_passed=True,
+        )
+        db_session.add(second_genome)
+        db_session.commit()
+
         headers = _auth_headers(
             test_client_with_db,
             paper_users["alice"]["email"],
@@ -301,12 +314,12 @@ class TestApprove:
             )
         assert first.status_code == 202
 
-        # Second deploy — same account, same genome — must be rejected.
+        # Different genome — only the account exclusivity guard should reject it.
         with patch("agentfx.api.workers.paper_runner.schedule_paper_run"):
             second = test_client_with_db.post(
                 "/api/v1/paper-runs/approve",
                 headers=headers,
-                json=_approve_body(alice_validated_genome["genome"].id),
+                json=_approve_body(second_genome.id),
             )
         assert second.status_code == 400, second.text
         detail = second.json()["detail"].lower()

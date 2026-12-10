@@ -74,6 +74,15 @@ def _new_paper_run_id(instrument: str, granularity: str) -> str:
 # ─────────────────────────────────────────────────────────────────────
 
 
+def _genome_deployment_history(user_id: int):
+    # Any retained run linked to the genome counts, including stopped and
+    # completed runs. Run status changes do not make a genome deployable again.
+    return and_(
+        models.Run.user_id == user_id,
+        models.Run.strategy_genome_id.isnot(None),
+    )
+
+
 def list_approval_queue_for_user(
     db: Session,
     user_id: int,
@@ -84,9 +93,7 @@ def list_approval_queue_for_user(
     - `validator_passed = True` on the genome row, AND
     - its parent evolution run's `created_by == user_id`
       (the user only sees the queue their own runs produced), AND
-    - there is no `runs` row for that genome with the user as owner
-      whose status is APPROVED / RUNNING / AWAITING_APPROVAL / HALTED_MANUAL /
-      COMPLETED.
+    - there is no retained `runs` row for that genome with the user as owner.
 
     The last predicate implements "one paper deployment per genome per
     user" — approving twice would duplicate broker orders.
@@ -121,10 +128,7 @@ def list_approval_queue_for_user(
     touched = {
         r.strategy_genome_id
         for r in db.query(models.Run.strategy_genome_id)
-        .filter(
-            models.Run.user_id == user_id,
-            models.Run.strategy_genome_id.isnot(None),
-        )
+        .filter(_genome_deployment_history(user_id))
         .all()
     }
     deployable = [g for g in passing if g.id not in touched]
@@ -313,6 +317,7 @@ def approve_and_deploy(
     UX enforces at the deploy modal are missing at the DB layer:
     - genome doesn't exist / doesn't belong to the caller
     - genome hasn't passed Gate B
+    - the user already has a run for this genome
     - user has no verified OANDA credentials
     - the chosen `oanda_account_id` isn't one of the user's detected
       accounts
@@ -320,6 +325,21 @@ def approve_and_deploy(
     The router translates these into 400s.
     """
     genome = _load_owned_validated_genome(db, body.strategy_genome_id, current_user.id)
+    existing = (
+        db.query(models.Run.id)
+        .filter(
+            _genome_deployment_history(current_user.id),
+            models.Run.strategy_genome_id == genome.id,
+        )
+        .order_by(models.Run.id)
+        .first()
+    )
+    if existing is not None:
+        raise ValueError(
+            f"Genome '{genome.id}' already has a paper run ({existing.id}). "
+            "Only one paper deployment per genome is allowed."
+        )
+
     creds = _load_verified_credentials(db, current_user.id)
     _validate_account_choice(creds, body.oanda_account_id)
     _reject_if_account_has_active_run(
@@ -728,6 +748,9 @@ def _load_owned_validated_genome(
     genome = (
         db.query(models.StrategyGenome)
         .filter(models.StrategyGenome.id == genome_id)
+        # Serialize approvals on the same genome until the deployment commits,
+        # even when the requests select different OANDA accounts.
+        .with_for_update()
         .one_or_none()
     )
     if genome is None:
