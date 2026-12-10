@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
@@ -44,7 +45,7 @@ def _search(db, key, created, *, pair="EUR_USD", timeframe="H4", **kwargs):
     db.add(models.Generation(id=f"{key}-gen", run_id=key, index=0))
 
 
-def _candidate(db, key, search_key, passed, reasons=None, holdout=None):
+def _candidate(db, key, search_key, passed, reasons=None, holdout=None, **kwargs):
     db.add(
         models.StrategyGenome(
             id=key,
@@ -54,6 +55,7 @@ def _candidate(db, key, search_key, passed, reasons=None, holdout=None):
             validator_passed=passed,
             validation_failures=reasons or [],
             validation_holdout=holdout,
+            **kwargs,
         )
     )
 
@@ -97,7 +99,7 @@ def test_search_week_counts_each_failed_check_once_per_candidate(db):
         _candidate(db, f"passed-{key}", key, True)
     db.commit()
 
-    coverage, failures, not_evaluated = review._search_evidence(
+    coverage, failures, not_evaluated, _ = review._search_evidence(
         db, start=_START, end=_END, owner_id=42
     )
     assert coverage == [
@@ -177,6 +179,69 @@ def test_unavailable_checks_are_not_counted_as_measured_failures(db):
         "Sealed final test: 4; Sharpe adjusted for repeated testing: 1."
         in decision.outputs_json["lines"]
     )
+
+
+def test_review_uses_thresholds_that_decided_each_recorded_check(db, monkeypatch):
+    _search(db, "evolution", _START)
+    _candidate(
+        db,
+        "custom-floor",
+        "evolution",
+        False,
+        ["CAGR 5.0% < required 8.0%"],
+        validation_walk_forward={
+            "checks": [
+                {
+                    "name": "aggregate_oos_gate_b",
+                    "passed": False,
+                    "thresholds": {"min_cagr": 0.08, "min_trades": 30},
+                },
+                {
+                    "name": "oos_fold_floor",
+                    "passed": True,
+                    "thresholds": {"cagr_strictly_above": 0},
+                },
+            ],
+        },
+        validation_dsr={"threshold": 0.9, "probability": 0.92, "passed": True},
+    )
+    _candidate(
+        db,
+        "scaled-holdout",
+        "evolution",
+        False,
+        ["Sealed holdout failed: Trade Count 6 < 7"],
+        {"status": "failed", "thresholds": {"min_cagr": 0.06, "min_trades": 7}},
+    )
+    _candidate(db, "legacy", "evolution", True)
+    db.commit()
+    monkeypatch.setitem(review.GATE_B_THRESHOLDS, "min_trades", 399)
+    call = Mock(return_value=LLMCallResult(None, "", "review-model", 500, 50, 0, 0.03))
+    monkeypatch.setattr(review.llm, "structured_call", call)
+
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: True)
+
+    data = json.loads(call.call_args.kwargs["user"])
+    assert data["current_validation_defaults"]["min_trades"] == 399
+    assert data["recorded_validation_thresholds"] == [
+        {
+            "pair": "EUR_USD",
+            "timeframe": "H4",
+            "check": check,
+            "thresholds": thresholds,
+            "check_results": results,
+        }
+        for check, thresholds, results in (
+            (
+                "aggregate_oos_gate_b",
+                {"min_cagr": 0.08, "min_trades": 30},
+                {"failed": 1},
+            ),
+            ("deflated_sharpe", {"probability": 0.9}, {"passed": 1}),
+            ("oos_fold_floor", {"cagr_strictly_above": 0}, {"passed": 1}),
+            ("sealed_holdout", {"min_cagr": 0.06, "min_trades": 7}, {"failed": 1}),
+        )
+    ]
 
 
 def _paper_run(db, key, *, parameters=None, live=False):
