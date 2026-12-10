@@ -1779,6 +1779,34 @@ class TestSessionHygiene:
         assert row.session_input_tokens_at_start == 10
         assert row.session_output_tokens_at_start == 20_000
 
+    def test_reply_to_waiting_session_starts_a_new_turn(self, db, monkeypatch):
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        row = self._seed(
+            db,
+            row_id="waiting",
+            status=AgentWorkspaceRunStatus.RUNNING,
+            started_at=datetime.now(UTC) - timedelta(minutes=30),
+        )
+        row.session_input_tokens_at_start = 10
+        row.session_output_tokens_at_start = 20_000
+        db.commit()
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="idle",
+            archived_at=None,
+            usage=SimpleNamespace(input_tokens=200, output_tokens=95_000),
+        )
+
+        ok, _ = pe_workspace.resume_managed_session(
+            db, row=row, message="Wilson's reply", client=client
+        )
+
+        assert ok is True
+        db.refresh(row)
+        assert row.session_input_tokens_at_start == 200
+        assert row.session_output_tokens_at_start == 95_000
+
     def test_resume_without_usage_records_zero_totals(self, db, monkeypatch):
         from types import SimpleNamespace
 

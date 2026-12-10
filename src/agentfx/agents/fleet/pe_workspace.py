@@ -1194,8 +1194,9 @@ def resume_managed_session(
         )
 
     # The token cap measures this turn, not the session's lifetime (AFX-241).
-    # A message into a turn still running continues that turn's budget.
-    if row.status != AgentWorkspaceRunStatus.RUNNING:
+    # A message into a session still working continues that turn's
+    # budget; an idle session (done, or waiting on input) starts a new one.
+    if status not in _WORKING_SESSION_STATUSES:
         base_in, base_out = _session_token_usage(session)
         row.session_input_tokens_at_start = base_in
         row.session_output_tokens_at_start = base_out
