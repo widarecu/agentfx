@@ -341,7 +341,9 @@ def _review_lines(snapshot: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
+def _filing_options(
+    snapshot: dict[str, Any], *, now: datetime
+) -> dict[str, FindingSpec]:
     options = {}
     week = snapshot["week_start"]
 
@@ -354,8 +356,14 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
         area: str,
         *,
         fingerprint: str | None = None,
+        observed_at: datetime | None = None,
     ) -> None:
-        evidence = f"Week starting {week} (UTC): {evidence}"
+        period = (
+            f"As of the review on {observed_at.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+            if observed_at is not None
+            else f"Week starting {week} (UTC)"
+        )
+        evidence = f"{period}: {evidence}"
         options[slug] = FindingSpec(
             fingerprint=f"pm:factory:{fingerprint or slug}",
             title=title,
@@ -425,6 +433,7 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
             "that fare better under the same tests? Leave the running strategy unchanged.",
             "Low — this is a search idea, not evidence that a replacement will perform better.",
             "Evolution/DSL",
+            observed_at=now,
         )
     return options
 
@@ -517,7 +526,7 @@ def run_factory_review_if_due(
         },
         "paper_runs": _paper_evidence(db, owner_id=owner_id),
     }
-    options = _filing_options(snapshot)
+    options = _filing_options(snapshot, now=now)
     snapshot["filing_options"] = [
         {"id": slug, "title": spec.title, "details": spec.body}
         for slug, spec in options.items()

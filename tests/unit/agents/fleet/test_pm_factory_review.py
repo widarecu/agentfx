@@ -506,12 +506,15 @@ def test_failed_search_fingerprint_distinguishes_weeks():
         "paper_runs": [],
     }
     slug = "failed_search_EUR_USD_H4"
-    fingerprint = review._filing_options(snapshot)[slug].fingerprint
-    assert review._filing_options(snapshot)[slug].fingerprint == fingerprint
+    fingerprint = review._filing_options(snapshot, now=_MONDAY)[slug].fingerprint
     assert (
-        review._filing_options({**snapshot, "week_start": _END.date().isoformat()})[
-            slug
-        ].fingerprint
+        review._filing_options(snapshot, now=_MONDAY)[slug].fingerprint == fingerprint
+    )
+    assert (
+        review._filing_options(
+            {**snapshot, "week_start": _END.date().isoformat()},
+            now=_MONDAY + timedelta(days=7),
+        )[slug].fingerprint
         != fingerprint
     )
 
@@ -563,6 +566,8 @@ def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
     review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: True)
 
     spec = filer.call_args.args[0]
+    assert "As of the review on 2026-12-14 08:00 UTC" in spec.body
+    assert "Week starting" not in spec.body
     assert "Paper run paper-with-drawdown" in spec.body
     assert "Paper run another-with-drawdown" in spec.body
     assert "12.0% exceeds live cap 7.0%" in spec.body
