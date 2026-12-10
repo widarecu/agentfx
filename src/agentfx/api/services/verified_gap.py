@@ -8,6 +8,8 @@ from ..core.config import settings
 
 logger = logging.getLogger(__name__)
 
+_PROVIDER_EMPTY = "provider_empty"
+
 
 class VerifiedGapService:
     """Service for managing verified empty gaps."""
@@ -21,8 +23,9 @@ class VerifiedGapService:
     ) -> set[tuple[datetime, datetime]]:
         """Get verified empty gaps as a set of (gap_start, gap_end) tuples.
 
-        Only returns gaps verified within GAP_REVERIFY_DAYS (gaps to skip).
-        Gaps older than that are eligible for re-verification.
+        Only returns recent gaps verified by a successful provider response.
+        Legacy records could have been written after a failed request and
+        need to be rechecked regardless of age.
         """
         cutoff = datetime.now(UTC) - timedelta(days=settings.GAP_REVERIFY_DAYS)
 
@@ -30,6 +33,7 @@ class VerifiedGapService:
             db.query(
                 models.VerifiedEmptyGap.gap_start,
                 models.VerifiedEmptyGap.gap_end,
+                models.VerifiedEmptyGap.reason,
             )
             .filter(
                 models.VerifiedEmptyGap.exchange == exchange,
@@ -40,7 +44,11 @@ class VerifiedGapService:
             .all()
         )
 
-        return {(row.gap_start, row.gap_end) for row in rows}
+        return {
+            (row.gap_start, row.gap_end)
+            for row in rows
+            if row.reason == _PROVIDER_EMPTY
+        }
 
     @staticmethod
     def mark_gap_verified(
@@ -50,7 +58,6 @@ class VerifiedGapService:
         timeframe: str,
         gap_start: datetime,
         gap_end: datetime,
-        reason: str = "no_data",
     ) -> None:
         """Record a gap as verified empty, or update if it already exists."""
         existing = (
@@ -69,7 +76,7 @@ class VerifiedGapService:
         if existing:
             existing.attempt_count += 1
             existing.last_verified_at = now
-            existing.reason = reason
+            existing.reason = _PROVIDER_EMPTY
         else:
             gap = models.VerifiedEmptyGap(
                 exchange=exchange,
@@ -81,7 +88,7 @@ class VerifiedGapService:
                 attempt_count=1,
                 first_verified_at=now,
                 last_verified_at=now,
-                reason=reason,
+                reason=_PROVIDER_EMPTY,
             )
             db.add(gap)
 

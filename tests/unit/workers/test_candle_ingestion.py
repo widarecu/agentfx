@@ -631,7 +631,7 @@ class TestHealLargeGap:
 
         # Should have 3 chunks (7 + 7 + 7 days)
         assert mock_fetch_and_store["fetch"].call_count == 3
-        assert result == 300  # 100 candles per chunk * 3 chunks
+        assert result == (300, False)  # 100 candles per chunk * 3 chunks
 
     def test_heal_large_gap_handles_empty_chunks(self, mock_fetch_and_store):
         """Test that empty chunks (market closures) are handled gracefully."""
@@ -651,7 +651,7 @@ class TestHealLargeGap:
 
         # Only 2 chunks had data
         assert mock_fetch_and_store["store"].call_count == 2
-        assert result == 100
+        assert result == (100, False)
 
     def test_heal_large_gap_retries_on_504_error(self, mock_fetch_and_store):
         """Test that 504 errors trigger retry with exponential backoff."""
@@ -672,7 +672,7 @@ class TestHealLargeGap:
 
         # Should have retried
         assert mock_fetch_and_store["fetch"].call_count == 2
-        assert result == 50
+        assert result == (50, False)
         # Should have called sleep for backoff
         assert mock_sleep.call_count >= 1
 
@@ -694,7 +694,7 @@ class TestHealLargeGap:
             result = heal_large_gap("EUR_USD", "M1", gap_start, gap_end)
 
         assert mock_fetch_and_store["fetch"].call_count == 2
-        assert result == 50
+        assert result == (50, False)
 
 
 @pytest.mark.unit
@@ -796,27 +796,12 @@ class TestFetchCandlesRangeRetry:
 
 
 @pytest.mark.unit
-class TestGapDetectionMultiplier:
-    """Test cases for the gap detection sensitivity constant."""
+class TestCoarseGapDetectionMultiplier:
+    """Test the legacy gap detection tolerance for coarse candles."""
 
     def test_gap_detection_multiplier_value(self):
         """Test that the multiplier is 5."""
         assert GAP_DETECTION_MULTIPLIER == 5
-
-    def test_m1_threshold_is_5_minutes(self):
-        """Test that M1 gap threshold is 300 seconds (5 min), not 7200."""
-        threshold = GRANULARITY_SECONDS["M1"] * GAP_DETECTION_MULTIPLIER
-        assert threshold == 300
-
-    def test_m5_threshold_is_25_minutes(self):
-        """Test that M5 gap threshold is 1500 seconds (25 min)."""
-        threshold = GRANULARITY_SECONDS["M5"] * GAP_DETECTION_MULTIPLIER
-        assert threshold == 1500
-
-    def test_h1_threshold_is_5_hours(self):
-        """Test that H1 gap threshold is 18000 seconds (5 hours)."""
-        threshold = GRANULARITY_SECONDS["H1"] * GAP_DETECTION_MULTIPLIER
-        assert threshold == 18000
 
     def test_d_threshold_is_5_days(self):
         """Test that D gap threshold is 432000 seconds (5 days)."""
@@ -1173,7 +1158,7 @@ class TestGapPrioritization:
         """Test that the most recent gap is healed before older gaps."""
         # Create timestamps with 3 gaps, each separated by >60 candles (>3600s)
         # to prevent _merge_nearby_gaps from merging them (merge threshold = 60 * 60s = 3600s)
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = [
             base,  # 0: 00:00
             base + timedelta(minutes=1),  # 1: 00:01
@@ -1193,11 +1178,13 @@ class TestGapPrioritization:
         # Track the order gaps are fetched
         fetch_order = []
 
-        def track_fetch(instrument, granularity, from_time, to_time):
+        def track_fetch(
+            instrument, granularity, from_time, to_time, *, require_success
+        ):
             fetch_order.append(from_time)
             return [
                 {
-                    "time": "2023-01-01T00:05:00Z",
+                    "time": (from_time + timedelta(minutes=1)).isoformat(),
                     "open": 1.1,
                     "high": 1.2,
                     "low": 1.0,
@@ -1219,7 +1206,7 @@ class TestGapPrioritization:
         """Test that processing stops after settings.MAX_GAPS_PER_HEALTH_CHECK gaps."""
         # Create timestamps with 10 gaps, each separated by >60 candles
         # to prevent merging (merge threshold = 60 * 60s = 3600s for M1)
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = []
         offset = 0
         for i in range(10):
@@ -1239,7 +1226,7 @@ class TestGapPrioritization:
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
         mock_deps["fetch"].return_value = [
             {
-                "time": "2023-01-01T00:05:00Z",
+                "time": "2023-01-04T00:05:00Z",
                 "open": 1.1,
                 "high": 1.2,
                 "low": 1.0,
@@ -1258,6 +1245,217 @@ class TestGapPrioritization:
     def test_max_gaps_per_health_check_default(self):
         """Test that MAX_GAPS_PER_HEALTH_CHECK defaults to 500."""
         assert settings.MAX_GAPS_PER_HEALTH_CHECK == 500
+
+
+@pytest.fixture
+def recovery_dependencies():
+    with (
+        patch("src.agentfx.api.services.market_data.MarketDataService") as market_data,
+        patch("src.agentfx.api.services.verified_gap.VerifiedGapService") as verified,
+        patch("agentfx.adapters.oanda.OandaClient") as client,
+    ):
+        verified.get_verified_gaps.return_value = set()
+        yield market_data, verified, client.return_value.get_candles
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("instrument", ["AUD_USD", "EUR_USD", "GBP_USD"])
+@pytest.mark.parametrize("granularity", ["M1", "M5", "M10", "M30", "H1"])
+def test_recovery_checks_november_trading_after_reopen(
+    instrument, granularity, recovery_dependencies
+):
+    market_data, verified, fetch = recovery_dependencies
+    close = datetime(2021, 11, 19, 22, tzinfo=UTC)
+    reopen = datetime(2021, 11, 21, 22, tzinfo=UTC)
+    next_candle = datetime(2021, 11, 22, tzinfo=UTC)
+    market_data.get_candle_timestamps.return_value = [
+        close - timedelta(seconds=GRANULARITY_SECONDS[granularity]),
+        next_candle,
+    ]
+    fetch.return_value = []
+
+    assert detect_and_heal_gaps(instrument, granularity, MagicMock()) == (0, False)
+
+    fetch.assert_called_once_with(
+        instrument=instrument,
+        granularity=granularity,
+        from_ts=reopen,
+        to_ts=next_candle,
+        include_first=True,
+    )
+    verified.mark_gap_verified.assert_called_once()
+    market_data.create_candles.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("missing_trading_time", [False, True])
+def test_recovery_leaves_summer_weekend_out_of_requests(
+    missing_trading_time, recovery_dependencies
+):
+    market_data, verified, fetch = recovery_dependencies
+    close = datetime(2022, 5, 6, 21, tzinfo=UTC)
+    reopen = datetime(2022, 5, 8, 21, tzinfo=UTC)
+    hour = timedelta(hours=1)
+    market_data.get_candle_timestamps.return_value = [
+        close - (2 if missing_trading_time else 1) * hour,
+        reopen + (hour if missing_trading_time else timedelta()),
+    ]
+    fetch.return_value = []
+
+    assert detect_and_heal_gaps("AUD_USD", "H1", MagicMock()) == (0, False)
+
+    if missing_trading_time:
+        assert [
+            (request.kwargs["from_ts"], request.kwargs["to_ts"])
+            for request in fetch.call_args_list
+        ] == [(reopen, reopen + hour), (close - hour, close)]
+    else:
+        fetch.assert_not_called()
+        verified.mark_gap_verified.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("outcome", ["candles", "empty", "error", "existing"])
+def test_recovery_checks_short_may_m30_gap(outcome, recovery_dependencies):
+    from agentfx.adapters.oanda import OandaError
+
+    market_data, verified, fetch = recovery_dependencies
+    previous = datetime(2022, 5, 4, 19, tzinfo=UTC)
+    first_missing = datetime(2022, 5, 4, 19, 30, tzinfo=UTC)
+    next_candle = datetime(2022, 5, 4, 20, 30, tzinfo=UTC)
+    market_data.get_candle_timestamps.return_value = [previous, next_candle]
+    native_bars = [
+        {
+            "time": time.isoformat(),
+            "open": 0.71,
+            "high": 0.72,
+            "low": 0.70,
+            "close": 0.71,
+            "volume": volume,
+            "complete": True,
+        }
+        for time, volume in [
+            (first_missing, 11_602),
+            (datetime(2022, 5, 4, 20, tzinfo=UTC), 3_136),
+        ]
+    ]
+    if outcome == "error":
+        fetch.side_effect = OandaError("400 Bad Request")
+    elif outcome == "existing":
+        verified.get_verified_gaps.return_value = {(previous, next_candle)}
+    elif outcome == "candles":
+        fetch.return_value = native_bars
+        market_data.create_candles.return_value = native_bars
+    else:
+        fetch.return_value = []
+
+    db = MagicMock()
+    assert detect_and_heal_gaps("AUD_USD", "M30", db) == (
+        2 if outcome == "candles" else 0,
+        False,
+    )
+
+    if outcome == "existing":
+        fetch.assert_not_called()
+    else:
+        fetch.assert_called_once_with(
+            instrument="AUD_USD",
+            granularity="M30",
+            from_ts=first_missing,
+            to_ts=next_candle,
+            include_first=True,
+        )
+    if outcome == "candles":
+        market_data.create_candles.assert_called_once_with(
+            db=db,
+            exchange="oanda",
+            instrument="AUD_USD",
+            timeframe="M30",
+            candles_data=[
+                {
+                    "timestamp": bar["time"],
+                    **{k: v for k, v in bar.items() if k != "time"},
+                }
+                for bar in native_bars
+            ],
+            update_if_exists=True,
+        )
+    else:
+        market_data.create_candles.assert_not_called()
+    if outcome == "empty":
+        verified.mark_gap_verified.assert_called_once()
+        verified.get_verified_gaps.return_value = {
+            tuple(verified.mark_gap_verified.call_args.args[-2:])
+        }
+        fetch.reset_mock()
+        assert detect_and_heal_gaps("AUD_USD", "M30", db) == (0, False)
+        fetch.assert_not_called()
+    else:
+        verified.mark_gap_verified.assert_not_called()
+
+
+@pytest.mark.unit
+def test_recovery_checks_trading_hours_on_early_close_date(recovery_dependencies):
+    market_data, verified, fetch = recovery_dependencies
+    early_close_day = datetime(2022, 4, 14, tzinfo=UTC)
+    next_candle = early_close_day + timedelta(hours=1)
+    market_data.get_candle_timestamps.return_value = [
+        early_close_day - timedelta(minutes=30),
+        next_candle,
+    ]
+    fetch.return_value = []
+
+    assert detect_and_heal_gaps("AUD_USD", "M30", MagicMock()) == (0, False)
+
+    fetch.assert_called_once_with(
+        instrument="AUD_USD",
+        granularity="M30",
+        from_ts=early_close_day,
+        to_ts=next_candle,
+        include_first=True,
+    )
+    verified.mark_gap_verified.assert_called_once()
+
+
+@pytest.mark.unit
+def test_recovery_remembers_empty_window_in_mixed_fetch(recovery_dependencies):
+    market_data, verified, fetch = recovery_dependencies
+    start = datetime(2022, 5, 4, 19, tzinfo=UTC)
+    half_hour = timedelta(minutes=30)
+    timestamps = [start, start + 2 * half_hour, start + 4 * half_hour]
+    recovered = start + 3 * half_hour
+    native_bar = {
+        "time": recovered.isoformat(),
+        "open": 0.71,
+        "high": 0.72,
+        "low": 0.70,
+        "close": 0.71,
+        "volume": 3_136,
+        "complete": True,
+    }
+    market_data.get_candle_timestamps.return_value = timestamps
+    market_data.create_candles.return_value = [native_bar]
+    fetch.return_value = [native_bar]
+
+    db = MagicMock()
+    assert detect_and_heal_gaps("AUD_USD", "M30", db) == (1, False)
+    fetch.assert_called_once()
+    verified.mark_gap_verified.assert_called_once_with(
+        db,
+        "oanda",
+        "AUD_USD",
+        "M30",
+        start + half_hour,
+        start + 2 * half_hour,
+    )
+
+    verified.get_verified_gaps.return_value = {
+        (start + half_hour, start + 2 * half_hour)
+    }
+    market_data.get_candle_timestamps.return_value = sorted([*timestamps, recovered])
+    fetch.reset_mock()
+    assert detect_and_heal_gaps("AUD_USD", "M30", db) == (0, False)
+    fetch.assert_not_called()
 
 
 # NOTE: Market closure tests have been moved to test_market_calendar.py

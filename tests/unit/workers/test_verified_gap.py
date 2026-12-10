@@ -1,6 +1,7 @@
 """Unit tests for verified empty gap tracking and integration with detect_and_heal_gaps."""
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -29,7 +30,7 @@ class TestVerifiedGapService:
         gap_end = datetime(2023, 6, 1, 3, 5, tzinfo=UTC)
 
         VerifiedGapService.mark_gap_verified(
-            db, "oanda", "EUR_USD", "M1", gap_start, gap_end, reason="no_data"
+            db, "oanda", "EUR_USD", "M1", gap_start, gap_end
         )
 
         db.add.assert_called_once()
@@ -42,7 +43,7 @@ class TestVerifiedGapService:
         assert added.gap_end == gap_end
         assert added.gap_duration_seconds == 300.0
         assert added.attempt_count == 1
-        assert added.reason == "no_data"
+        assert added.reason == "provider_empty"
         db.commit.assert_called_once()
 
     def test_mark_gap_verified_updates_existing_record(self):
@@ -50,18 +51,19 @@ class TestVerifiedGapService:
         db = self._make_mock_db()
         existing = MagicMock()
         existing.attempt_count = 2
+        existing.reason = "no_data"
         db.query.return_value.filter.return_value.first.return_value = existing
 
         gap_start = datetime(2023, 6, 1, 3, 0, tzinfo=UTC)
         gap_end = datetime(2023, 6, 1, 3, 5, tzinfo=UTC)
 
         VerifiedGapService.mark_gap_verified(
-            db, "oanda", "EUR_USD", "M1", gap_start, gap_end, reason="no_data"
+            db, "oanda", "EUR_USD", "M1", gap_start, gap_end
         )
 
         assert existing.attempt_count == 3
         assert existing.last_verified_at is not None
-        assert existing.reason == "no_data"
+        assert existing.reason == "provider_empty"
         db.add.assert_not_called()
         db.commit.assert_called_once()
 
@@ -92,9 +94,11 @@ class TestVerifiedGapService:
         row1 = MagicMock()
         row1.gap_start = gap1_start
         row1.gap_end = gap1_end
+        row1.reason = "provider_empty"
         row2 = MagicMock()
         row2.gap_start = gap2_start
         row2.gap_end = gap2_end
+        row2.reason = "provider_empty"
 
         db.query.return_value.filter.return_value.all.return_value = [row1, row2]
 
@@ -182,7 +186,7 @@ class TestDetectAndHealGapsWithVerifiedGaps:
     def _make_timestamps_with_gaps(self, gap_count, base=None):
         """Create timestamps with `gap_count` gaps separated by enough normal candles
         to prevent merging. Each gap is ~10 minutes for M1 (well above 5-min threshold)."""
-        base = base or datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = base or datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = []
         offset = 0
         for i in range(gap_count):
@@ -200,7 +204,7 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
     def test_verified_gaps_skipped_during_detection(self, mock_deps):
         """Gaps in verified_set are skipped and not processed."""
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = self._make_timestamps_with_gaps(3, base)
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
 
@@ -215,7 +219,7 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
         mock_deps["fetch"].return_value = [
             {
-                "time": "2023-01-01T00:05:00Z",
+                "time": "2023-01-04T00:05:00Z",
                 "open": 1.1,
                 "high": 1.2,
                 "low": 1.0,
@@ -231,7 +235,7 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
     def test_empty_gap_marked_as_verified_when_no_data(self, mock_deps):
         """When OANDA returns no candles, the gap is marked as verified empty."""
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = self._make_timestamps_with_gaps(1, base)
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
 
@@ -240,22 +244,25 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
         detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"])
 
-        mock_deps["vgs"].mark_gap_verified.assert_called_once()
-        args = mock_deps["vgs"].mark_gap_verified.call_args
-        assert args[1].get(
-            "reason", args[0][5] if len(args[0]) > 5 else None
-        ) == "no_data" or "no_data" in str(args)
+        mock_deps["vgs"].mark_gap_verified.assert_called_once_with(
+            mock_deps["db"],
+            "oanda",
+            "EUR_USD",
+            "M1",
+            base + timedelta(minutes=1),
+            base + timedelta(minutes=11),
+        )
 
     def test_healed_gap_removed_from_verified(self, mock_deps):
         """When data is successfully stored for a gap, remove it from verified table."""
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = self._make_timestamps_with_gaps(1, base)
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
 
         # OANDA returns data and store succeeds
         mock_deps["fetch"].return_value = [
             {
-                "time": "2023-01-01T00:05:00Z",
+                "time": "2023-01-04T00:05:00Z",
                 "open": 1.1,
                 "high": 1.2,
                 "low": 1.0,
@@ -271,7 +278,7 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
     def test_verified_gaps_allow_progress_through_all_gaps(self, mock_deps):
         """With verified gaps, subsequent health checks process NEW gaps instead of repeating."""
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         # Create 15 gaps, use a limit of 10 to test batching
         timestamps = self._make_timestamps_with_gaps(15, base)
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
@@ -308,16 +315,15 @@ class TestDetectAndHealGapsWithVerifiedGaps:
         assert mock_deps["fetch"].call_count == 5
         assert mock_deps["vgs"].mark_gap_verified.call_count == 5
 
-    def test_store_returns_zero_marked_as_data_exists(self, mock_deps):
-        """When OANDA returns data but all candles already exist (store=0),
-        gap is marked as verified with reason='data_exists' to prevent re-fetching."""
-        base = datetime(2023, 1, 1, 0, 0, 0, tzinfo=UTC)
+    def test_store_returns_zero_does_not_verify_gap_empty(self, mock_deps):
+        """A write count of zero does not mean the provider returned no candles."""
+        base = datetime(2023, 1, 4, 0, 0, 0, tzinfo=UTC)
         timestamps = self._make_timestamps_with_gaps(1, base)
         mock_deps["mds"].get_candle_timestamps.return_value = timestamps
 
         mock_deps["fetch"].return_value = [
             {
-                "time": "2023-01-01T00:05:00Z",
+                "time": "2023-01-04T00:05:00Z",
                 "open": 1.1,
                 "high": 1.2,
                 "low": 1.0,
@@ -329,14 +335,41 @@ class TestDetectAndHealGapsWithVerifiedGaps:
 
         detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"])
 
-        # Should mark as verified with reason="data_exists"
-        mock_deps["vgs"].mark_gap_verified.assert_called_once()
-        call_args = mock_deps["vgs"].mark_gap_verified.call_args
-        assert call_args[1].get("reason") == "data_exists" or (
-            len(call_args[0]) > 5 and call_args[0][5] == "data_exists"
-        )
+        mock_deps["store"].assert_called_once()
+        mock_deps["vgs"].mark_gap_verified.assert_not_called()
         # Should NOT remove from verified (nothing to remove)
         mock_deps["vgs"].remove_healed_gap.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("legacy_reason", ["no_data", "no_data_large", "data_exists"])
+def test_recovery_rechecks_legacy_empty_range(legacy_reason):
+    previous = datetime(2022, 5, 4, 19, tzinfo=UTC)
+    first_missing = previous + timedelta(minutes=30)
+    next_candle = previous + timedelta(hours=1)
+    db = MagicMock()
+    db.query.return_value.filter.return_value.all.return_value = [
+        SimpleNamespace(gap_start=previous, gap_end=next_candle, reason=legacy_reason),
+    ]
+    db.query.return_value.filter.return_value.first.return_value = None
+    with (
+        patch("src.agentfx.api.services.market_data.MarketDataService") as market_data,
+        patch("agentfx.adapters.oanda.OandaClient") as client,
+    ):
+        market_data.get_candle_timestamps.return_value = [previous, next_candle]
+        fetch = client.return_value.get_candles
+        fetch.return_value = []
+
+        assert detect_and_heal_gaps("AUD_USD", "M30", db) == (0, False)
+
+        fetch.assert_called_once_with(
+            instrument="AUD_USD",
+            granularity="M30",
+            from_ts=first_missing,
+            to_ts=next_candle,
+            include_first=True,
+        )
+    assert db.add.call_args.args[0].reason == "provider_empty"
 
 
 @pytest.mark.unit
