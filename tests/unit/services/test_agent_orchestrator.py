@@ -24,6 +24,7 @@ from agentfx.agents.fleet import (
     case_files,
     pe_workspace,
     platform_engineer,
+    pm_factory_review,
     portfolio_manager,
     qa_digest,
     quant_analyst,
@@ -31,6 +32,35 @@ from agentfx.agents.fleet import (
 from agentfx.services import agent_orchestrator
 
 pytestmark = pytest.mark.unit
+
+
+def test_pm_tick_reserves_weekly_spend_and_does_not_block_the_daily_brief(monkeypatch):
+    db = MagicMock()
+    events = []
+
+    @contextmanager
+    def session():
+        yield db
+
+    def review(*, db, now, can_spend):
+        assert not can_spend(0.20)
+        assert can_spend(0.05)
+        events.append("review")
+        raise RuntimeError("review failed")
+
+    monkeypatch.setattr(agent_orchestrator, "SessionLocal", session)
+    monkeypatch.setattr(agent_orchestrator.settings, "AGENT_FLEET_DAILY_USD_CAP", 2.00)
+    monkeypatch.setattr(agent_orchestrator, "_usd_spent_on", lambda db, **_: 1.90)
+    monkeypatch.setattr(pm_factory_review, "run_factory_review_if_due", review)
+    monkeypatch.setattr(
+        portfolio_manager,
+        "run_morning_brief_if_due",
+        lambda **_: events.append("brief"),
+    )
+    agent_orchestrator._pm_daily_tick()
+
+    assert events == ["review", "brief"]
+    db.rollback.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -316,6 +346,9 @@ async def test_fleet_tick_keeps_event_loop_responsive(
         return result
 
     monkeypatch.setattr(agent_module, entry_point, lambda db: block(db))
+    monkeypatch.setattr(
+        pm_factory_review, "run_factory_review_if_due", lambda **_: None
+    )
     monkeypatch.setattr(agent_orchestrator, "SessionLocal", session)
     monkeypatch.setattr(agent_orchestrator, "is_within_daily_budget", lambda db: True)
     monkeypatch.setattr(agent_orchestrator.settings, "AGENT_FLEET_ENABLED", True)
