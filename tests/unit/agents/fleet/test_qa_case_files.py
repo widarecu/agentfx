@@ -394,6 +394,40 @@ def test_case_sync_metadata_changes_do_not_regenerate_summary(case_sync):
     case_files.llm.structured_call.assert_called_once()
 
 
+def test_budget_deferred_prefix_does_not_consume_every_sync_window(
+    case_sync, monkeypatch
+):
+    case_sync.sources[:] = [
+        dict(issue(115), description="Needs a paid summary."),
+        dict(issue(116), description="Also needs a paid summary."),
+        issue(117),
+        issue(118),
+    ]
+    monkeypatch.setattr(case_files.settings, "AGENT_FLEET_DAILY_USD_CAP", 2.0)
+    monkeypatch.setattr(agent_orchestrator, "_usd_spent_on", lambda *a, **kw: 1.0)
+    elapsed = 0
+
+    def read_details(*_):
+        nonlocal elapsed
+        elapsed += 16
+        return case_sync.details
+
+    monkeypatch.setattr(case_files, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(linear_client, "read_case_details", read_details)
+
+    assert not case_files.sync_case_files(case_sync.db, rebuild_seconds=30).ready
+    assert not case_sync.stored
+    assert not case_files.sync_case_files(
+        case_sync.db, rebuild_seconds=30, start_offset=1
+    ).ready
+    assert set(case_sync.stored) == {"117"}
+    assert not case_files.sync_case_files(
+        case_sync.db, rebuild_seconds=30, start_offset=2
+    ).ready
+    assert set(case_sync.stored) == {"117", "118"}
+    case_files.llm.structured_call.assert_not_called()
+
+
 def test_case_sync_refreshes_without_model_at_summary_budget_cap(
     case_sync, monkeypatch
 ):

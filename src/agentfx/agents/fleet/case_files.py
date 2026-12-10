@@ -651,6 +651,7 @@ def sync_case_files(
     now: datetime | None = None,
     max_rebuild: int = 25,
     rebuild_seconds: float | None = None,
+    start_offset: int = 0,
 ) -> CaseReadiness:
     now = now or datetime.now(UTC)
     if not settings.AGENT_LINEAR_ENABLED:
@@ -692,6 +693,11 @@ def sync_case_files(
                 built += 1
             else:
                 pending.append((issue, row, inventory, cached))
+        if pending and start_offset:
+            # Rotate the time slice so a deferred prefix cannot block later cases.
+            pending.sort(key=lambda item: item[0]["identifier"])
+            offset = start_offset % len(pending)
+            pending = pending[offset:] + pending[:offset]
         for attempted, (issue, row, inventory, cached) in enumerate(pending):
             if rebuilt >= max_rebuild or (
                 attempted

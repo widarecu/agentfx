@@ -77,8 +77,17 @@ def test_qa_case_sync_uses_longer_cold_start_window(
     monkeypatch.setattr(case_files, "case_sync_completed", lambda _: completed)
     sync = MagicMock()
     monkeypatch.setattr(case_files, "sync_case_files", sync)
+    clock = MagicMock(wraps=datetime)
+    clock.now.side_effect = [
+        datetime(2026, 12, 1, 12, tzinfo=UTC),
+        datetime(2026, 12, 1, 12, 30, tzinfo=UTC),
+    ]
+    monkeypatch.setattr(agent_orchestrator, "datetime", clock)
     agent_orchestrator._qa_case_sync_tick()
-    sync.assert_called_once_with(db, **expected)
+    start_offset = int(datetime(2026, 12, 1, 12, tzinfo=UTC).timestamp()) // 1800
+    sync.assert_called_once_with(db, start_offset=start_offset, **expected)
+    agent_orchestrator._qa_case_sync_tick()
+    sync.assert_called_with(db, start_offset=start_offset + 1, **expected)
 
 
 # ─────────────────────────────────────────────────────────────────────
