@@ -54,6 +54,7 @@ from agentfx.integrations.pipeline_review import (
     LEGACY_PAUSE_PREFIX,
     PAUSE_PREFIX,
     PROMPT_NOTICE,
+    TICKET_NOTICE,
     UNREADABLE_DIFF_NOTICE,
 )
 
@@ -123,7 +124,8 @@ GENERAL_CHECKS = (
     "(a) each item of the ticket's done_when list: return one done_when entry per item, in order, "
     "met (this PR delivers it; cite the evidence), not_met, after_merge (only observable after "
     "merge, e.g. on staging), or cannot_verify; return an empty list when the ticket has no "
-    "done_when list. An item this PR should deliver but does not is a medium finding; "
+    "done_when list. Any not_met item blocks the merge, so use not_met only for an item "
+    "this PR should deliver but does not, and also report it as a medium finding; "
     "(b) correctness: the change does what the ticket asks without breaking existing behaviour; "
     "(c) tests: changed behaviour has tests that would fail without the change; missing or "
     "ineffective tests are a medium finding; "
@@ -945,7 +947,18 @@ def _review_result(
         )
     if output.done_when:
         parts.append(_render_done_when(output.done_when))
-    event = "REQUEST_CHANGES" if any(f.blocks for f in active.values()) else "APPROVE"
+    unmet = sum(check.status == "not_met" for check in output.done_when)
+    if unmet:
+        parts.insert(
+            0,
+            f"Code check: {unmet} ticket Done-when item(s) are not met, so this "
+            "review requests changes.",
+        )
+    event = (
+        "REQUEST_CHANGES"
+        if unmet or any(f.blocks for f in active.values())
+        else "APPROVE"
+    )
     if money_path and output.wilson_brief is not None:
         parts.insert(0, _render_wilson_brief(output.wilson_brief, event))
     snapshot = ReviewHistory(
@@ -1682,14 +1695,16 @@ def _review_one(
         _pause(db, gh, row, pr, now, reason, reviewer)
         return
     issue_id, _ = ticket_for_pr(pr)
-    ticket = (
-        get_ticket_summary(issue_id, max_description_chars=MAX_TICKET_READ_CHARS)
-        if issue_id
-        else None
-    )
-    if issue_id and ticket is None:
-        # The review checks the ticket's Done-when list, so it waits for Linear;
-        # `pr-policy` holds the PR meanwhile and no attempt is spent.
+    if issue_id is None:
+        # `pr-policy` fails a PR that doesn't name exactly one ticket; it is
+        # reviewed against its ticket once it names one, never without it.
+        row.status = "pending"
+        db.commit()
+        return
+    ticket = get_ticket_summary(issue_id, max_description_chars=MAX_TICKET_READ_CHARS)
+    if ticket is None:
+        # The review checks the ticket's Done-when list, so it waits for Linear
+        # without spending an attempt; the PR and `pr-policy` say it is paused.
         logger.warning(
             "pr_reviewer: ticket %s for PR #%d unavailable; retrying next sweep",
             issue_id,
@@ -1697,6 +1712,7 @@ def _review_one(
         )
         row.status = "pending"
         db.commit()
+        _post_comment_once(gh, row, reviewer, TICKET_NOTICE)
         return
     row.attempts += 1
     row.status = "running"

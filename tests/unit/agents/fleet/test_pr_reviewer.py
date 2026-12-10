@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from agentfx.agents.fleet import llm, pr_reviewer as reviewer
 from agentfx.agents.fleet.llm import structured_call
 from agentfx.api.models import AgentWorkspaceRun, PRReviewRun
-from agentfx.integrations import pipeline_paths
+from agentfx.integrations import pipeline_paths, pipeline_review
 
 NOW = datetime(2026, 11, 29, 12, tzinfo=UTC)
 HEAD = "1" * 40
@@ -2622,11 +2622,16 @@ def test_review_that_skips_the_done_when_list_never_approves(sweep, monkeypatch)
 def test_ticket_unavailable_waits_without_spending_an_attempt(sweep, monkeypatch):
     db, gh, _, call, _ = sweep
     monkeypatch.setattr(reviewer, "get_ticket_summary", Mock(return_value=None))
-    reviewer.poll_pipeline_reviews(db, now=NOW)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
-    assert not gh.posts
+    assert gh.posts == [(7, HEAD, "COMMENT", reviewer.TICKET_NOTICE)]
+    assert pipeline_review.is_pause_notice(reviewer.TICKET_NOTICE)
     (row,) = _rows(db)
     assert (row.status, row.attempts) == ("pending", 0)
+    reviewer.get_ticket_summary.return_value = {"id": "AFX-7", "labels": []}
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert [event for _, _, event, _ in gh.posts] == ["COMMENT", "APPROVE"]
 
 
 def test_ticket_is_read_with_room_for_its_done_when_list(sweep):
@@ -2696,3 +2701,37 @@ def test_code_owned_paths_follow_codeowners_patterns(paths, owned):
         "malformed-line-without-owner\n"
     )
     assert reviewer._code_owned(paths, codeowners) is owned
+
+
+def test_pr_without_exactly_one_ticket_waits_unreviewed(sweep):
+    db, gh, _, call, _ = sweep
+    gh.pulls[7]["title"] = "AFX-7 and AFX-8: CI"
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    assert not gh.posts
+    (row,) = _rows(db)
+    assert (row.status, row.attempts) == ("pending", 0)
+    gh.pulls[7]["title"] = "AFX-7: CI"
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+
+
+def test_unmet_done_when_item_requests_changes_without_a_finding(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    _ticket(monkeypatch, description="## Done when\n- Gate holds.\n- Docs updated.")
+    call.return_value = _result(
+        _review(
+            done_when=(
+                reviewer.DoneWhenCheck(item="Gate holds.", status="met", evidence="x"),
+                reviewer.DoneWhenCheck(
+                    item="Docs updated.", status="not_met", evidence="no doc change"
+                ),
+            )
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    [(_, _, event, body)] = gh.posts
+    assert event == "REQUEST_CHANGES"
+    visible = reviewer._visible_review(body)
+    assert visible.startswith("Code check: 1 ticket Done-when item(s) are not met")
+    assert "- [not met] Docs updated. — no doc change" in visible

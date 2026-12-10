@@ -26,6 +26,12 @@ UNREADABLE_DIFF_NOTICE = (
     "Split the PR or ask Wilson to approve this commit."
 )
 COST_NOTICE = "Estimated review cost exceeds the daily budget. Split the PR or ask Wilson to approve this commit."
+TICKET_NOTICE = (
+    PAUSE_PREFIX
+    + "it cannot read this PR's Linear ticket (Linear is unavailable or the "
+    "reviewer's Linear access is not configured), so it cannot check the ticket's "
+    "Done-when list yet. It retries on every sweep; Wilson can approve this commit meanwhile."
+)
 COVERAGE_NOTICE = (
     "Automated review did not confirm coverage of every changed file. "
     "Ask Wilson to review this commit."
