@@ -938,6 +938,10 @@ def _publish_divergence_report(
         snapshot=analysis.snapshot,
         case_filer=file_observation if case_filer is not None else None,
     )
+    configured = _verified_configured_exits(report, analysis.snapshot)
+    report = report.model_copy(
+        update={"configured_exits": [observation for observation, _ in configured]}
+    )
 
     _store_qa_report(
         db,
@@ -947,9 +951,7 @@ def _publish_divergence_report(
                 "report": report.model_dump(exclude={"evidence_question"}),
                 "findings": _filing_decisions(filing_results),
                 "finding_facts": _finding_facts(report, analysis.snapshot),
-                "configured_exit_facts": _configured_exit_facts(
-                    report, analysis.snapshot
-                ),
+                "configured_exit_facts": [fact for _, fact in configured],
                 "filing_disabled_reason": filing_disabled_reason,
             },
         ),
@@ -1047,26 +1049,57 @@ def _exit_facts(
     }
 
 
-def _configured_exit_facts(
+def _verified_configured_exits(
     report: QADivergenceReport, snapshot: dict[str, Any]
-) -> list[dict[str, Any]]:
+) -> list[tuple[QAConfiguredExit, dict[str, Any]]]:
     by_exit_id = _trades_by_exit_id(_snapshot_trades(snapshot))
-    facts = []
+    strategy = snapshot.get("deployed_strategy") or {}
+    rule_fields = (
+        "min_hold_bars",
+        "max_hold_bars",
+        "stop_pips",
+        "target_pips",
+        "stop_mode",
+        "opposite_signal",
+    )
+    verified = []
     for observation in report.configured_exits:
         cited = _cited_exits(observation.evidence_ids, by_exit_id)
         fact = _exit_facts(cited)
         if (
-            len(cited) == len(set(observation.evidence_ids))
-            and fact["follows_configuration"] is True
+            len(cited) != len(set(observation.evidence_ids))
+            or fact["follows_configuration"] is not True
         ):
-            fact["exit_types"] = sorted(
-                {
-                    f"{trade.get('exit_reason')}:{trade.get('stop_applied')}"
-                    for trade in cited
-                }
+            continue
+        fact["behavior_key"] = None
+        if snapshot.get("granularity") and all(
+            field in strategy for field in rule_fields
+        ):
+            exit_types = {
+                json.dumps(
+                    [
+                        trade.get(field)
+                        for field in (
+                            "exit_reason",
+                            "stop_applied",
+                            "broker_stop_kind",
+                            "broker_stop_pips",
+                        )
+                    ]
+                )
+                for trade in cited
+            }
+            fact["behavior_key"] = json.dumps(
+                [
+                    snapshot["granularity"],
+                    [strategy[field] for field in rule_fields],
+                    sorted(exit_types),
+                    " ".join(observation.title.casefold().split()),
+                    " ".join(observation.observation.casefold().split()),
+                ]
             )
-        facts.append(fact)
-    return facts
+        verified.append((observation, fact))
+    return verified
 
 
 def _verified_target_file(target_file: str) -> str | None:

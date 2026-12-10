@@ -639,13 +639,14 @@ def test_grouped_finding_does_not_inflate_trade_cost(evidence_db, facts, expecte
     assert finding.cost == expected
 
 
+@pytest.mark.parametrize("second_hold", [10, 20])
 def test_configured_exits_reach_digest_without_a_work_order(
-    evidence_db, outbox, monkeypatch
+    evidence_db, outbox, monkeypatch, tmp_path, second_hold
 ):
     monkeypatch.setattr(qa, "load_case_readiness", lambda _: qa.CaseReadiness())
     monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
-    monkeypatch.setattr(qa, "write_memory_file", Mock())
-    for run_id in ("first", "second"):
+    monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
+    for run_id, hold in (("first", 10), ("second", second_hold)):
         run = _run(
             evidence_db,
             run_id,
@@ -663,9 +664,21 @@ def test_configured_exits_reach_digest_without_a_work_order(
                     evidence_ids=[f"exit-{run_id}"],
                 ),
                 qa.QAConfiguredExit(title="Unverified exit", evidence_ids=["missing"]),
+                qa.QAConfiguredExit(
+                    title="Contradicted exit", evidence_ids=["contradicted"]
+                ),
             ],
         )
         snapshot = {
+            "granularity": "M10",
+            "deployed_strategy": {
+                "min_hold_bars": hold,
+                "max_hold_bars": None,
+                "stop_pips": 20,
+                "target_pips": None,
+                "stop_mode": "close",
+                "opposite_signal": False,
+            },
             "trades_recent": [
                 {
                     "id": f"trade-{run_id}",
@@ -675,8 +688,14 @@ def test_configured_exits_reach_digest_without_a_work_order(
                     "stop_applied": "strategy_at_hold_end",
                     "follows_configuration": True,
                     "pnl": -50.0,
-                }
-            ]
+                },
+                {
+                    "id": f"contradicted-{run_id}",
+                    "exit_evidence_id": "contradicted",
+                    "exit_time": NOW.isoformat(),
+                    "follows_configuration": False,
+                },
+            ],
         }
         monkeypatch.setattr(qa, "_snapshot_run", lambda *_, **__: snapshot)
         monkeypatch.setattr(
@@ -693,13 +712,23 @@ def test_configured_exits_reach_digest_without_a_work_order(
             ),
         )
         qa._write_divergence_report(db=evidence_db, run_id=run.id, today=TODAY)
+        stored = (tmp_path / "paper_divergence" / f"{run_id}_{TODAY}.md").read_text()
+        assert "Configured hold ended at a loss" in stored
+        assert "Unverified exit" not in stored
+        assert "Contradicted exit" not in stored
     assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
     body = outbox.call_args.kwargs["body"]
-    assert body.count("Configured hold ended at a loss") == 1
+    if second_hold == 10:
+        assert body.count("Configured hold ended at a loss") == 1
+        assert "The trades involved lost $100 across 2 runs." in body
+    else:
+        assert body.count("Configured hold ended at a loss") == 2
+        assert body.count("The trades involved lost $50.") == 2
+        assert "across 2 runs" not in body
     assert "This is how the strategy is configured, not a fault." in body
-    assert "The trades involved lost $100 across 2 runs." in body
     assert "Nothing to fix." in body
     assert "Unverified exit" not in body
+    assert "Contradicted exit" not in body
 
 
 def test_budget_exhaustion_skips_analysis_but_delivers_a_halt(

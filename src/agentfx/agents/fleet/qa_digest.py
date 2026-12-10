@@ -508,10 +508,10 @@ def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Findi
     Two work orders are the same problem when they landed on the same
     ticket, or (unfiled) when they share the filing fingerprint.
     """
-    grouped: dict[str, Finding] = {}
-    follows: dict[str, list[bool | None]] = defaultdict(list)
-    trade_pnl: dict[str, dict[str, float]] = defaultdict(dict)
-    legacy_costs: dict[str, dict[str, list[float]]] = defaultdict(
+    grouped: dict[tuple[str, ...], Finding] = {}
+    follows: dict[tuple[str, ...], list[bool | None]] = defaultdict(list)
+    trade_pnl: dict[tuple[str, ...], dict[str, float]] = defaultdict(dict)
+    legacy_costs: dict[tuple[str, ...], dict[str, list[float]]] = defaultdict(
         lambda: defaultdict(list)
     )
 
@@ -551,16 +551,24 @@ def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Findi
                 order.get("category") or "",
                 _area_label_for(order.get("target_file") or ""),
             )
-            add(key, run_id, order, fact, filing)
-        for observation, fact in zip(
-            report.get("configured_exits") or [],
-            outputs.get("configured_exit_facts") or [],
-            strict=False,
+            add(("work_order", key), run_id, order, fact, filing)
+        for index, (observation, fact) in enumerate(
+            zip(
+                report.get("configured_exits") or [],
+                outputs.get("configured_exit_facts") or [],
+                strict=False,
+            )
         ):
-            if fact.get("follows_configuration") is True and (
-                types := fact.get("exit_types")
-            ):
-                add(f"configured:{','.join(types)}", run_id, observation, fact)
+            if fact.get("follows_configuration") is not True:
+                continue
+            behavior = fact.get("behavior_key")
+            if behavior:
+                key = ("configured", behavior)
+            elif "behavior_key" in fact or fact.get("exit_types"):
+                key = ("configured", run_id, str(index))
+            else:
+                continue
+            add(key, run_id, observation, fact)
     for key, finding in grouped.items():
         finding.follows_configuration = _merge_follows(follows[key])
         legacy = legacy_costs[key].values()
