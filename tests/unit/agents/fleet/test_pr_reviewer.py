@@ -1014,6 +1014,38 @@ def test_interrupted_publication_reuses_the_saved_review(sweep, monkeypatch, pos
     assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
 
 
+@pytest.mark.parametrize("republish_fails", [False, True])
+def test_interruption_cap_still_publishes_saved_review(
+    sweep, monkeypatch, republish_fails
+):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 3)
+    db.add(
+        PRReviewRun(
+            pr_number=7, head_sha=HEAD, model="claude-haiku-4-5", interruptions=5
+        )
+    )
+    db.commit()
+    post = gh.post_review
+    interrupted_post = Mock(side_effect=ReviewInterrupted())
+    monkeypatch.setattr(gh, "post_review", interrupted_post)
+    with pytest.raises(ReviewInterrupted):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    if republish_fails:
+        interrupted_post.side_effect = requests.Timeout()
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+        (row,) = _rows(db)
+        assert (row.status, row.attempts) == ("pending", 1)
+    monkeypatch.setattr(gh, "post_review", post)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call.assert_called_once()
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    (row,) = _rows(db)
+    assert (row.status, row.interruptions) == ("approved", 6)
+
+
 def test_shutdown_finishes_the_current_review_without_starting_the_next(sweep):
     db, gh, _, call, _ = sweep
     gh.add(8, head={"ref": "agent/AFX-8-change", "sha": NEW})

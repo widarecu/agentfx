@@ -1370,9 +1370,10 @@ def _recover_interrupted_reviews(db: Session) -> None:
         )
 
 
-def _interruption_cap_reached(row: PRReviewRun) -> bool:
+def _new_review_interruption_cap_reached(row: PRReviewRun) -> bool:
     return (
-        row.interruptions
+        row.verdict is None
+        and row.interruptions
         >= settings.AGENT_REVIEWER_MAX_ATTEMPTS + EXTRA_INTERRUPTION_ATTEMPTS
     )
 
@@ -1677,14 +1678,6 @@ def _review_one(
             _supersede_pause_comments(gh, row, reviewer)
             _complete(db, gh, row, pr, reviewer)
         return
-    if _interruption_cap_reached(row):
-        row.status = "error"
-        row.pause_day = None
-        row.verdict = row.review_body = None
-        row.last_error = f"interrupted {row.interruptions} times by deploys"
-        db.commit()
-        _complete(db, gh, row, pr, reviewer)
-        return
     if row.verdict == "APPROVE":
         pending_history = _last_history(
             [{"commit": sha, "body": row.review_body or ""}]
@@ -1692,6 +1685,13 @@ def _review_one(
         if pending_history is None or not pending_history.reviewed_files:
             row.verdict = row.review_body = None
             db.commit()
+    if _new_review_interruption_cap_reached(row):
+        row.status = "error"
+        row.pause_day = None
+        row.last_error = f"interrupted {row.interruptions} times by deploys"
+        db.commit()
+        _complete(db, gh, row, pr, reviewer)
+        return
     prior_reviews = _prior_reviews(db, gh, number, sha, reviewer)
     prior_rejections = [
         item for item in prior_reviews if item["verdict"] == "CHANGES_REQUESTED"
@@ -2073,7 +2073,7 @@ def poll_pipeline_reviews(
                     if (
                         row is not None
                         and row.status in ("pending", "running")
-                        and not _interruption_cap_reached(row)
+                        and not _new_review_interruption_cap_reached(row)
                     ):
                         if row.status == "pending":
                             row.attempts += 1
