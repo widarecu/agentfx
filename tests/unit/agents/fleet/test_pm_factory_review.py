@@ -519,16 +519,17 @@ def test_failed_search_fingerprint_distinguishes_weeks():
 def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
     db, monkeypatch
 ):
-    _paper_run(
-        db,
-        "paper-with-drawdown",
-        parameters={
-            "granularity": "H4",
-            "forward_test_contract": ForwardTestContract.create(
-                max_drawdown=0.07
-            ).to_dict(),
-        },
-    )
+    for run_id in ("paper-with-drawdown", "another-with-drawdown"):
+        _paper_run(
+            db,
+            run_id,
+            parameters={
+                "granularity": "H4",
+                "forward_test_contract": ForwardTestContract.create(
+                    max_drawdown=0.07
+                ).to_dict(),
+            },
+        )
     db.commit()
     monkeypatch.setattr(
         review.llm,
@@ -537,7 +538,7 @@ def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
             return_value=LLMCallResult(
                 review.FactoryAssessment(
                     observation="The paper run exceeded its drawdown cap.",
-                    finding_ids=["fresh_search_paper-with-drawdown"],
+                    finding_ids=["fresh_search_EUR_USD_H4"],
                 ),
                 "",
                 "review-model",
@@ -562,9 +563,14 @@ def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
     review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: True)
 
     spec = filer.call_args.args[0]
+    assert "Paper run paper-with-drawdown" in spec.body
+    assert "Paper run another-with-drawdown" in spec.body
     assert "12.0% exceeds live cap 7.0%" in spec.body
     assert "Leave the running strategy unchanged." in spec.body
     decision = db.scalars(select(AgentDecision)).one()
+    assert [option["id"] for option in decision.inputs_json["filing_options"]] == [
+        "fresh_search_EUR_USD_H4"
+    ]
     email = _brief(
         db, through=decision.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
     )

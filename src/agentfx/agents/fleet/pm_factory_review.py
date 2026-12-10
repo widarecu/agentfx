@@ -399,6 +399,7 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
             "Medium — missing results make it harder to see where validation gets stuck.",
             "Validator",
         )
+    paper_failures: dict[tuple[str, str | None, str | None], list[str]] = {}
     for row in snapshot["paper_runs"]:
         failed = [
             criterion["message"]
@@ -406,17 +407,25 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
             if criterion["status"] == "failed"
         ]
         if row["run_status"] == RunStatus.RUNNING.value and failed:
-            offer(
-                f"fresh_search_{row['run_id']}",
-                f"Consider a fresh search for {row['pair'].replace('_', '/')} "
-                f"{row['timeframe'] or 'the paper timeframe'}",
+            timeframe = row["timeframe"]
+            group = (row["pair"], timeframe, None if timeframe else row["run_id"])
+            paper_failures.setdefault(group, []).append(
                 f"Paper run {row['run_id']} did not meet these locked forward-test checks: "
-                f"{'; '.join(failed)}.",
-                "Would a fresh search for this pair and timeframe find alternatives "
-                "that fare better under the same tests? Leave the running strategy unchanged.",
-                "Low — this is a search idea, not evidence that a replacement will perform better.",
-                "Evolution/DSL",
+                f"{'; '.join(failed)}."
             )
+    for (pair, timeframe, run_id), evidence in paper_failures.items():
+        offer(
+            f"fresh_search_{pair}_{timeframe}"
+            if timeframe
+            else f"fresh_search_{run_id}",
+            f"Consider a fresh search for {pair.replace('_', '/')} "
+            f"{timeframe or 'the paper timeframe'}",
+            " ".join(evidence),
+            "Would a fresh search for this pair and timeframe find alternatives "
+            "that fare better under the same tests? Leave the running strategy unchanged.",
+            "Low — this is a search idea, not evidence that a replacement will perform better.",
+            "Evolution/DSL",
+        )
     return options
 
 
