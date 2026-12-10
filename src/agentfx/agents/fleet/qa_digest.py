@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
@@ -34,8 +35,8 @@ from agentfx.agents.fleet.quant_analyst import (
     _MIN_TRADES_FOR_ANALYSIS,
     TechnicalAnomaly,
     _AllRequiredModel,
+    _anomaly_groups,
     _area_label_for,
-    _is_benign_anomaly,
     _report_key_for,
     _tech_health_key_for,
     _work_order_fingerprint,
@@ -142,7 +143,9 @@ class Finding:
 
     @property
     def ticket_text(self) -> str:
-        return _ticket_note(_main_filing(self)) or "No ticket."
+        return _ticket_note(_main_filing(self)) or (
+            "Nothing to fix." if self.follows_configuration is True else "No ticket."
+        )
 
 
 @dataclass(frozen=True)
@@ -500,17 +503,42 @@ def _merge_follows(values: list[bool | None]) -> bool | None:
 
 
 def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Finding]:
-    """Today's QA work orders for these runs, one entry per problem.
+    """Today's work orders and verified configured exits, one entry per finding.
 
     Two work orders are the same problem when they landed on the same
     ticket, or (unfiled) when they share the filing fingerprint.
     """
     grouped: dict[str, Finding] = {}
-    follows: dict[str, list[bool | None]] = {}
+    follows: dict[str, list[bool | None]] = defaultdict(list)
+    trade_pnl: dict[str, dict[str, float]] = defaultdict(dict)
+    legacy_costs: dict[str, dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+
+    def add(key, run_id, item, fact, filing=None):
+        finding = grouped.setdefault(
+            key,
+            Finding(
+                title=item.get("title") or "",
+                observation=item.get("observation") or item.get("spec") or "",
+            ),
+        )
+        if run_id not in finding.run_ids:
+            finding.run_ids.append(run_id)
+        if filing:
+            finding.filings.append(filing)
+        follows[key].append(fact.get("follows_configuration"))
+        if "trade_pnl" in fact:
+            for trade_id, pnl in fact["trade_pnl"].items():
+                trade_pnl[key].setdefault(trade_id, pnl)
+        elif (cost := fact.get("cited_pnl")) is not None:
+            legacy_costs[key][run_id].append(float(cost))
+
     for run_id in run_ids:
         decision = _qa_decision(db, _report_key_for(run_id, today))
         outputs = (decision.outputs_json or {}) if decision else {}
-        work_orders = (outputs.get("report") or {}).get("work_orders") or []
+        report = outputs.get("report") or {}
+        work_orders = report.get("work_orders") or []
         filings = outputs.get("findings") or []
         facts = outputs.get("finding_facts") or []
         for index, order in enumerate(work_orders):
@@ -523,23 +551,26 @@ def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Findi
                 order.get("category") or "",
                 _area_label_for(order.get("target_file") or ""),
             )
-            finding = grouped.setdefault(
-                key,
-                Finding(
-                    title=order.get("title") or "",
-                    observation=order.get("observation") or order.get("spec") or "",
-                ),
-            )
-            if run_id not in finding.run_ids:
-                finding.run_ids.append(run_id)
-            if filing:
-                finding.filings.append(filing)
-            follows.setdefault(key, []).append(fact.get("follows_configuration"))
-            cost = fact.get("cited_pnl")
-            if cost is not None:
-                finding.cost = (finding.cost or 0.0) + float(cost)
+            add(key, run_id, order, fact, filing)
+        for observation, fact in zip(
+            report.get("configured_exits") or [],
+            outputs.get("configured_exit_facts") or [],
+            strict=False,
+        ):
+            if fact.get("follows_configuration") is True and (
+                types := fact.get("exit_types")
+            ):
+                add(f"configured:{','.join(types)}", run_id, observation, fact)
     for key, finding in grouped.items():
         finding.follows_configuration = _merge_follows(follows[key])
+        legacy = legacy_costs[key].values()
+        # Older single-order subtotals can be combined across distinct runs,
+        # but have no trade IDs to disambiguate overlapping subtotals.
+        if any(len(costs) > 1 for costs in legacy) or (legacy and trade_pnl[key]):
+            continue
+        costs = [*trade_pnl[key].values(), *(costs[0] for costs in legacy)]
+        if costs:
+            finding.cost = round(sum(costs), 2)
     return list(grouped.values())
 
 
@@ -559,11 +590,10 @@ def platform_problems(db: Session, today: date) -> list[PlatformProblem]:
     outputs = (decision.outputs_json or {}) if decision else {}
     anomalies = (outputs.get("report") or {}).get("anomalies") or []
     filings = outputs.get("findings") or []
+    parsed = [TechnicalAnomaly.model_validate(raw) for raw in anomalies]
     problems = []
-    for index, raw in enumerate(anomalies):
-        anomaly = TechnicalAnomaly.model_validate(raw)
-        if _is_benign_anomaly(anomaly) or anomaly.caused_by_index is not None:
-            continue
+    for index in _anomaly_groups(parsed):
+        anomaly = parsed[index]
         filing = filings[index] if index < len(filings) else None
         problems.append(PlatformProblem(anomaly.headline or anomaly.category, filing))
     return problems
@@ -656,12 +686,16 @@ def _default_summary(runs: list[RunBlock]) -> str:
     return f"{strategies} trading. {together} {live}"
 
 
-def _narrate(digest: QADigest) -> LLMCallResult | None:
+def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
+    from agentfx.services.agent_orchestrator import is_within_daily_budget
+
     for finding in digest.findings:
         finding.headline = plain(finding.title)
         finding.explanation = plain(finding.observation)
     digest.summary = _default_summary(digest.runs)
-    if not digest.runs and not digest.findings:
+    if (not digest.runs and not digest.findings) or not is_within_daily_budget(
+        db, today=digest.today
+    ):
         return None
     facts = {
         "runs": [
@@ -759,7 +793,7 @@ def _send(
 
     if _failed_attempts(db, key) >= MAX_SEND_ATTEMPTS:
         return False
-    llm = _narrate(digest)
+    llm = _narrate(db, digest)
     text = render_qa_digest_text(digest, immediate=immediate)
     try:
         html = render_qa_digest_html(digest, immediate=immediate)

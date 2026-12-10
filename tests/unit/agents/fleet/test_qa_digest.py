@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
@@ -12,6 +13,7 @@ from agentfx.agents.fleet import quant_analyst as qa
 from agentfx.api.models import AgentDecision, Run, RunEnvironment, RunStatus, Trade
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 from agentfx.core.forward_test import ForwardTestContract, evaluate_forward_test
+from agentfx.services import agent_orchestrator
 
 pytestmark = pytest.mark.unit
 
@@ -475,8 +477,9 @@ def test_verdict_uses_the_locked_backtest_sharpe(sharpe, trades, expected):
     assert qa_digest.verdict(evaluation) == expected
 
 
+@pytest.mark.parametrize("cause", [None, 0, 1, 99])
 def test_platform_problem_is_an_action_and_sends_immediately(
-    evidence_db, outbox, monkeypatch
+    evidence_db, outbox, cause
 ):
     qa_digest.deliver_qa_emails(db=evidence_db, now=NOW)
     evidence_db.query(AgentDecision).one().created_at = NOW
@@ -493,6 +496,7 @@ def test_platform_problem_is_an_action_and_sends_immediately(
                             "category": "external_api",
                             "severity": "critical",
                             "headline": "OANDA rejects every order",
+                            "caused_by_index": cause,
                         },
                         {"category": "noise", "severity": "noted", "headline": "Retry"},
                     ]
@@ -531,15 +535,23 @@ def test_platform_problem_is_an_action_and_sends_immediately(
 def test_finding_facts_read_the_cited_trades():
     report = qa.QADivergenceReport(
         work_orders=[
-            qa.QAWorkOrder(evidence_ids=["t1", "trade_exit_t2"]),
+            qa.QAWorkOrder(evidence_ids=["trade_exit_t1", "trade_exit_t2"]),
             qa.QAWorkOrder(evidence_ids=["trade_exit_t3"]),
             qa.QAWorkOrder(evidence_ids=[]),
+            qa.QAWorkOrder(evidence_ids=["t1", "t2"]),
+            qa.QAWorkOrder(evidence_ids=["t1", "trade_exit_t2"]),
         ]
     )
     closed = {"exit_time": "2026-12-08T10:00:00+00:00"}
     snapshot = {
         "trades_recent": [
-            {"id": "t1", "pnl": -900.0, "follows_configuration": True, **closed},
+            {
+                "id": "t1",
+                "exit_evidence_id": "trade_exit_t1",
+                "pnl": -900.0,
+                "follows_configuration": True,
+                **closed,
+            },
             {
                 "id": "t2",
                 "exit_evidence_id": "trade_exit_t2",
@@ -551,9 +563,11 @@ def test_finding_facts_read_the_cited_trades():
         ]
     }
     assert qa._finding_facts(report, snapshot) == [
-        {"follows_configuration": True, "cited_pnl": -912.5, "cited_trades": 2},
-        {"follows_configuration": None, "cited_pnl": -40.0, "cited_trades": 1},
-        {"follows_configuration": None, "cited_pnl": None, "cited_trades": 0},
+        {"follows_configuration": True, "trade_pnl": {"t1": -900.0, "t2": -12.5}},
+        {"follows_configuration": None, "trade_pnl": {"t3": -40.0}},
+        {"follows_configuration": None, "trade_pnl": {}},
+        {"follows_configuration": None, "trade_pnl": {}},
+        {"follows_configuration": None, "trade_pnl": {"t2": -12.5}},
     ]
 
 
@@ -603,12 +617,135 @@ def test_finding_label_uses_real_trade_evidence(
         work_orders=[qa.QAWorkOrder(evidence_ids=[trade["exit_evidence_id"]])]
     )
     facts = qa._finding_facts(report, snapshot)
-    assert facts == [
-        {"follows_configuration": flag, "cited_pnl": -20.0, "cited_trades": 1}
-    ]
+    assert facts == [{"follows_configuration": flag, "trade_pnl": {"tr_exit": -20.0}}]
     _report(evidence_db, run.id, [_HOLD], facts=facts)
     [finding] = qa_digest.collect_findings(evidence_db, TODAY, [run.id])
     assert finding.label.startswith(label)
+
+
+@pytest.mark.parametrize(
+    "facts, expected",
+    [
+        (
+            [{"trade_pnl": {"t1": -50.0}}, {"trade_pnl": {"t1": -50.0, "t2": -15.0}}],
+            -65.0,
+        ),
+        ([{"cited_pnl": -50.0}, {"cited_pnl": -65.0}], None),
+    ],
+)
+def test_grouped_finding_does_not_inflate_trade_cost(evidence_db, facts, expected):
+    _report(evidence_db, "run", [_HOLD, _HOLD], [_TRACKED, _TRACKED], facts)
+    [finding] = qa_digest.collect_findings(evidence_db, TODAY, ["run"])
+    assert finding.cost == expected
+
+
+def test_configured_exits_reach_digest_without_a_work_order(
+    evidence_db, outbox, monkeypatch
+):
+    monkeypatch.setattr(qa, "load_case_readiness", lambda _: qa.CaseReadiness())
+    monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
+    monkeypatch.setattr(qa, "write_memory_file", Mock())
+    for run_id in ("first", "second"):
+        run = _run(
+            evidence_db,
+            run_id,
+            pair="EUR_USD",
+            granularity="M10",
+            name="Example",
+            days=1,
+            pnl=-50.0,
+        )
+        report = qa.QADivergenceReport(
+            configured_exits=[
+                qa.QAConfiguredExit(
+                    title="Configured hold ended at a loss",
+                    observation="The run waited for the configured hold to end.",
+                    evidence_ids=[f"exit-{run_id}"],
+                ),
+                qa.QAConfiguredExit(title="Unverified exit", evidence_ids=["missing"]),
+            ],
+        )
+        snapshot = {
+            "trades_recent": [
+                {
+                    "id": f"trade-{run_id}",
+                    "exit_evidence_id": f"exit-{run_id}",
+                    "exit_time": NOW.isoformat(),
+                    "exit_reason": "stop",
+                    "stop_applied": "strategy_at_hold_end",
+                    "follows_configuration": True,
+                    "pnl": -50.0,
+                }
+            ]
+        }
+        monkeypatch.setattr(qa, "_snapshot_run", lambda *_, **__: snapshot)
+        monkeypatch.setattr(
+            qa,
+            "_call_sonnet",
+            lambda _: qa.LLMCallResult(
+                output=report,
+                reasoning="",
+                model="sonnet",
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+                usd_cost=0,
+            ),
+        )
+        qa._write_divergence_report(db=evidence_db, run_id=run.id, today=TODAY)
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+    body = outbox.call_args.kwargs["body"]
+    assert body.count("Configured hold ended at a loss") == 1
+    assert "This is how the strategy is configured, not a fault." in body
+    assert "The trades involved lost $100 across 2 runs." in body
+    assert "Nothing to fix." in body
+    assert "Unverified exit" not in body
+
+
+def test_budget_exhaustion_skips_analysis_but_delivers_a_halt(
+    evidence_db, outbox, monkeypatch
+):
+    run = _run(
+        evidence_db,
+        "halt",
+        pair="EUR_USD",
+        granularity="M10",
+        name="Example",
+        days=1,
+        pnl=0.0,
+    )
+    run.status = RunStatus.ERROR
+    run.stop_reason = "process_crashed"
+    run.completed_at = NOW + timedelta(minutes=10)
+    evidence_db.add(
+        AgentDecision(
+            id="digest",
+            agent_role="QA",
+            action="daily_digest",
+            decision_key=qa_digest.digest_key_for(TODAY),
+            created_at=NOW,
+        )
+    )
+    evidence_db.commit()
+    analyse = Mock()
+    tech = Mock()
+    monkeypatch.setattr(qa, "scan_and_run_reports", analyse)
+    monkeypatch.setattr(qa, "scan_for_technical_anomalies", tech)
+    monkeypatch.setattr(
+        agent_orchestrator, "SessionLocal", lambda: nullcontext(evidence_db)
+    )
+    monkeypatch.setattr(agent_orchestrator.settings, "AGENT_FLEET_DAILY_USD_CAP", 0)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = NOW + timedelta(minutes=30)
+    monkeypatch.setattr(qa_digest, "datetime", clock)
+
+    agent_orchestrator._qa_scan_tick()
+
+    analyse.assert_not_called()
+    tech.assert_not_called()
+    qa_digest._call_narrative.assert_not_called()
+    outbox.assert_called_once()
+    assert "EUR/USD 10-min has stopped." in outbox.call_args.kwargs["subject"]
 
 
 def test_successful_retry_records_delivery_on_the_same_day(evidence_db, outbox):

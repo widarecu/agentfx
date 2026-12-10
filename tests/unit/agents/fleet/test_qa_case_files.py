@@ -856,6 +856,82 @@ def test_weekly_qa_closures_use_closure_dates_and_both_filing_labels(monkeypatch
 
 
 @pytest.mark.parametrize("report_type", ["divergence", "tech"])
+def test_stored_report_includes_its_first_recurrence(
+    evidence_db, monkeypatch, tmp_path, report_type
+):
+    timestamp = case_files.timestamp
+
+    def sqlite_timestamp(value):
+        if isinstance(value, datetime) and value.tzinfo is None:
+            value = value.replace(tzinfo=UTC)
+        return timestamp(value)
+
+    monkeypatch.setattr(case_files, "timestamp", sqlite_timestamp)
+    row = case()
+    row.effective_at = datetime(2026, 11, 28, tzinfo=UTC)
+    readiness = CaseReadiness(cases=[row])
+    result = linear_client.FilingResult(
+        filed=False,
+        action="skipped:explained",
+        case_identifier=row.identifier,
+        evidence_items=(linear_client.FindingEvidence("recent", NOW.isoformat()),),
+    )
+    monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
+    monkeypatch.setattr(qa, "load_case_readiness", lambda _: readiness)
+    monkeypatch.setattr(qa, "prepare_case_filer", lambda *_, **__: (None, None))
+    monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
+    if report_type == "divergence":
+        monkeypatch.setattr(qa, "_file_work_orders_to_linear", lambda **_: [result])
+        monkeypatch.setattr(qa, "_snapshot_run", lambda *_, **__: {})
+        monkeypatch.setattr(
+            qa,
+            "_call_sonnet",
+            lambda _: SimpleNamespace(
+                output=qa.QADivergenceReport(
+                    work_orders=[qa.QAWorkOrder(title="Recurred")]
+                ),
+                reasoning="",
+                model="sonnet",
+                usd_cost=0,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+            ),
+        )
+        qa._write_divergence_report(db=evidence_db, run_id="r", today=NOW.date())
+        path = tmp_path / "paper_divergence" / f"r_{NOW.date()}.md"
+    else:
+        monkeypatch.setattr(qa, "_file_tech_anomalies_to_linear", lambda **_: [result])
+        monkeypatch.setattr(
+            qa,
+            "_call_sonnet_tech",
+            lambda _: SimpleNamespace(
+                output=qa.TechnicalHealthReport(
+                    anomalies=[
+                        qa.TechnicalAnomaly(severity="degraded", headline="Recurred")
+                    ]
+                ),
+                reasoning="",
+                model="sonnet",
+                usd_cost=0,
+                input_tokens=0,
+                output_tokens=0,
+                cache_read_tokens=0,
+            ),
+        )
+        qa._write_tech_report(
+            db=evidence_db,
+            today=NOW.date(),
+            snapshot={"window_hours": 24, "record_count": 100, "records": []},
+        )
+        path = tmp_path / "tech_health" / f"{NOW.date()}.md"
+    text = path.read_text()
+    assert "Known issues seen again" in text
+    assert row.identifier in text.split("Known issues seen again", 1)[1]
+    assert evidence_db.query(AgentDecision).count() == 1
+
+
+@pytest.mark.parametrize("report_type", ["divergence", "tech"])
 @pytest.mark.parametrize(
     "reason",
     [

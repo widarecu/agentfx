@@ -358,7 +358,7 @@ def _qa_scan_tick() -> None:
     with track_qa_run_changes(), SessionLocal() as db:
         if not is_within_daily_budget(db):
             logger.warning(
-                "agent_orchestrator: QA scan skipped — daily budget exceeded for %s",
+                "agent_orchestrator: QA analysis skipped — daily budget exceeded for %s",
                 datetime.now(UTC).date(),
             )
         else:
@@ -371,12 +371,9 @@ def _qa_scan_tick() -> None:
             # call is a no-op once the day's report exists.
             if scan_for_technical_anomalies(db=db):
                 logger.info("agent_orchestrator: QA produced tech-health report")
-            # The reports are stored, not emailed one by one: Wilson gets one
-            # QA email a day, plus an immediate one for a halt, a confirmed
-            # fault or a platform problem after that (AFX-235).
-            emails = deliver_qa_emails(db=db)
-            if emails:
-                logger.info("agent_orchestrator: QA sent %d email(s)", emails)
+        emails = deliver_qa_emails(db=db)
+        if emails:
+            logger.info("agent_orchestrator: QA sent %d email(s)", emails)
 
 
 def _qa_case_sync_tick() -> None:

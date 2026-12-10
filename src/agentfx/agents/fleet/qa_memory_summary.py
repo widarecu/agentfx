@@ -89,7 +89,8 @@ def build_qa_memory_summary(
     ]
     rows = []
     try:
-        sightings = read_case_sightings(db, cases)
+        with db.begin_nested():
+            sightings = read_case_sightings(db, cases)
         for case in cases:
             seen = sightings.get(case.identifier)
             closed_at = timestamp(case.effective_at)
@@ -130,7 +131,6 @@ def build_qa_memory_summary(
             )
     except Exception:
         logger.warning("Cannot summarize QA case sightings", exc_info=True)
-        db.rollback()
         rows = []
     rows.sort(key=lambda row: (row.outcome != "declined", row.identifier))
     return QAMemorySummary(tuple(rows), weekly_closures)

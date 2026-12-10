@@ -261,6 +261,15 @@ class QAEvidenceQuestion(_AllRequiredModel):
     next_page: bool = False
 
 
+class QAConfiguredExit(_AllRequiredModel):
+    title: str = Field(default="", description="Short headline naming the behavior.")
+    observation: str = Field(default="", description="What happened, in plain words.")
+    evidence_ids: list[str] = Field(
+        default_factory=list,
+        description="Exact supporting trade exit evidence IDs from the snapshot.",
+    )
+
+
 class QADivergenceReport(_AllRequiredModel):
     """Structured divergence report."""
 
@@ -291,6 +300,10 @@ class QADivergenceReport(_AllRequiredModel):
             "Suggested PE fixes. Zero when nothing is actionable. "
             "Never pad — each must trace to a specific observation."
         ),
+    )
+    configured_exits: list[QAConfiguredExit] = Field(
+        default_factory=list,
+        description="Material exit behavior that followed configuration and needs no fix.",
     )
     evidence_question: QAEvidenceQuestion | None = None
 
@@ -595,8 +608,11 @@ evidence attributes an exit to the end of a hold, report the recorded
 exit distance against the configured stop and the realised P/L as facts
 about that run.
 
-Output must be a QADivergenceReport. Headline + 2-5 sentence
-summary + classifications list + work_orders list.
+Output must be a QADivergenceReport. Headline + 2-5 sentence summary,
+classifications, work_orders, and configured_exits. Use configured_exits
+for material configured behavior that you did not give a work order.
+Cite only exit_evidence_ids with follows_configuration true for each
+observation. Leave the list empty if there are no such observations.
 
 Before confirming a paper-trading finding, verify it against the evidence
 service and cite the evidence IDs. The snapshot comes from that service.
@@ -787,6 +803,11 @@ def _render_markdown(
                 f"- **{c.category}** (confidence {c.confidence:.0%}): {c.description}"
             )
         lines.append("")
+    if report.configured_exits:
+        lines.append("## Configured exits")
+        for observation in report.configured_exits:
+            lines.append(f"- **{observation.title}:** {observation.observation}")
+        lines.append("")
     if report.work_orders:
         lines.append("## Work orders")
         lines.append("")
@@ -918,20 +939,7 @@ def _publish_divergence_report(
         case_filer=file_observation if case_filer is not None else None,
     )
 
-    from agentfx.notifications.email import render_qa_memory_text
-
-    body_md = render_qa_memory_text(
-        _render_markdown(report, run_id, today, filing_results=filing_results),
-        build_qa_memory_summary(db, readiness, weekly_closures),
-    )
-
-    # 2. Markdown on disk — one per (run, date). Previous days'
-    #    reports stay available for Reflexion / audit. Wilson gets the
-    #    daily QA digest instead of one email per report (AFX-235).
-    write_memory_file(f"paper_divergence/{run_id}_{today.isoformat()}.md", body_md)
-
-    # 3. Decision log; the daily digest reads its findings from here.
-    record_decision(
+    _store_qa_report(
         db,
         replace(
             analysis.decision,
@@ -939,10 +947,37 @@ def _publish_divergence_report(
                 "report": report.model_dump(exclude={"evidence_question"}),
                 "findings": _filing_decisions(filing_results),
                 "finding_facts": _finding_facts(report, analysis.snapshot),
+                "configured_exit_facts": _configured_exit_facts(
+                    report, analysis.snapshot
+                ),
                 "filing_disabled_reason": filing_disabled_reason,
             },
         ),
+        path=f"paper_divergence/{run_id}_{today.isoformat()}.md",
+        body=_render_markdown(report, run_id, today, filing_results=filing_results),
+        readiness=readiness,
+        weekly_closures=weekly_closures,
     )
+
+
+def _store_qa_report(
+    db: Session,
+    decision: DecisionRecord,
+    *,
+    path: str,
+    body: str,
+    readiness: CaseReadiness,
+    weekly_closures: tuple[int, int] | None,
+) -> None:
+    from agentfx.notifications.email import render_qa_memory_text
+
+    try:
+        record_decision(db, decision)
+        summary = build_qa_memory_summary(db, readiness, weekly_closures)
+        write_memory_file(path, render_qa_memory_text(body, summary))
+    except Exception:
+        db.rollback()
+        raise
     db.commit()
 
 
@@ -963,38 +998,74 @@ def _finding_facts(
     on whether the exit followed the strategy's own configuration
     (AFX-229). It stays None while the evidence does not say.
     """
-    by_id: dict[str, dict[str, Any]] = {}
-    for trade in _snapshot_trades(snapshot):
-        by_id[trade["id"]] = trade
-        if trade.get("exit_evidence_id"):
-            by_id[trade["exit_evidence_id"]] = trade
-    facts = []
-    for wo in report.work_orders:
-        cited = {
-            trade["id"]: trade
-            for item in wo.evidence_ids
-            if (trade := by_id.get(item)) is not None and trade.get("exit_time")
-        }.values()
-        pnls = [
-            float(trade["pnl"])
+    trades = _snapshot_trades(snapshot)
+    by_exit_id = _trades_by_exit_id(trades)
+    entry_ids = {trade["id"] for trade in trades}
+    return [
+        _exit_facts(
+            _cited_exits(order.evidence_ids, by_exit_id),
+            cites_entry=any(item in entry_ids for item in order.evidence_ids),
+        )
+        for order in report.work_orders
+    ]
+
+
+def _trades_by_exit_id(trades: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    return {
+        trade["exit_evidence_id"]: trade
+        for trade in trades
+        if trade.get("exit_evidence_id") and trade.get("exit_time")
+    }
+
+
+def _cited_exits(
+    evidence_ids: Sequence[str], by_exit_id: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        by_exit_id[item] for item in dict.fromkeys(evidence_ids) if item in by_exit_id
+    ]
+
+
+def _exit_facts(
+    cited: Sequence[dict[str, Any]], *, cites_entry: bool = False
+) -> dict[str, Any]:
+    flags = [trade.get("follows_configuration") for trade in cited]
+    follows = (
+        False
+        if any(flag is False for flag in flags)
+        else True
+        if flags and not cites_entry and all(flag is True for flag in flags)
+        else None
+    )
+    return {
+        "follows_configuration": follows,
+        "trade_pnl": {
+            trade["id"]: float(trade["pnl"])
             for trade in cited
             if isinstance(trade.get("pnl"), (int, float))
-        ]
-        flags = [trade.get("follows_configuration") for trade in cited]
-        follows = (
-            False
-            if any(flag is False for flag in flags)
-            else True
-            if flags and all(flag is True for flag in flags)
-            else None
-        )
-        facts.append(
-            {
-                "follows_configuration": follows,
-                "cited_pnl": round(sum(pnls), 2) if pnls else None,
-                "cited_trades": len(pnls),
-            }
-        )
+        },
+    }
+
+
+def _configured_exit_facts(
+    report: QADivergenceReport, snapshot: dict[str, Any]
+) -> list[dict[str, Any]]:
+    by_exit_id = _trades_by_exit_id(_snapshot_trades(snapshot))
+    facts = []
+    for observation in report.configured_exits:
+        cited = _cited_exits(observation.evidence_ids, by_exit_id)
+        fact = _exit_facts(cited)
+        if (
+            len(cited) == len(set(observation.evidence_ids))
+            and fact["follows_configuration"] is True
+        ):
+            fact["exit_types"] = sorted(
+                {
+                    f"{trade.get('exit_reason')}:{trade.get('stop_applied')}"
+                    for trade in cited
+                }
+            )
+        facts.append(fact)
     return facts
 
 
@@ -2002,26 +2073,7 @@ def _write_tech_report(
         case_filer=case_filer,
     )
 
-    from agentfx.notifications.email import render_qa_memory_text
-
-    body_md = render_qa_memory_text(
-        _render_tech_markdown(
-            report,
-            today,
-            snapshot["record_count"],
-            filing_results=filing_results,
-        ),
-        build_qa_memory_summary(
-            db, readiness, read_weekly_qa_closures(now or datetime.now(UTC))
-        ),
-    )
-
-    # 2. Markdown on disk — append-only history of tech-health scans.
-    #    Platform problems reach Wilson through the QA digest (AFX-235).
-    write_memory_file(f"tech_health/{today.isoformat()}.md", body_md)
-
-    # 3. Decision log.
-    record_decision(
+    _store_qa_report(
         db,
         DecisionRecord(
             agent_role=AgentRole.QA,
@@ -2044,8 +2096,13 @@ def _write_tech_report(
             cache_read_tokens=cache_read,
             usd_cost=usd,
         ),
+        path=f"tech_health/{today.isoformat()}.md",
+        body=_render_tech_markdown(
+            report, today, snapshot["record_count"], filing_results=filing_results
+        ),
+        readiness=readiness,
+        weekly_closures=read_weekly_qa_closures(now or datetime.now(UTC)),
     )
-    db.commit()
 
 
 __all__ = [
