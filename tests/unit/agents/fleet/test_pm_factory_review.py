@@ -7,11 +7,13 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import pm_factory_review as review
+from agentfx.agents.fleet.case_files import CaseReadiness
 from agentfx.agents.fleet.llm import LLMCallResult
 from agentfx.agents.fleet.pm_brief import build_morning_email
 from agentfx.api import models
 from agentfx.api.models.agent_decision import AgentDecision
 from agentfx.core.forward_test import ForwardTestContract
+from agentfx.integrations.linear_client import FilingResult
 from agentfx.notifications.email import render_pm_brief_html
 
 _MONDAY = datetime(2026, 12, 14, 8, tzinfo=UTC)
@@ -315,7 +317,10 @@ def test_review_uses_current_checks_and_reaches_next_morning_email(db, monkeypat
     assert can_spend.call_args.args[0] > 0
     call.assert_called_once()
     assert call.call_args.kwargs["model"] == "review-model"
-    assert set(call.call_args.kwargs["schema"].model_fields) == {"observation"}
+    assert set(call.call_args.kwargs["schema"].model_fields) == {
+        "observation",
+        "finding_ids",
+    }
     assert '"min_trades": 399' in call.call_args.kwargs["user"]
     assert '"deflated_sharpe": 0.91' in call.call_args.kwargs["user"]
     assert '"threshold": 73' in call.call_args.kwargs["user"]
@@ -356,6 +361,8 @@ def test_review_uses_current_checks_and_reaches_next_morning_email(db, monkeypat
 def test_empty_week_has_an_evidence_note_and_no_model_call(db, monkeypatch):
     call = Mock()
     monkeypatch.setattr(review.llm, "structured_call", call)
+    case_filer = Mock()
+    monkeypatch.setattr(review, "prepare_case_filer", case_filer)
     can_spend = Mock()
     review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=can_spend)
     call.assert_not_called()
@@ -364,6 +371,13 @@ def test_empty_week_has_an_evidence_note_and_no_model_call(db, monkeypatch):
     assert decision.model is None
     assert "Not enough evidence to assess validation" in " ".join(
         decision.outputs_json["lines"]
+    )
+    case_filer.assert_not_called()
+    assert any(
+        "No Triage tickets filed" in line for line in decision.outputs_json["lines"]
+    )
+    assert any(
+        "separate evaluation dataset" in line for line in decision.outputs_json["lines"]
     )
     assert (
         "No paper runs to assess for live readiness." in decision.outputs_json["lines"]
@@ -394,6 +408,213 @@ def test_review_model_can_be_overridden_by_environment(monkeypatch):
     assert (
         type(review.settings)(_env_file=None).AGENT_PM_REVIEW_MODEL
         == "operator-selected-model"
+    )
+
+
+def test_weekly_review_files_at_most_five_and_brief_only_lists_them(db, monkeypatch):
+    ids = []
+    for i, pair in enumerate(
+        ("EUR_USD", "GBP_USD", "USD_JPY", "AUD_USD", "USD_CAD", "NZD_USD")
+    ):
+        _search(
+            db,
+            f"search-{i}",
+            _START,
+            pair=pair,
+            status=models.EvolutionRunStatus.FAILED,
+        )
+        ids.append(f"failed_search_{pair}_H4")
+    db.commit()
+    call = Mock(
+        return_value=LLMCallResult(
+            review.FactoryAssessment(
+                observation="Some searches failed.",
+                finding_ids=[
+                    "change_threshold",
+                    ids[0],
+                    *ids,
+                ],
+            ),
+            "",
+            "review-model",
+            500,
+            50,
+            0,
+            0.03,
+        )
+    )
+    monkeypatch.setattr(review.llm, "structured_call", call)
+    monkeypatch.setattr(review, "load_case_readiness", lambda _: CaseReadiness())
+    file_finding = Mock(
+        side_effect=[
+            FilingResult(
+                filed=True,
+                action="created",
+                identifier=f"AFX-{300 + i}",
+                url=f"https://linear.app/agentfx/issue/AFX-{300 + i}",
+            )
+            for i in range(5)
+        ]
+    )
+    prepare = Mock(return_value=(file_finding, ""))
+    monkeypatch.setattr(review, "prepare_case_filer", prepare)
+    can_spend = Mock(return_value=True)
+
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=can_spend)
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=can_spend)
+
+    assert prepare.call_count == 1
+    assert prepare.call_args.kwargs["allow_recurrence"] is False
+    assert prepare.call_args.kwargs["can_spend"] is can_spend
+    assert file_finding.call_count == 5
+    assert [item.args[0].fingerprint for item in file_finding.call_args_list] == [
+        f"pm:factory:{slug}:{_START.date()}" for slug in ids[:5]
+    ]
+    for item in file_finding.call_args_list:
+        spec = item.args[0]
+        assert spec.source_label == "PM agent"
+        assert spec.evidence_items
+        assert "1 of 1 searches" in spec.body
+        assert "## Question" in spec.body
+        assert "**Suggested priority:** Medium" in spec.body
+        assert "separate evaluation dataset" in spec.body
+    through = db.scalars(select(AgentDecision)).one().created_at.replace(
+        tzinfo=UTC
+    ) + timedelta(seconds=1)
+    email = _brief(db, through=through)
+    for i in range(5):
+        issue = f"https://linear.app/agentfx/issue/AFX-{300 + i}"
+        assert issue in email.markdown()
+        assert f'href="{issue}"' in render_pm_brief_html(email, email.markdown())
+    assert not _brief(
+        db, through=through + timedelta(days=1), previous=through
+    ).factory_tickets
+    assert file_finding.call_count == 5
+
+
+def test_failed_search_fingerprint_distinguishes_weeks():
+    snapshot = {
+        "week_start": _START.date().isoformat(),
+        "search_coverage": [
+            {
+                "pair": "EUR_USD",
+                "timeframe": "H4",
+                "searches_by_status": {"failed": 1},
+            }
+        ],
+        "validation_checks_not_evaluated": {},
+        "paper_runs": [],
+    }
+    slug = "failed_search_EUR_USD_H4"
+    fingerprint = review._filing_options(snapshot, now=_MONDAY)[slug].fingerprint
+    assert (
+        review._filing_options(snapshot, now=_MONDAY)[slug].fingerprint == fingerprint
+    )
+    assert (
+        review._filing_options(
+            {**snapshot, "week_start": _END.date().isoformat()},
+            now=_MONDAY + timedelta(days=7),
+        )[slug].fingerprint
+        != fingerprint
+    )
+
+
+def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
+    db, monkeypatch
+):
+    for run_id in ("paper-with-drawdown", "another-with-drawdown"):
+        _paper_run(
+            db,
+            run_id,
+            parameters={
+                "granularity": "H4",
+                "forward_test_contract": ForwardTestContract.create(
+                    max_drawdown=0.07
+                ).to_dict(),
+            },
+        )
+    db.commit()
+    monkeypatch.setattr(
+        review.llm,
+        "structured_call",
+        Mock(
+            return_value=LLMCallResult(
+                review.FactoryAssessment(
+                    observation="The paper run exceeded its drawdown cap.",
+                    finding_ids=["fresh_search_EUR_USD_H4"],
+                ),
+                "",
+                "review-model",
+                500,
+                50,
+                0,
+                0.03,
+            )
+        ),
+    )
+    monkeypatch.setattr(review, "load_case_readiness", lambda _: CaseReadiness())
+    filer = Mock(
+        return_value=FilingResult(
+            filed=False,
+            action="skipped:covered",
+            identifier="AFX-76",
+            url="https://linear.app/agentfx/issue/AFX-76",
+        )
+    )
+    monkeypatch.setattr(review, "prepare_case_filer", Mock(return_value=(filer, "")))
+
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: True)
+
+    spec = filer.call_args.args[0]
+    assert "As of the review on 2026-12-14 08:00 UTC" in spec.body
+    assert "Week starting" not in spec.body
+    assert "Paper run paper-with-drawdown" in spec.body
+    assert "Paper run another-with-drawdown" in spec.body
+    assert "12.0% exceeds live cap 7.0%" in spec.body
+    assert "Leave the running strategy unchanged." in spec.body
+    decision = db.scalars(select(AgentDecision)).one()
+    assert [option["id"] for option in decision.inputs_json["filing_options"]] == [
+        "fresh_search_EUR_USD_H4"
+    ]
+    email = _brief(
+        db, through=decision.created_at.replace(tzinfo=UTC) + timedelta(seconds=1)
+    )
+    assert "Already covered — Consider a fresh search" in email.markdown()
+    assert "AFX-76" in email.markdown()
+    assert "Filed in Triage" not in email.markdown()
+
+
+def test_review_with_unsupported_selection_never_checks_case_memory(db, monkeypatch):
+    _search(db, "search", _START)
+    db.commit()
+    monkeypatch.setattr(
+        review.llm,
+        "structured_call",
+        Mock(
+            return_value=LLMCallResult(
+                review.FactoryAssessment(
+                    observation="No change supported.", finding_ids=["lower_threshold"]
+                ),
+                "",
+                "review-model",
+                500,
+                50,
+                0,
+                0.03,
+            )
+        ),
+    )
+    readiness = Mock()
+    monkeypatch.setattr(review, "load_case_readiness", readiness)
+
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: True)
+
+    readiness.assert_not_called()
+    decision = db.scalars(select(AgentDecision)).one()
+    assert decision.outputs_json["tickets"] == []
+    assert (
+        "No Triage tickets filed: no supported proposal was selected."
+        in decision.outputs_json["lines"]
     )
 
 
