@@ -118,6 +118,7 @@ class Finding:
     filings: list[dict[str, Any]] = field(default_factory=list)
     headline: str = ""
     explanation: str = ""
+    shared_configured_exit: bool = False
 
     @property
     def label(self) -> str:
@@ -502,6 +503,29 @@ def _merge_follows(values: list[bool | None]) -> bool | None:
     return None
 
 
+def _shared_exit_explanation(behavior_key: str) -> str:
+    fallback = "The trades closed under the same configured exit rules."
+    try:
+        _, (minimum, maximum, *_), encoded_exits = json.loads(behavior_key)
+        exits = {
+            (reason, stop) for reason, stop, _, _ in map(json.loads, encoded_exits)
+        }
+    except (ValueError, TypeError):
+        return fallback
+
+    if exits == {("stop", "strategy_at_hold_end")} and type(minimum) is int:
+        return f"The strategy stop closed the trades at the end of the {minimum}-bar minimum hold."
+    if exits == {("max_hold", "none")} and type(maximum) is int:
+        return f"The trades closed at the configured {maximum}-bar time limit."
+    if exits == {("stop", "strategy")}:
+        return "The trades closed when they reached the configured stop."
+    if exits == {("target", "none")}:
+        return "The trades closed at the configured profit target."
+    if exits == {("opposite_flip", "none")}:
+        return "The trades closed when the strategy signaled in the opposite direction."
+    return fallback
+
+
 def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Finding]:
     """Today's work orders and verified configured exits, one entry per finding.
 
@@ -571,6 +595,10 @@ def collect_findings(db: Session, today: date, run_ids: list[str]) -> list[Findi
             add(key, run_id, observation, fact)
     for key, finding in grouped.items():
         finding.follows_configuration = _merge_follows(follows[key])
+        if key[0] == "configured" and len(finding.run_ids) > 1:
+            finding.shared_configured_exit = True
+            finding.title = "Trades closed under the same exit rule"
+            finding.observation = _shared_exit_explanation(key[1])
         legacy = legacy_costs[key].values()
         # Older single-order subtotals can be combined across distinct runs,
         # but have no trade IDs to disambiguate overlapping subtotals.
@@ -725,7 +753,9 @@ def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
         "total_profit_or_loss_dollars": round(sum(run.pnl for run in digest.runs)),
         "findings": [
             {
-                "what_qa_saw": f"{f.title}. {f.observation}",
+                "what_qa_saw": f.observation
+                if f.shared_configured_exit
+                else f"{f.title}. {f.observation}",
                 "runs_affected": len(f.run_ids),
             }
             for f in digest.findings
@@ -741,6 +771,8 @@ def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
         if narrative.summary.strip():
             digest.summary = plain(narrative.summary)
         for finding, text in zip(digest.findings, narrative.findings, strict=False):
+            if finding.shared_configured_exit:
+                continue
             if text.headline.strip():
                 finding.headline = plain(text.headline)
             if text.explanation.strip():

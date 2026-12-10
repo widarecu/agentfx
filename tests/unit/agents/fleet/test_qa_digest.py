@@ -679,7 +679,7 @@ def test_configured_exits_reach_digest_without_a_work_order(
                 "max_hold_bars": None,
                 "stop_pips": 20,
                 "target_pips": None,
-                "stop_mode": "close",
+                "stop_mode": "wick",
                 "opposite_signal": False,
             },
             "trades_recent": [
@@ -719,12 +719,40 @@ def test_configured_exits_reach_digest_without_a_work_order(
         assert title in stored
         assert "Unverified exit" not in stored
         assert "Contradicted exit" not in stored
-    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
-    body = outbox.call_args.kwargs["body"]
     if second_hold == 10:
-        assert "The trades involved lost $110 across 2 runs." in body
-        assert "The trades involved lost $40." not in body
-        assert "The trades involved lost $70." not in body
+        qa_digest._call_narrative.side_effect = None
+        qa_digest._call_narrative.return_value = qa.LLMCallResult(
+            output=qa_digest.DigestNarrative(
+                findings=[
+                    qa_digest.DigestFindingText(
+                        headline="A $40 loss",
+                        explanation="The run held for 10 bars and lost $40.",
+                    )
+                ]
+            ),
+            reasoning="",
+            model="sonnet",
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            usd_cost=0,
+        )
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+    email = outbox.call_args.kwargs
+    body = email["body"]
+    if second_hold == 10:
+        explanation = (
+            "The strategy stop closed the trades at the end of the 10-bar minimum hold."
+        )
+        [facts] = qa_digest._call_narrative.call_args.args[0]["findings"]
+        assert facts == {"what_qa_saw": explanation, "runs_affected": 2}
+        for rendered in (body, email["html_body"]):
+            assert explanation in rendered
+            assert "The trades involved lost $110 across 2 runs." in rendered
+            assert "The trades involved lost $40." not in rendered
+            assert "The trades involved lost $70." not in rendered
+            assert "The run held for 10 bars and lost $40." not in rendered
+            assert "A $40 loss" not in rendered
     else:
         assert "Configured hold ended at a loss" in body
         assert "Trade closed after the configured hold" in body
