@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import pandas as pd
 
@@ -54,6 +54,13 @@ _DEFAULT_ACCOUNT_BALANCE = 10_000.0
 #     Wed UTC : 1×   Sat UTC : 0× (skipped — Sun morning AEST)
 #                    Sun UTC : 0× (skipped — Mon morning AEST)
 _ROLLOVER_HOUR_UTC = 21  # 21:00 UTC = 07:00 AEST (next day)
+
+
+class VerifiedGap(NamedTuple):
+    instrument: str
+    timeframe: str
+    start: datetime
+    end: datetime
 
 
 def _data_dir(root: str, pair: str, granularity: str = "M1") -> str:
@@ -111,6 +118,7 @@ def load_price_df_from_db(
     *,
     require_full_window: bool = False,
     require_complete_coverage: bool = False,
+    on_verified_gap: Callable[[VerifiedGap], None] | None = None,
 ) -> pd.DataFrame:
     """Load price data from PostgreSQL candles table.
 
@@ -121,6 +129,7 @@ def load_price_df_from_db(
         end: End datetime (UTC). If None, fetch up to now.
         exchange: Exchange identifier (default: oanda)
         require_complete_coverage: Verify replay gaps without adding synthetic candles.
+        on_verified_gap: Opt in to provider-confirmed gaps and report each gap used.
 
     Returns:
         DataFrame with columns [open, high, low, close, volume] indexed by time
@@ -191,6 +200,17 @@ def load_price_df_from_db(
                     start,
                     end,
                     candles,
+                ),
+                prove_verified_gap=(
+                    _verified_gap_proof(
+                        db,
+                        exchange,
+                        candle_instrument,
+                        candle_granularity,
+                        on_verified_gap,
+                    )
+                    if exchange == "oanda" and on_verified_gap is not None
+                    else None
                 ),
             )
         return df
@@ -822,6 +842,7 @@ def _check_candle_coverage(
     *,
     exchange: str = "oanda",
     prove_quiet: Callable[[pd.Timestamp], bool] | None = None,
+    prove_verified_gap: Callable[[pd.Timestamp, pd.Timestamp], bool] | None = None,
 ) -> None:
     from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
 
@@ -829,16 +850,69 @@ def _check_candle_coverage(
     if timestamps.empty:
         raise IncompleteCandleWindow("window contains no candles")
     expected = _candle_starts(granularity, start, end)
+    seconds = GRANULARITY_SECONDS[granularity]
     for missing in expected.difference(timestamps):
+        stop = None
         if exchange == "oanda" and granularity not in ("W", "M"):
-            seconds = GRANULARITY_SECONDS[granularity]
-            last = _next_candle_start(granularity, missing, seconds) - timedelta(
-                microseconds=1
-            )
-            if _within_fx_closure(missing, last):
+            stop = _next_candle_start(granularity, missing, seconds)
+            if _within_fx_closure(missing, stop - timedelta(microseconds=1)):
                 continue
-        if prove_quiet is None or not prove_quiet(missing):
-            raise IncompleteCandleWindow(f"missing {granularity} candle at {missing}")
+        if prove_quiet is not None and prove_quiet(missing):
+            continue
+        if prove_verified_gap is not None:
+            if stop is None:
+                stop = _next_candle_start(granularity, missing, seconds)
+            if prove_verified_gap(missing, stop):
+                continue
+        raise IncompleteCandleWindow(f"missing {granularity} candle at {missing}")
+
+
+def _verified_gap_proof(
+    db: Session,
+    exchange: str,
+    instrument: str,
+    timeframe: str,
+    on_verified_gap: Callable[[VerifiedGap], None],
+) -> Callable[[pd.Timestamp, pd.Timestamp], bool]:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from agentfx.api.services.verified_gap import VerifiedGapService
+
+    gaps: list[VerifiedGap] | None = None
+
+    def prove(start: pd.Timestamp, stop: pd.Timestamp) -> bool:
+        nonlocal gaps
+        if gaps is None:
+            try:
+                recorded = VerifiedGapService.get_verified_gaps(
+                    db, exchange, instrument, timeframe
+                )
+            except SQLAlchemyError as exc:
+                raise IncompleteCandleWindow(
+                    "could not read verified empty gaps"
+                ) from exc
+            gaps = []
+            for left, right in recorded:
+                if not isinstance(left, datetime) or not isinstance(right, datetime):
+                    continue
+                try:
+                    if left.utcoffset() is None or right.utcoffset() is None:
+                        continue
+                    left, right = left.astimezone(UTC), right.astimezone(UTC)
+                except (OverflowError, ValueError):
+                    continue
+                if left < right:
+                    gaps.append(VerifiedGap(instrument, timeframe, left, right))
+            gaps.sort()
+        for gap in gaps:
+            if gap.start > start:
+                break
+            if stop <= gap.end:
+                on_verified_gap(gap)
+                return True
+        return False
+
+    return prove
 
 
 def _within_fx_closure(start: pd.Timestamp, last: pd.Timestamp) -> bool:
@@ -1023,6 +1097,8 @@ def run_backtest_from_db(
     leverage: int = DEFAULT_LEVERAGE,
     require_full_window: bool = False,
     require_complete_coverage: bool = False,
+    *,
+    on_verified_gap: Callable[[VerifiedGap], None] | None = None,
 ) -> dict[str, Any]:
     """Run backtest using candle data from PostgreSQL database.
 
@@ -1045,6 +1121,7 @@ def run_backtest_from_db(
         account_balance: Starting account balance in dollars
         position_size: Position size in units (10000 = 0.1 lot)
         require_complete_coverage: Refuse windows with unexplained OANDA candle gaps.
+        on_verified_gap: Opt in to provider-confirmed gaps and report each gap used.
 
     Returns:
         dict with backtest results including:
@@ -1085,6 +1162,7 @@ def run_backtest_from_db(
         end,
         require_full_window,
         require_complete_coverage,
+        on_verified_gap,
     )
     if cache is not None and cache_key in cache:
         df = cache[cache_key]
@@ -1097,6 +1175,11 @@ def run_backtest_from_db(
             **({"require_full_window": True} if require_full_window else {}),
             **(
                 {"require_complete_coverage": True} if require_complete_coverage else {}
+            ),
+            **(
+                {"on_verified_gap": on_verified_gap}
+                if on_verified_gap is not None
+                else {}
             ),
         )
         if cache is not None:
