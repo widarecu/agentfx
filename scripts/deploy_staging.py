@@ -95,6 +95,7 @@ BACKEND_PATHS = (
     "src/",
     "migrations/",
     "config/",
+    "scripts/revalidate_genomes.py",
     "scripts/seed_instruments.py",
 )
 FRONTEND_PATHS = ("portal/web/",)

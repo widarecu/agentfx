@@ -20,6 +20,60 @@ from agentfx.services import backtest as bt_module
 from agentfx.services.backtest import run_backtest
 
 
+@pytest.mark.parametrize("missing_index", [0, 2, 4])
+def test_complete_coverage_rejects_missing_open_market_candles(
+    monkeypatch, missing_index
+):
+    start = datetime(2025, 6, 16, tzinfo=UTC)
+    prices = _make_sample_df(start, minutes=5).set_index("time")
+    monkeypatch.setattr(
+        bt_module,
+        "load_price_df_from_db",
+        lambda **_: prices.drop(prices.index[missing_index]),
+    )
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M1 candle"):
+        bt_module.run_backtest_from_db(
+            "EUR_USD",
+            start=start,
+            end=start + timedelta(minutes=4),
+            spread_pips=0.5,
+            require_complete_coverage=True,
+        )
+
+
+def test_complete_coverage_accepts_weekend_closure():
+    start = datetime(2025, 6, 13, 20, tzinfo=UTC)
+    end = datetime(2025, 6, 15, 21, tzinfo=UTC)
+    bt_module._check_candle_coverage(pd.DatetimeIndex([start, end]), "H1", start, end)
+
+
+@pytest.mark.parametrize(
+    ("granularity", "opens"),
+    [
+        ("D", ["2025-03-06 22:00", "2025-03-09 21:00", "2025-03-10 21:00"]),
+        ("W", ["2025-03-07 22:00", "2025-03-14 21:00", "2025-03-21 21:00"]),
+        ("M", ["2025-02-01 22:00", "2025-03-01 22:00", "2025-04-01 21:00"]),
+    ],
+)
+def test_complete_coverage_checks_calendar_aligned_bars(granularity, opens):
+    prices = pd.to_datetime(opens, utc=True)
+    start, end = prices[0], prices[-1]
+    bt_module._check_candle_coverage(prices, granularity, start, end)
+    with pytest.raises(
+        bt_module.IncompleteCandleWindow, match=f"missing {granularity}"
+    ):
+        bt_module._check_candle_coverage(prices.delete(1), granularity, start, end)
+
+
+def test_complete_coverage_uses_local_alignment_across_dst_for_h4():
+    prices = pd.to_datetime(["2025-03-09 21:00", "2025-03-10 01:00"], utc=True)
+    start = datetime(2025, 3, 7, 18, 30, tzinfo=UTC)
+    end = prices[-1]
+    bt_module._check_candle_coverage(prices, "H4", start, end)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing H4"):
+        bt_module._check_candle_coverage(prices[1:], "H4", start, end)
+
+
 def _write_csv_partition(
     root: str, pair: str, granularity: str, df: pd.DataFrame
 ) -> None:

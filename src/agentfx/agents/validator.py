@@ -47,6 +47,7 @@ v0.3.0-era contract; this module is the v0.4.0 extension.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -150,6 +151,16 @@ class HoldoutEvidence:
     failures: list[str] = field(default_factory=list)
     blocked_by: str | None = None
     thresholds: dict[str, float] = field(default_factory=dict)
+
+    @classmethod
+    def unavailable(
+        cls,
+        reason: str = (
+            "Sealed holdout unavailable: the data window is too short to reserve "
+            "a final holdout, so nothing from this run can be approved"
+        ),
+    ) -> HoldoutEvidence:
+        return cls(status="unavailable", reason=reason)
 
     @property
     def passed(self) -> bool:
@@ -560,6 +571,7 @@ class ValidatorAgent(BaseAgent):
         gate_b_overrides: dict[str, float] | None = None,
         fold_regimes: dict[int, RegimeTag] | None = None,
         collect_dsr_sample: bool = False,
+        original_folds: Sequence[WalkForwardFold] | None = None,
         **backtest_kwargs: Any,
     ) -> ValidationResult:
         """Validate a single genome over the rolling walk-forward window.
@@ -580,6 +592,8 @@ class ValidatorAgent(BaseAgent):
                 orchestrator usually computes and passes them in).
             collect_dsr_sample: Run a separate, contiguous OOS backtest for
                 DSR. The orchestrator applies DSR after counting the batch.
+            original_folds: Use these recorded windows instead of generating
+                a new split when replaying a stored validation result.
             **backtest_kwargs: Forwarded to the backtest function
                 (e.g. ``spread_pips``, ``account_balance``,
                 ``leverage``).
@@ -590,13 +604,22 @@ class ValidatorAgent(BaseAgent):
         """
         fn = backtest_fn or self._backtest_fn or _default_backtest_fn
 
-        folds = make_rolling_walk_forward_folds(
-            start=start,
-            end=end,
-            n_train_folds=self.n_train_folds,
-            n_oos_folds=self.n_oos_folds,
-            train_frac=self.train_frac,
+        folds = (
+            list(original_folds)
+            if original_folds is not None
+            else make_rolling_walk_forward_folds(
+                start=start,
+                end=end,
+                n_train_folds=self.n_train_folds,
+                n_oos_folds=self.n_oos_folds,
+                train_frac=self.train_frac,
+            )
         )
+        if original_folds is not None and (
+            not any(fold.is_oos for fold in folds)
+            or not any(not fold.is_oos for fold in folds)
+        ):
+            raise ValueError("original folds must include training and OOS windows")
         spec_params = {"spec": spec.model_dump(mode="json")}
         # Force the trade-ledger metric path so per-fold Gate B verdicts
         # are evaluated on the same risk-sized, compounded metrics that

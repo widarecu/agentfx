@@ -32,6 +32,7 @@ from agentfx.core.dsl import (
 )
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED, RSI_MEAN_REVERSION_SEED
 from agentfx.core.validation import (
+    WalkForwardFold,
     make_rolling_walk_forward_folds,
     oos_window,
     split_final_holdout,
@@ -68,6 +69,23 @@ def _backtest_returning(metrics_per_fold: list[dict]) -> MagicMock:
     """Build a mock backtest_fn whose i-th call returns metrics_per_fold[i]."""
     side_effect = [{"metrics": m} for m in metrics_per_fold]
     return MagicMock(side_effect=side_effect)
+
+
+@pytest.mark.parametrize(
+    "original_folds",
+    [[], [WalkForwardFold(0, _utc(2024, 1, 1), _utc(2025, 1, 1), False)]],
+)
+def test_validate_rejects_original_folds_without_oos(original_folds):
+    backtest = MagicMock()
+    with pytest.raises(ValueError, match="must include training and OOS"):
+        ValidatorAgent(backtest_fn=backtest).validate(
+            MA_CROSSOVER_SEED,
+            instrument="EUR_USD",
+            start=_utc(2024, 1, 1),
+            end=_utc(2025, 1, 1),
+            original_folds=original_folds,
+        )
+    backtest.assert_not_called()
 
 
 @pytest.mark.parametrize("fold_sharpe", [1.5, 0.9])

@@ -21,8 +21,8 @@ logger = logging.getLogger(__name__)
 
 # The FX week closes Friday and reopens Sunday at 17:00 New York time
 # (22:00Z in winter, 21:00Z in summer).
-_NEW_YORK = ZoneInfo("America/New_York")
-_WEEKLY_ROLLOVER_NY = time(17, 0)
+NEW_YORK = ZoneInfo("America/New_York")
+FX_ROLLOVER_NY = time(17, 0)
 
 # Singleton calendar cache
 _calendar: dict[str, Any] | None = None
@@ -386,12 +386,12 @@ def market_closure_at(now: datetime) -> tuple[bool, str]:
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
 
-    ny = now.astimezone(_NEW_YORK)
+    ny = now.astimezone(NEW_YORK)
     weekday = ny.weekday()
     if (
         weekday == 5
-        or (weekday == 4 and ny.time() >= _WEEKLY_ROLLOVER_NY)
-        or (weekday == 6 and ny.time() < _WEEKLY_ROLLOVER_NY)
+        or (weekday == 4 and ny.time() >= FX_ROLLOVER_NY)
+        or (weekday == 6 and ny.time() < FX_ROLLOVER_NY)
     ):
         return True, "weekend"
 
