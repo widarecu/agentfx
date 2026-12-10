@@ -34,6 +34,7 @@ import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime, timedelta
+from threading import Event
 from typing import Any
 
 from sqlalchemy import func
@@ -123,6 +124,7 @@ def should_alert_monthly_overspend(db: Session, *, today: date | None = None) ->
 
 _fleet_executor: ThreadPoolExecutor | None = None
 _qa_case_sync_executor: ThreadPoolExecutor | None = None
+_reviewer_stopping = Event()
 
 
 async def _run_fleet_tick(tick: Callable[[], None]) -> None:
@@ -275,7 +277,7 @@ def _pr_reviewer_poll_tick() -> None:
     from agentfx.agents.fleet.pr_reviewer import poll_pipeline_reviews
 
     with SessionLocal() as db:
-        poll_pipeline_reviews(db)
+        poll_pipeline_reviews(db, should_stop=_reviewer_stopping.is_set)
 
 
 async def _pr_reviewer_poll_loop() -> None:
@@ -462,6 +464,7 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
     _qa_case_sync_executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix="qa-case-sync"
     )
+    _reviewer_stopping.clear()
     _active_tasks = [
         asyncio.create_task(_pm_daily_loop(), name="fleet_pm_daily"),
         asyncio.create_task(_evolution_filler_loop(), name="fleet_evolution_filler"),
@@ -479,6 +482,7 @@ def register_lifespan_tasks() -> list[asyncio.Task[Any]]:
 async def shutdown_lifespan_tasks() -> None:
     """Stop fleet scheduling and wait for any in-flight tick to finish."""
     global _fleet_executor, _qa_case_sync_executor
+    _reviewer_stopping.set()
     for task in _active_tasks:
         task.cancel()
     executors = [
