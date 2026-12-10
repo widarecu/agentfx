@@ -669,7 +669,7 @@ class TestBoundedCiRetryLoop:
             "aged_out",
         ],
     )
-    def test_green_ci_waits_for_current_pipeline_approval(
+    def test_green_ci_waits_for_current_review_approval(
         self, db, monkeypatch, scenario
     ):
         now = datetime.now(UTC)
@@ -741,19 +741,13 @@ class TestBoundedCiRetryLoop:
         monkeypatch.setattr(pe_workspace.requests, "get", get)
         pe_workspace.poll_open_pr_ci(db, client=client, now=now)
         db.refresh(row)
-        archived = scenario in (
-            "approved",
-            "disabled",
-            "non_pipeline",
-            "closed",
-            "aged_out",
-        )
+        archived = scenario in ("approved", "disabled", "closed", "aged_out")
         assert row.ci_watch_done is archived
         assert client.beta.sessions.archive.call_count == int(archived)
-        if scenario in ("non_pipeline", "disabled", "closed", "aged_out"):
-            assert "reviews" not in requested
         if scenario in ("disabled", "closed", "aged_out"):
-            assert "files" not in requested
+            assert "reviews" not in requested
+        # Every PR waits for its independent review, whatever it changes (AFX-243).
+        assert "files" not in requested
 
     def test_ci_failure_resumes_same_session_and_dedupes_sha(self, db, monkeypatch):
         row = _seed_run(
