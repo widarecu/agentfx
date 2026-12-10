@@ -352,10 +352,12 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
         question: str,
         priority: str,
         area: str,
+        *,
+        fingerprint: str | None = None,
     ) -> None:
         evidence = f"Week starting {week} (UTC): {evidence}"
         options[slug] = FindingSpec(
-            fingerprint=f"pm:factory:{slug}",
+            fingerprint=f"pm:factory:{fingerprint or slug}",
             title=title,
             body=(
                 f"## Question\n{question}\n\n## Evidence\n{evidence}\n\n"
@@ -373,8 +375,9 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
     for row in snapshot["search_coverage"]:
         if count := row["searches_by_status"].get("failed"):
             pair, timeframe = row["pair"], row["timeframe"]
+            slug = f"failed_search_{pair}_{timeframe}"
             offer(
-                f"failed_search_{pair}_{timeframe}",
+                slug,
                 f"Investigate failed {pair.replace('_', '/')} {timeframe} strategy searches",
                 f"{count} of {sum(row['searches_by_status'].values())} searches "
                 f"for {pair} {timeframe} ended in a failed state.",
@@ -382,6 +385,7 @@ def _filing_options(snapshot: dict[str, Any]) -> dict[str, FindingSpec]:
                 "that failure in a new search?",
                 "Medium — failed searches can reduce the number of candidates we test.",
                 "Evolution/DSL",
+                fingerprint=f"{slug}:{week}",
             )
     if count := snapshot["validation_checks_not_evaluated"].get(
         "Sharpe adjusted for repeated testing"

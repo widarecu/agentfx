@@ -468,7 +468,7 @@ def test_weekly_review_files_at_most_five_and_brief_only_lists_them(db, monkeypa
     assert prepare.call_args.kwargs["can_spend"] is can_spend
     assert file_finding.call_count == 5
     assert [item.args[0].fingerprint for item in file_finding.call_args_list] == [
-        f"pm:factory:{slug}" for slug in ids[:5]
+        f"pm:factory:{slug}:{_START.date()}" for slug in ids[:5]
     ]
     for item in file_finding.call_args_list:
         spec = item.args[0]
@@ -490,6 +490,30 @@ def test_weekly_review_files_at_most_five_and_brief_only_lists_them(db, monkeypa
         db, through=through + timedelta(days=1), previous=through
     ).factory_tickets
     assert file_finding.call_count == 5
+
+
+def test_failed_search_fingerprint_distinguishes_weeks():
+    snapshot = {
+        "week_start": _START.date().isoformat(),
+        "search_coverage": [
+            {
+                "pair": "EUR_USD",
+                "timeframe": "H4",
+                "searches_by_status": {"failed": 1},
+            }
+        ],
+        "validation_checks_not_evaluated": {},
+        "paper_runs": [],
+    }
+    slug = "failed_search_EUR_USD_H4"
+    fingerprint = review._filing_options(snapshot)[slug].fingerprint
+    assert review._filing_options(snapshot)[slug].fingerprint == fingerprint
+    assert (
+        review._filing_options({**snapshot, "week_start": _END.date().isoformat()})[
+            slug
+        ].fingerprint
+        != fingerprint
+    )
 
 
 def test_existing_ticket_is_listed_as_covered_and_paper_idea_is_for_new_search(
