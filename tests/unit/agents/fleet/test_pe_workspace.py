@@ -1751,6 +1751,34 @@ class TestSessionHygiene:
         assert row.session_input_tokens_at_start == 176
         assert row.session_output_tokens_at_start == 99_000
 
+    def test_resume_into_running_turn_keeps_its_budget(self, db, monkeypatch):
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        row = self._seed(
+            db,
+            row_id="busy",
+            status=AgentWorkspaceRunStatus.RUNNING,
+            started_at=datetime.now(UTC) - timedelta(minutes=30),
+        )
+        row.session_input_tokens_at_start = 10
+        row.session_output_tokens_at_start = 20_000
+        db.commit()
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="running",
+            archived_at=None,
+            usage=SimpleNamespace(input_tokens=200, output_tokens=120_001),
+        )
+
+        ok, _ = pe_workspace.resume_managed_session(
+            db, row=row, message="Review feedback", client=client
+        )
+
+        assert ok is True
+        db.refresh(row)
+        assert row.session_input_tokens_at_start == 10
+        assert row.session_output_tokens_at_start == 20_000
+
     def test_resume_without_usage_records_zero_totals(self, db, monkeypatch):
         from types import SimpleNamespace
 

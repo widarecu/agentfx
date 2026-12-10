@@ -1194,9 +1194,11 @@ def resume_managed_session(
         )
 
     # The token cap measures this turn, not the session's lifetime (AFX-241).
-    base_in, base_out = _session_token_usage(session)
-    row.session_input_tokens_at_start = base_in
-    row.session_output_tokens_at_start = base_out
+    # A message into a turn still running continues that turn's budget.
+    if row.status != AgentWorkspaceRunStatus.RUNNING:
+        base_in, base_out = _session_token_usage(session)
+        row.session_input_tokens_at_start = base_in
+        row.session_output_tokens_at_start = base_out
     row.status = AgentWorkspaceRunStatus.RUNNING
     row.ended_at = None
     row.elicitation_sent_at = None
