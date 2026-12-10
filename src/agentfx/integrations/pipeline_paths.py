@@ -16,6 +16,7 @@ PIPELINE_PATHS = (
     ".claude/rules/ci-and-branch-flow.md",
     "planning/runbooks/delivery-pipeline.md",
     "scripts/pr_policy.py",
+    "scripts/check_secrets.py",
     "scripts/afx.py",
     "scripts/deploy_staging.py",
     "scripts/railway_deploy.py",

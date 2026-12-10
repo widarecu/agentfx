@@ -123,8 +123,11 @@ test-file:
 test-pattern:
 	ENVIRONMENT=test PYTHONPATH=src $(VENV)/bin/pytest -v -k "$(PATTERN)" --ignore=tests/e2e
 
-.PHONY: lint-check lint-format
-lint: lint-check lint-format
+.PHONY: lint-check lint-format check-secrets
+lint: check-secrets lint-check lint-format
+
+check-secrets:
+	$(PY) scripts/check_secrets.py
 
 lint-check:
 	$(RUFF) check .

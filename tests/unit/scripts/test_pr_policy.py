@@ -570,7 +570,11 @@ class TestIndependentReview:
         gh.add_pr(reviewed=False)
         gh.set_files(7, self.NORMAL)
 
-    @pytest.mark.parametrize("files", [NORMAL, PIPELINE], ids=["normal", "pipeline"])
+    @pytest.mark.parametrize(
+        "files",
+        [NORMAL, PIPELINE, [{"filename": "scripts/check_secrets.py"}]],
+        ids=["normal", "pipeline", "credential-scan"],
+    )
     def test_every_pr_waits_for_review_then_merges_on_bot_approval(
         self, gh, lin, tmp_path, files
     ):
@@ -814,6 +818,11 @@ class TestIndependentReview:
                 assert list(root.glob(rule)), f"glob rule matched nothing: {rule}"
             else:
                 assert (root / rule).exists(), f"missing pipeline path rule: {rule}"
+
+    def test_credential_scanner_is_a_pipeline_path(self):
+        assert pp.pipeline_paths.touches_pipeline(
+            [{"filename": "scripts/check_secrets.py"}], 1
+        )
 
     def test_unreadable_files_fail_closed(self, gh, lin):
         gh.fail_on = "/files?"
