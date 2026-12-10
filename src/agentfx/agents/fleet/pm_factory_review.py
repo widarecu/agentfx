@@ -53,8 +53,10 @@ class FactoryAssessment(BaseModel):
     observation: str
 
 
-def _failed_checks(reasons: object) -> set[str]:
-    checks = set()
+def _validation_checks(
+    reasons: object, holdout_status: object
+) -> tuple[set[str], set[str]]:
+    failed, not_evaluated = set(), set()
     if isinstance(reasons, list):
         for reason in reasons:
             if not isinstance(reason, str):
@@ -63,16 +65,31 @@ def _failed_checks(reasons: object) -> set[str]:
             detail = (folded[1] if folded else reason).casefold()
             for prefix, check in _FAILURE_PREFIXES:
                 if detail.startswith(prefix):
-                    checks.add(f"Walk-forward fold: {check}" if folded else check)
+                    if (
+                        prefix == "deflated sharpe"
+                        and detail.startswith("deflated sharpe unavailable")
+                    ) or (
+                        prefix == "sealed holdout"
+                        and holdout_status != "failed"
+                        and not (
+                            holdout_status is None
+                            and detail.startswith("sealed holdout failed:")
+                        )
+                    ):
+                        not_evaluated.add(check)
+                    else:
+                        failed.add(f"Walk-forward fold: {check}" if folded else check)
                     break
             else:
-                checks.add(_UNKNOWN_CHECK)
-    return checks or {_UNKNOWN_CHECK}
+                failed.add(_UNKNOWN_CHECK)
+    if not failed and not not_evaluated:
+        failed.add(_UNKNOWN_CHECK)
+    return failed, not_evaluated
 
 
 def _search_evidence(
     db: Session, *, start: datetime, end: datetime, owner_id: int | None
-) -> tuple[list[dict[str, Any]], Counter[str]]:
+) -> tuple[list[dict[str, Any]], Counter[str], Counter[str]]:
     scope = [
         EvolutionRun.created_at >= start,
         EvolutionRun.created_at < end,
@@ -101,6 +118,7 @@ def _search_evidence(
         row["searches_by_status"][status.value] = count
 
     failed: Counter[str] = Counter()
+    not_evaluated: Counter[str] = Counter()
     candidates = (
         select(
             pair,
@@ -120,13 +138,17 @@ def _search_evidence(
         if passed:
             row["passed"] += 1
         else:
-            failed.update(_failed_checks(reasons))
+            failures, unavailable = _validation_checks(
+                reasons, holdout.get("status") if isinstance(holdout, dict) else None
+            )
+            failed.update(failures)
+            not_evaluated.update(unavailable)
             if not isinstance(holdout, dict) or holdout.get("status") not in {
                 "passed",
                 "failed",
             }:
                 row["rejected_without_final_test"] += 1
-    return [coverage[key] for key in sorted(coverage)], failed
+    return [coverage[key] for key in sorted(coverage)], failed, not_evaluated
 
 
 def _paper_evidence(db: Session, *, owner_id: int | None) -> list[dict[str, Any]]:
@@ -190,6 +212,11 @@ def _review_lines(snapshot: dict[str, Any]) -> list[str]:
         lines.append(
             "Not enough evidence to assess validation: no candidates were tested."
         )
+    if not_evaluated := snapshot["validation_checks_not_evaluated"]:
+        counts = "; ".join(f"{check}: {n}" for check, n in not_evaluated.items())
+        lines.append(
+            f"Validation checks not evaluated (insufficient evidence): {counts}."
+        )
     if missing := sum(row["rejected_without_final_test"] for row in coverage):
         lines.append(
             f"{missing} rejected {'candidate lacks' if missing == 1 else 'candidates lack'} "
@@ -246,12 +273,15 @@ def run_factory_review_if_due(
         return
 
     owner_id = _resolve_owner_user_id(db)
-    coverage, failures = _search_evidence(db, start=start, end=end, owner_id=owner_id)
+    coverage, failures, not_evaluated = _search_evidence(
+        db, start=start, end=end, owner_id=owner_id
+    )
     snapshot = {
         "week_start": start.date().isoformat(),
         "week_end_inclusive": (monday - timedelta(days=1)).isoformat(),
         "search_coverage": coverage,
         "validation_failures": dict(sorted(failures.items())),
+        "validation_checks_not_evaluated": dict(sorted(not_evaluated.items())),
         "current_validation_defaults": {
             **GATE_B_THRESHOLDS,
             "deflated_sharpe": settings.AFX_DSR_THRESHOLD,

@@ -97,7 +97,7 @@ def test_search_week_counts_each_failed_check_once_per_candidate(db):
         _candidate(db, f"passed-{key}", key, True)
     db.commit()
 
-    coverage, failures = review._search_evidence(
+    coverage, failures, not_evaluated = review._search_evidence(
         db, start=_START, end=_END, owner_id=42
     )
     assert coverage == [
@@ -131,10 +131,52 @@ def test_search_week_counts_each_failed_check_once_per_candidate(db):
         "Maximum drawdown": 1,
         "Walk-forward fold: Maximum drawdown": 1,
         "Walk-forward fold: Annualised return": 1,
-        "Sharpe adjusted for repeated testing": 1,
         "Sealed final test": 1,
         "Unclassified or missing check": 1,
     }
+    assert not_evaluated == {"Sharpe adjusted for repeated testing": 1}
+
+
+def test_unavailable_checks_are_not_counted_as_measured_failures(db):
+    _search(db, "evolution", _START)
+    for status, reason in (
+        ("blocked", "Sealed holdout already used: previous candidate"),
+        ("unavailable", "Sealed holdout unavailable: the data window is too short"),
+        ("error", "Sealed holdout: the backtest failed, so the holdout is spent"),
+        ("error", "Sealed holdout: the single-use claim could not be recorded"),
+    ):
+        _candidate(db, reason, "evolution", False, [reason], {"status": status})
+    _candidate(
+        db,
+        "dsr-unavailable",
+        "evolution",
+        False,
+        ["Deflated Sharpe unavailable (12 trials): no ledger"],
+    )
+    _candidate(
+        db,
+        "dsr-failed",
+        "evolution",
+        False,
+        ["Deflated Sharpe 82.00% is below the 95.00% requirement"],
+    )
+    db.commit()
+
+    review.run_factory_review_if_due(db=db, now=_MONDAY, can_spend=lambda _: False)
+
+    decision = db.scalars(select(AgentDecision)).one()
+    assert decision.inputs_json["validation_failures"] == {
+        "Sharpe adjusted for repeated testing": 1,
+    }
+    assert decision.inputs_json["validation_checks_not_evaluated"] == {
+        "Sealed final test": 4,
+        "Sharpe adjusted for repeated testing": 1,
+    }
+    assert (
+        "Validation checks not evaluated (insufficient evidence): "
+        "Sealed final test: 4; Sharpe adjusted for repeated testing: 1."
+        in decision.outputs_json["lines"]
+    )
 
 
 def _paper_run(db, key, *, parameters=None, live=False):
