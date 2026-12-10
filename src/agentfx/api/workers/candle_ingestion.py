@@ -758,9 +758,13 @@ def _missing_ranges(
             yield start, following
         else:
             closed, reason = is_market_closure(start, following)
-            # Neither sparse trading nor a coarse weekend heuristic
-            # establishes that an intraday window was closed.
-            if not closed or reason in ("low_liquidity", "weekend"):
+            # The calendar has dates but no times for early closes, so
+            # let OANDA determine which intraday candles are available.
+            if (
+                not closed
+                or reason in ("low_liquidity", "weekend")
+                or reason.startswith("early_close:")
+            ):
                 yield start, following
 
 

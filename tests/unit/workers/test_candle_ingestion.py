@@ -1395,6 +1395,29 @@ def test_recovery_checks_short_may_m30_gap(outcome, recovery_dependencies):
 
 
 @pytest.mark.unit
+def test_recovery_checks_trading_hours_on_early_close_date(recovery_dependencies):
+    market_data, verified, fetch = recovery_dependencies
+    early_close_day = datetime(2022, 4, 14, tzinfo=UTC)
+    next_candle = early_close_day + timedelta(hours=1)
+    market_data.get_candle_timestamps.return_value = [
+        early_close_day - timedelta(minutes=30),
+        next_candle,
+    ]
+    fetch.return_value = []
+
+    assert detect_and_heal_gaps("AUD_USD", "M30", MagicMock()) == (0, False)
+
+    fetch.assert_called_once_with(
+        instrument="AUD_USD",
+        granularity="M30",
+        from_ts=early_close_day,
+        to_ts=next_candle,
+        include_first=True,
+    )
+    verified.mark_gap_verified.assert_called_once()
+
+
+@pytest.mark.unit
 def test_recovery_remembers_empty_window_in_mixed_fetch(recovery_dependencies):
     market_data, verified, fetch = recovery_dependencies
     start = datetime(2022, 5, 4, 19, tzinfo=UTC)
