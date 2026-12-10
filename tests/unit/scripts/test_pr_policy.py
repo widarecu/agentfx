@@ -1562,3 +1562,14 @@ class TestSweep:
         assert _run(gh, lin, "--sweep") == pp.EXIT_OK
         assert len(gh.statuses) == 2
         assert gh.last["state"] == "success"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["AFX-12_x AFX-13", "fooAFX-12 AFX-7", "afx-012", "AFX-12a", "x/AFX-3-y AFX-5_"],
+)
+def test_reviewer_and_deploy_sync_find_the_same_tickets(text):
+    from agentfx.integrations import deploy_sync
+
+    found = deploy_sync._afx_ids(text)
+    assert sorted(found, key=lambda i: int(i[4:])) == pp.ticket_ids(text)

@@ -51,7 +51,8 @@ COMPONENT_NAMES = {
 LABEL_ADDED_MARKER = f"<!-- afx-deploy-sync:label-added {NEEDS_WILSON} -->"
 LABEL_CLEARED_MARKER = f"<!-- afx-deploy-sync:label-cleared {NEEDS_WILSON} -->"
 _FOOTER = "_Posted by `afx deploy-sync` (AFX-122)._"
-_AFX_RE = re.compile(r"\bAFX-(\d+)\b", re.IGNORECASE)
+# Same rule as `pr-policy` (scripts/pr_policy.py `_TICKET`), so both agree on a PR's ticket.
+_AFX_RE = re.compile(r"(?<![A-Za-z0-9])AFX-(\d+)(?![0-9])", re.IGNORECASE)
 _PAGE = 100
 
 
