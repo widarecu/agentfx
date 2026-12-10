@@ -266,7 +266,15 @@ def test_legacy_genome_without_reserved_holdout_fails_without_using_new_data(set
 
 @pytest.mark.parametrize(
     "missing",
-    ["spec", "folds", "holdout candles", "import inputs", "holdout error", "spread"],
+    [
+        "spec",
+        "folds",
+        "holdout candles",
+        "import inputs",
+        "holdout error",
+        "spread",
+        "candle gap",
+    ],
 )
 def test_missing_replay_input_does_not_replace_a_verdict(
     setup, monkeypatch, capsys, missing
@@ -290,6 +298,8 @@ def test_missing_replay_input_does_not_replace_a_verdict(
         real_backtest = job.run_backtest_from_db
 
         def missing_holdout(**kwargs):
+            if missing == "candle gap":
+                raise job.IncompleteCandleWindow("missing M30 candle")
             if kwargs["end"] == HOLDOUT_END:
                 if missing == "holdout error":
                     raise RuntimeError("temporary candle read failure")
