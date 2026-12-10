@@ -3,8 +3,8 @@ name: PR policy
 # `pr-policy` (AFX-120): a PR into `main` must name exactly one AFX ticket
 # (title + branch), that ticket must be In Progress or In Review, and the PR
 # must not conflict with `main` (AFX-162). Money-path tickets need Wilson's
-# approval, and pipeline paths need independent review of the latest commit. The
-# result is the `pr-policy` commit status on the PR head; the logic lives
+# approval, and every PR needs an independent review of its latest commit
+# (the reviewer App, or Wilson; AFX-243). The result is the `pr-policy` commit status on the PR head; the logic lives
 # in scripts/pr_policy.py.
 #
 # Trust: both triggers run this file and the script from `main`, never

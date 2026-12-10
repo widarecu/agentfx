@@ -1,4 +1,4 @@
-"""Independent pipeline reviewer: use real persisted state with fake external APIs."""
+"""Independent PR reviewer: use real persisted state with fake external APIs."""
 
 import json
 import re
@@ -37,6 +37,8 @@ class FakeGitHub:
         self.statuses = []
         self.posts = []
         self.rules = []
+        # path -> {sha: text}; a path absent at a sha reads as missing there.
+        self.rule_texts = {}
         self.diff = Mock(return_value=DIFF)
         self.changes_since = Mock(return_value={})
 
@@ -73,7 +75,16 @@ class FakeGitHub:
 
     def rule(self, path, sha):
         self.rules.append((path, sha))
+        if path in self.rule_texts:
+            text = self.rule_texts[path].get(sha)
+            if text is None:
+                raise reviewer.GitHubNotFound("missing")
+            return text
         return f"rules for {sha}"
+
+    def rule_names(self, directory, sha):
+        assert directory == reviewer.RULES_DIR
+        return [path for path, texts in self.rule_texts.items() if sha in texts]
 
     def status(self, sha, state, message):
         self.statuses.append((sha, state, message))
@@ -113,6 +124,8 @@ def _review(
     findings=(),
     dispositions=(),
     reviewed_files=(CI_PATH,),
+    done_when=(),
+    wilson_brief=None,
 ):
     return reviewer.Review(
         verdict=verdict,
@@ -120,6 +133,8 @@ def _review(
         findings=list(findings),
         dispositions=list(dispositions),
         reviewed_files=list(reviewed_files),
+        done_when=list(done_when),
+        wilson_brief=wilson_brief,
     )
 
 
@@ -250,6 +265,8 @@ def _opus_stream(request, *, thinking_tokens=12_000, partial_json=False):
                                     "findings": [],
                                     "dispositions": [],
                                     "reviewed_files": [CI_PATH],
+                                    "done_when": [],
+                                    "wilson_brief": None,
                                 }
                             )
                         ),
@@ -364,7 +381,9 @@ def test_approval_is_pinned_and_idempotent(sweep):
     reviewer.poll_pipeline_reviews(db, now=NOW)
     assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
     assert not gh.statuses
-    assert set(gh.rules) == {(p, sha) for sha in (BASE, HEAD) for p in reviewer.RULES}
+    assert set(gh.rules) == {
+        (p, sha) for sha in (BASE, HEAD) for p in reviewer.RULES
+    } | {(reviewer.CODEOWNERS_PATH, BASE)}
     call.assert_called_once()
     assert "untrusted" in call.call_args.kwargs["system"]
     assert DIFF.splitlines()[0] in call.call_args.kwargs["user"]
@@ -378,13 +397,11 @@ def test_approval_is_pinned_and_idempotent(sweep):
     assert (row.status, row.cost_usd, row.attempts) == ("approved", 0.2, 1)
 
 
-def test_preexisting_verdict_draft_self_and_unrelated_prs_skip_model(sweep):
+def test_preexisting_verdict_draft_and_self_prs_skip_model(sweep):
     db, gh, _, call, _ = sweep
     gh.post_review(7, HEAD, "APPROVE", "before restart")
     gh.add(8, draft=True)
     gh.add(9, user={"login": BOT.upper()})
-    gh.add(10)
-    gh.paths[10] = [{"filename": "docs/other.md"}]
     reviewer.poll_pipeline_reviews(db, now=NOW)
     call.assert_not_called()
     assert len(gh.posts) == 1
@@ -593,10 +610,15 @@ def test_billing_pause_survives_sweep_and_marks_new_heads(sweep):
     call.assert_called_once()
     comment.assert_called_once()
     assert "Wilson can approve" in comment.call_args.args[1]
-    assert not gh.posts
+    assert [(number, event) for number, _, event, _ in gh.posts] == [
+        (7, "COMMENT"),
+        (8, "COMMENT"),
+        (9, "COMMENT"),
+    ]
+    assert all(body.startswith(reviewer.PAUSE_PREFIX) for *_, body in gh.posts)
     call.return_value = _result(_review(summary="Okay"))
     reviewer.poll_pipeline_reviews(db, now=NOW + timedelta(days=1))
-    assert len(gh.posts) == 3
+    assert [event for _, _, event, _ in gh.posts[3:]] == ["APPROVE"] * 3
 
 
 @pytest.mark.parametrize(
@@ -2423,7 +2445,7 @@ def test_prompt_limits_ticket_fields_and_bounds_prior_review_size(sweep, monkeyp
     monkeypatch.setattr(
         reviewer,
         "get_ticket_summary",
-        lambda ident: {
+        lambda ident, **_: {
             "id": ident,
             "title": "Long ticket",
             "state": "In Review",
@@ -2435,7 +2457,14 @@ def test_prompt_limits_ticket_fields_and_bounds_prior_review_size(sweep, monkeyp
         gh.post_review(7, f"{idx:040x}", "APPROVE", f"Note {idx}: " + ("X" * 3000))
     reviewer.poll_pipeline_reviews(db, now=NOW)
     payload = json.loads(call.call_args.kwargs["user"])
-    assert payload["pr"]["ticket"] == {"id": "AFX-7", "title": "Long ticket"}
+    assert payload["pr"]["ticket"] == {
+        "id": "AFX-7",
+        "title": "Long ticket",
+        "labels": [],
+        "money_path": False,
+        "done_when": None,
+        "description": "D" * reviewer.MAX_TICKET_DESCRIPTION_CHARS,
+    }
     assert payload["prior_findings"] == []
     total_prior_chars = sum(len(item["body"]) for item in payload["prior_reviews"])
     assert total_prior_chars <= reviewer.MAX_PRIOR_REVIEWS_TOTAL_CHARS
@@ -2443,3 +2472,227 @@ def test_prompt_limits_ticket_fields_and_bounds_prior_review_size(sweep, monkeyp
 
 def test_all_reviewer_rules_are_protected_pipeline_paths():
     assert set(pipeline_paths.pipeline_files(reviewer.RULES)) == set(reviewer.RULES)
+
+
+# AFX-243: every PR is reviewed, not only pipeline PRs.
+
+NORMAL_PATH = "src/agentfx/core/metrics.py"
+MONEY_PATH = "src/agentfx/services/paper_sizing.py"
+
+
+def _ticket(monkeypatch, *, labels=(), description="Keep CI gate intact."):
+    summary = Mock(
+        return_value={
+            "id": "AFX-7",
+            "title": "CI hardening",
+            "state": "In Review",
+            "labels": list(labels),
+            "description": description,
+        }
+    )
+    monkeypatch.setattr(reviewer, "get_ticket_summary", summary)
+    return summary
+
+
+def _brief(*, safe=True):
+    return reviewer.WilsonBrief(
+        safe_to_approve=safe,
+        reason="Only the sizing message changes.",
+        what_it_does="Rounds paper trade sizes to whole units.",
+        what_you_will_notice="Paper trades show whole-unit sizes.",
+    )
+
+
+def test_normal_pr_is_reviewed_with_general_checks_only(sweep):
+    db, gh, _, call, _ = sweep
+    gh.paths[7] = [{"filename": NORMAL_PATH}]
+    call.return_value = _result(_review(reviewed_files=(NORMAL_PATH,)))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    system = call.call_args.kwargs["system"]
+    assert "Check every PR for" in system and "Done when" not in system.split("(a)")[0]
+    assert reviewer.PIPELINE_CHECKS not in system
+    assert reviewer.NO_BRIEF in system
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert set(payload["base_rules"]) == {"CLAUDE.md"}
+    assert payload["changed_files"] == [NORMAL_PATH]
+
+
+def test_pipeline_pr_keeps_pipeline_checks_and_runbooks(sweep):
+    db, gh, _, call, _ = sweep
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    system = call.call_args.kwargs["system"]
+    assert reviewer.PIPELINE_CHECKS in system
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert set(payload["base_rules"]) == set(reviewer.RULES)
+    assert set(payload["head_rules"]) == set(reviewer.RULES)
+
+
+@pytest.mark.parametrize("via", ["label", "codeowners"])
+def test_money_path_review_opens_with_wilson_section(sweep, monkeypatch, via):
+    db, gh, _, call, _ = sweep
+    gh.paths[7] = [{"filename": MONEY_PATH}]
+    if via == "label":
+        _ticket(monkeypatch, labels=["Money-path"])
+    else:
+        gh.rule_texts[reviewer.CODEOWNERS_PATH] = {
+            BASE: f"* @nobody-default\n/{MONEY_PATH} @widarecu\n"
+        }
+    gh.rule_texts.setdefault(reviewer.CODEOWNERS_PATH, {BASE: ""})
+    call.return_value = _result(
+        _review(reviewed_files=(MONEY_PATH,), wilson_brief=_brief())
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert reviewer.MONEY_PATH_BRIEF in call.call_args.kwargs["system"]
+    [(number, sha, event, body)] = gh.posts
+    assert (number, sha, event) == (7, HEAD, "APPROVE")
+    visible = reviewer._visible_review(body)
+    assert visible.startswith("### For Wilson (Money-path)\n")
+    assert "**Safe to approve:** Yes. Only the sizing message changes." in visible
+    assert "**What it does:** Rounds paper trade sizes to whole units." in visible
+    assert "**What you will notice:** Paper trades show whole-unit sizes." in visible
+
+
+def test_wilson_section_never_says_safe_when_changes_are_requested(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    _ticket(monkeypatch, labels=["Money-path"])
+    call.return_value = _result(
+        _review(
+            verdict="approve",
+            findings=(_finding(severity="high", file=CI_PATH, line=1),),
+            wilson_brief=_brief(safe=True),
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    [(_, _, event, body)] = gh.posts
+    assert event == "REQUEST_CHANGES"
+    assert "**Safe to approve:** No." in reviewer._visible_review(body)
+
+
+def test_money_path_review_without_wilson_section_never_approves(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    _ticket(monkeypatch, labels=["Money-path"])
+    call.return_value = _result(_review(wilson_brief=None))
+    for _ in range(4):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert call.call_count == 3
+    [(_, _, event, body)] = gh.posts
+    assert event == "COMMENT" and body.startswith(reviewer.GIVE_UP_NOTICE_PREFIX)
+    assert _rows(db)[0].status == "error"
+
+
+def test_ticket_done_when_list_is_sent_and_reported(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    _ticket(
+        monkeypatch,
+        description="Why.\n\n## Done when\n1. Gate holds.\n2. Runbook updated.\n\n## Notes\nIgnore.",
+    )
+    call.return_value = _result(
+        _review(
+            done_when=(
+                reviewer.DoneWhenCheck(
+                    item="Gate holds.", status="met", evidence="ci.yml line 1"
+                ),
+                reviewer.DoneWhenCheck(
+                    item="Runbook updated.", status="after_merge", evidence=""
+                ),
+            )
+        )
+    )
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert payload["pr"]["ticket"]["done_when"] == (
+        "## Done when\n1. Gate holds.\n2. Runbook updated."
+    )
+    [(_, _, event, body)] = gh.posts
+    assert event == "APPROVE"
+    visible = reviewer._visible_review(body)
+    assert "- [met] Gate holds. — ci.yml line 1" in visible
+    assert "- [after merge] Runbook updated." in visible
+
+
+def test_review_that_skips_the_done_when_list_never_approves(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    _ticket(monkeypatch, description="**Done when**\n- Gate holds.")
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert not [post for post in gh.posts if post[2] == "APPROVE"]
+    assert _rows(db)[0].status != "approved"
+
+
+def test_ticket_unavailable_waits_without_spending_an_attempt(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(reviewer, "get_ticket_summary", Mock(return_value=None))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    call.assert_not_called()
+    assert not gh.posts
+    (row,) = _rows(db)
+    assert (row.status, row.attempts) == ("pending", 0)
+
+
+def test_ticket_is_read_with_room_for_its_done_when_list(sweep):
+    db, gh, _, call, _ = sweep
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    reviewer.get_ticket_summary.assert_called_with(
+        "AFX-7", max_description_chars=reviewer.MAX_TICKET_READ_CHARS
+    )
+
+
+def test_area_rules_are_sent_only_for_the_paths_they_cover(sweep):
+    db, gh, _, call, _ = sweep
+    gh.paths[7] = [{"filename": "tests/unit/test_x.py"}]
+    testing = '---\npaths:\n  - "tests/**"\n---\nUse make.'
+    migrations = "---\npaths:\n  - migrations/**\n---\nOne head."
+    everywhere = "No front matter: applies everywhere."
+    gh.rule_texts = {
+        ".claude/rules/testing.md": {BASE: testing, HEAD: testing + " Changed."},
+        ".claude/rules/migrations.md": {BASE: migrations, HEAD: migrations},
+        ".claude/rules/general.md": {BASE: everywhere, HEAD: everywhere},
+        ".claude/rules/new.md": {HEAD: "---\npaths:\n  - tests/**\n---\nNew."},
+        ".claude/rules/notes.txt": {BASE: "not a rule"},
+    }
+    call.return_value = _result(_review(reviewed_files=("tests/unit/test_x.py",)))
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    payload = json.loads(call.call_args.kwargs["user"])
+    assert set(payload["base_rules"]) == {
+        "CLAUDE.md",
+        ".claude/rules/testing.md",
+        ".claude/rules/general.md",
+        ".claude/rules/new.md",
+    }
+    assert payload["base_rules"][".claude/rules/new.md"] == ""
+    assert payload["head_rules"][".claude/rules/testing.md"].endswith("Changed.")
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        ("## Done when\n- A\n## Next\n- B", "## Done when\n- A"),
+        ("**Done when**\n1. A\n**Notes**\nx", "**Done when**\n1. A"),
+        ("### Done when:\n- A", "### Done when:\n- A"),
+        ("No list here.\nDone when it works.", None),
+        ("", None),
+    ],
+)
+def test_done_when_section_is_extracted(description, expected):
+    assert reviewer._done_when(description) == expected
+
+
+@pytest.mark.parametrize(
+    ("paths", "owned"),
+    [
+        ({"src/agentfx/core/policy.py"}, True),
+        ({"src/agentfx/core/policy.py.bak"}, False),
+        ({"deep/dir/secrets.env"}, True),
+        ({"src/agentfx/adapters/oanda/client.py"}, True),
+        ({"docs/readme.md"}, False),
+    ],
+)
+def test_code_owned_paths_follow_codeowners_patterns(paths, owned):
+    codeowners = (
+        "# comment\n"
+        "/src/agentfx/core/policy.py @widarecu\n"
+        "*.env @widarecu\n"
+        "src/agentfx/adapters/oanda/ @widarecu\n"
+        "malformed-line-without-owner\n"
+    )
+    assert reviewer._code_owned(paths, codeowners) is owned

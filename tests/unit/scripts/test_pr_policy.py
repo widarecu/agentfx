@@ -59,7 +59,8 @@ class FakeGitHub:
     def sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
 
-    def add_pr(self, number: int = 7, **kw) -> dict:
+    def add_pr(self, number: int = 7, *, reviewed: bool = True, **kw) -> dict:
+        """`reviewed`: the independent reviewer approved the head (AFX-243)."""
         pr = {
             "number": number,
             "state": "open",
@@ -82,6 +83,10 @@ class FakeGitHub:
         self.pulls[number] = pr
         self.reviews.setdefault(number, [])
         self.files.setdefault(number, [])
+        if reviewed:
+            self.review(
+                number, pp.DEFAULT_REVIEWER, "APPROVED", pr["head"]["sha"], "Bot"
+            )
         return pr
 
     def set_files(self, number: int, files: list[dict]) -> None:
@@ -550,34 +555,161 @@ class TestMoneyPath:
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
 
 
-class TestIndependentPipelineReview:
-    @pytest.fixture(autouse=True)
-    def _pipeline(self, gh, lin):
-        lin.add("AFX-1", "In Progress")
-        gh.add_pr()
-        gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
+class TestIndependentReview:
+    """AFX-243: every PR waits for the reviewer App's approval of its head
+    commit, or Wilson's; Money-path still also needs Wilson."""
 
-    def test_pending_disables_auto_merge(self, gh, lin, tmp_path):
+    NORMAL = [{"filename": "src/agentfx/core/metrics.py"}]
+    PIPELINE = [{"filename": ".github/workflows/ci.yml"}]
+    MONEY = [{"filename": "src/agentfx/services/paper_sizing.py"}]
+
+    @pytest.fixture(autouse=True)
+    def _pr(self, gh, lin):
+        lin.add("AFX-1", "In Progress")
+        gh.add_pr(reviewed=False)
+        gh.set_files(7, self.NORMAL)
+
+    @pytest.mark.parametrize("files", [NORMAL, PIPELINE], ids=["normal", "pipeline"])
+    def test_every_pr_waits_for_review_then_merges_on_bot_approval(
+        self, gh, lin, tmp_path, files
+    ):
+        gh.set_files(7, files)
         gh.pulls[7]["auto_merge"] = {"merge_method": "squash"}
         out = tmp_path / "out"
         assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_FAILED
-        assert gh.last["description"] == (
-            f"independent review pending on {HEAD[:7]} (pipeline paths changed)"
-        )
+        assert gh.last["description"] == f"independent review pending on {HEAD[:7]}"
         assert _outputs(out)["disable"] == "7"
         assert not any("/check-runs" in path for _, path in gh.calls)
 
-    def test_latest_bot_approval_allows_auto_merge_after_ci(self, gh, lin, tmp_path):
+        gh.pulls[7]["auto_merge"] = None  # the workflow turned it off
         gh.review(7, pp.DEFAULT_REVIEWER.upper(), "APPROVED", kind="Bot")
         gh.review(7, pp.DEFAULT_REVIEWER, "COMMENTED", kind="Bot")
-        out = tmp_path / "out"
-        assert _run(gh, lin, "--head-sha", HEAD, output=out) == pp.EXIT_OK
-        assert _outputs(out) == {
+        out2 = tmp_path / "out2"
+        assert _run(gh, lin, "--head-sha", HEAD, output=out2) == pp.EXIT_OK
+        assert _outputs(out2) == {
             "eligible": "true",
             "pr": "7",
             "sha": HEAD,
             "disable": "",
         }
+
+    def test_money_path_needs_wilson_even_with_bot_approval(self, gh, lin):
+        lin.add("AFX-1", "In Progress", labels=["Money-path"])
+        gh.set_files(7, self.MONEY)
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            "AFX-1 is Money-path: needs @widarecu's approval of the latest commit; "
+            f"independent review pending on {HEAD[:7]}"
+        )
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            "AFX-1 is Money-path: needs @widarecu's approval of the latest commit; "
+            f"independent review approved {HEAD[:7]}"
+        )
+        assert not any("/files?" in path for _, path in gh.calls)
+        gh.review(7, "widarecu", "APPROVED")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+    def test_money_path_wilson_approval_alone_merges_as_today(self, gh, lin):
+        lin.add("AFX-1", "In Progress", labels=["Money-path"])
+        gh.review(7, "widarecu", "APPROVED")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+    @pytest.mark.parametrize(
+        ("body", "why"),
+        [
+            (pp.pipeline_review.DIFF_NOTICE, "too large"),
+            (pp.pipeline_review.LEGACY_DIFF_NOTICE, "too large"),
+            (pp.pipeline_review.PROMPT_NOTICE, "prompt too large"),
+            (pp.pipeline_review.UNREADABLE_DIFF_NOTICE, "unreadable diff"),
+            (pp.pipeline_review.COST_NOTICE, "over the daily budget"),
+            (pp.pipeline_review.COVERAGE_NOTICE, "coverage not confirmed"),
+            (
+                "Independent review gave up on PR #7 at head-sh (invalid model review). "
+                "Wilson can approve this commit instead.",
+                "out of attempts",
+            ),
+            (
+                "Pipeline review gave up on PR #7. Wilson can approve this commit instead.",
+                "out of attempts",
+            ),
+        ],
+    )
+    def test_reviewer_gave_up_waits_for_wilson(self, gh, lin, body, why):
+        gh.review(7, pp.DEFAULT_REVIEWER, "COMMENTED", kind="Bot", body=body)
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            f"independent reviewer gave up on {HEAD[:7]} ({why}): "
+            "@widarecu can approve this commit"
+        )
+        gh.review(7, "widarecu", "APPROVED")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["Automated review is paused: ", "Automated pipeline review is paused: "],
+    )
+    def test_budget_pause_waits_for_wilson(self, gh, lin, prefix):
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER,
+            "COMMENTED",
+            kind="Bot",
+            body=prefix
+            + "daily cap until 2026-11-30 00:00 UTC; Wilson can approve instead.",
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            f"independent review paused on {HEAD[:7]}: @widarecu can approve this commit"
+        )
+
+    def test_superseded_pause_notice_no_longer_counts(self, gh, lin):
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER,
+            "COMMENTED",
+            kind="Bot",
+            body="Superseded by the independent review below.",
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == f"independent review pending on {HEAD[:7]}"
+
+    @pytest.mark.parametrize(
+        "prefix",
+        ["Independent review stopped after ", "Pipeline review stopped after "],
+    )
+    def test_three_rejections_on_earlier_commit_wait_for_wilson(self, gh, lin, prefix):
+        gh.review(7, pp.DEFAULT_REVIEWER, "CHANGES_REQUESTED", OLD, "Bot")
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER,
+            "COMMENTED",
+            OLD,
+            "Bot",
+            body=f"{prefix}3 rejections on PR #7. No further automated reviews will run.",
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"] == (
+            f"independent reviewer gave up on {HEAD[:7]} (stopped after repeated "
+            "rejections): @widarecu can approve this commit"
+        )
+        gh.review(7, "widarecu", "APPROVED")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
+
+    def test_wilson_authored_pr_the_reviewer_gave_up_on_merges_by_hand(self, gh, lin):
+        gh.pulls[7]["user"]["login"] = "widarecu"
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER,
+            "COMMENTED",
+            kind="Bot",
+            body=pp.pipeline_review.DIFF_NOTICE,
+        )
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert gh.last["description"].endswith("(too large): merge it by hand")
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
 
     @pytest.mark.parametrize(
         ("login", "kind", "sha"),
@@ -644,13 +776,6 @@ class TestIndependentPipelineReview:
         gh.pulls[7]["user"]["login"] = "Widarecu"
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
 
-    def test_bot_approval_never_replaces_money_path_approval(self, gh, lin):
-        lin.add("AFX-1", "In Progress", labels=["Money-path"])
-        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", kind="Bot")
-        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert "Money-path" in gh.last["description"]
-        assert not any("/files?" in path for _, path in gh.calls)
-
     @pytest.mark.parametrize("configured_by_flag", [False, True])
     def test_reviewer_login_is_configurable(
         self, gh, lin, monkeypatch, configured_by_flag
@@ -664,34 +789,18 @@ class TestIndependentPipelineReview:
             monkeypatch.setenv("PR_POLICY_REVIEWER", "custom[bot]")
         assert _run(gh, lin, "--pr", "7", *args) == pp.EXIT_OK
 
-    @pytest.mark.parametrize(
-        "filename",
-        [
-            "src/agentfx/__init__.py",
-            "src/agentfx/integrations/__init__.py",
-            "src/agentfx/integrations/linear_client.py",
-            "scripts/linear/bootstrap.py",
-            "Makefile",
-            "docker-compose.staging.yml",
-            "requirements.txt",
-            "requirements-api.txt",
-            "requirements-dev.txt",
-            "pyproject.toml",
-            "src/agentfx/services/agent_orchestrator.py",
-            "CLAUDE.md",
-            ".claude/rules/ci-and-branch-flow.md",
-            "planning/runbooks/delivery-pipeline.md",
-            "src/agentfx/agents/fleet/llm.py",
-            "src/agentfx/agents/fleet/github_app.py",
-            "src/agentfx/agents/fleet/pe_workspace.py",
-            "src/agentfx/api/models/pr_review_run.py",
-        ],
-    )
-    def test_reviewer_dependencies_require_independent_review(self, gh, lin, filename):
-        gh.set_files(7, [{"filename": filename}])
+    def test_status_fits_github_limit(self, gh, lin):
+        lin.add("AFX-1", "In Progress", labels=["Money-path"])
+        gh.review(
+            7,
+            pp.DEFAULT_REVIEWER,
+            "COMMENTED",
+            kind="Bot",
+            body=pp.pipeline_review.COVERAGE_NOTICE,
+        )
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert pp.REVIEW_PENDING_PHRASE in gh.last["description"]
         assert len(gh.last["description"]) <= 140
+        assert gh.last["description"].startswith("AFX-1 is Money-path: needs")
 
     def test_all_pipeline_path_rules_exist_in_repo(self):
         root = Path(__file__).resolve().parents[3]
@@ -701,69 +810,25 @@ class TestIndependentPipelineReview:
             else:
                 assert (root / rule).exists(), f"missing pipeline path rule: {rule}"
 
-    def test_non_pipeline_paths_do_not_require_review(self, gh, lin):
-        gh.set_files(
-            7,
-            [
-                {"filename": "scripts/pr_policy.py.bak"},
-                {"filename": "src/agentfx/core/metrics.py"},
-                {"filename": "src/agentfx/api/core/config.py"},
-                {"filename": "docs/requirements.txt"},
-                {"filename": "docs/CLAUDE.md"},
-                {"filename": ".github-example/ci.yml"},
-            ],
-        )
-        assert _run(gh, lin, "--pr", "7") == pp.EXIT_OK
-
-    @pytest.mark.parametrize(
-        ("filename", "previous"),
-        [
-            ("docs/ci.yml", ".github/workflows/ci.yml"),
-            ("Dockerfile", "docs/Dockerfile"),
-        ],
-    )
-    def test_pipeline_rename_on_later_page_requires_review(
-        self, gh, lin, filename, previous
-    ):
-        gh.set_files(
-            7,
-            [{"filename": f"docs/{i}.md"} for i in range(100)]
-            + [
-                {
-                    "status": "renamed",
-                    "filename": filename,
-                    "previous_filename": previous,
-                }
-            ],
-        )
-        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert ("GET", "/pulls/7/files?per_page=100&page=2") in gh.calls
-        assert "independent review pending" in gh.last["description"]
-
-    @pytest.mark.parametrize(
-        ("listed", "reported"),
-        [(1, 2), (3000, 3000), (3000, 3001), (1, None)],
-        ids=["truncated", "at-cap", "above-cap", "unknown-count"],
-    )
-    def test_incomplete_file_list_requires_review(self, gh, lin, listed, reported):
-        gh.set_files(7, [{"filename": f"docs/{i}.md"} for i in range(listed)])
-        gh.pulls[7]["changed_files"] = reported
-        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert "independent review pending" in gh.last["description"]
-        assert ("GET", "/pulls/7/files?per_page=100&page=31") not in gh.calls
-
     def test_unreadable_files_fail_closed(self, gh, lin):
         gh.fail_on = "/files?"
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_ERROR
         assert gh.last["state"] == "error"
 
-    def test_decision_marks_when_pipeline_review_applies(self, gh):
-        decision = pp.Decision(True, "active ticket")
-        result = pp.evaluate_pipeline_review(
-            decision, gh.pulls[7], gh.files[7], [], "widarecu", pp.DEFAULT_REVIEWER
+    def test_evaluate_review_leaves_failed_decisions_alone(self, gh):
+        failed = pp.Decision(False, "AFX-1 is Backlog")
+        assert (
+            pp.evaluate_review(failed, gh.pulls[7], [], "widarecu", pp.DEFAULT_REVIEWER)
+            is failed
         )
-        assert result.pipeline_review and not result.ok
-        assert not decision.pipeline_review
+        result = pp.evaluate_review(
+            pp.Decision(True, "active ticket"),
+            gh.pulls[7],
+            [],
+            "widarecu",
+            pp.DEFAULT_REVIEWER,
+        )
+        assert not result.ok and result.reason.startswith(pp.REVIEW_PENDING_PHRASE)
 
 
 class TestEligibilityAndScope:
@@ -929,6 +994,7 @@ class TestMigrationBranches:
 
         updated = "second-with-main"
         gh.pulls[7]["head"]["sha"] = updated
+        gh.review(7, pp.DEFAULT_REVIEWER, "APPROVED", updated, "Bot")
         gh.ci[updated] = "failure"  # CI sees both migrations on the same parent.
         assert _run(gh, lin, "--pr", "7", output=out) == pp.EXIT_OK
         assert _outputs(out)["eligible"] == "false"
@@ -1256,11 +1322,26 @@ class TestSweep:
         assert lin.calls == []
 
     def test_clean_pr_with_current_status_is_left(self, gh, lin):
+        lin.add("AFX-1", "In Review")
         _run(gh, lin, "--pr", "7")
         before = len(gh.calls)
         assert _run(gh, lin, "--sweep") == pp.EXIT_OK
         assert len(gh.statuses) == 1
         assert not any("/reviews" in path for _, path in gh.calls[before:])
+
+    def test_money_path_waiting_pr_with_newer_review_is_rechecked(self, gh, lin):
+        gh.now = "2026-11-26T09:40:00Z"
+        assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
+        assert pp.MONEY_PATH_WAIT_PHRASE in gh.last["description"]
+        gh.now = "2026-11-26T09:42:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 1
+        gh.now = "2026-11-26T09:43:00Z"
+        gh.review(7, "widarecu", "APPROVED")
+        gh.now = "2026-11-26T09:45:00Z"
+        assert _run(gh, lin, "--sweep") == pp.EXIT_OK
+        assert len(gh.statuses) == 2
+        assert gh.last["state"] == "success"
 
     def test_conflict_status_cleared_without_a_push_is_rechecked(self, gh, lin):
         self._conflict(gh)
@@ -1349,6 +1430,7 @@ class TestSweep:
     ):
         """AFX-194: a missed review relay on a clean pipeline PR is caught by sweep."""
         lin.add("AFX-1", "In Review")
+        gh.reviews[7].clear()
         gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
         gh.now = "2026-11-26T09:40:00Z"
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
@@ -1377,6 +1459,7 @@ class TestSweep:
 
     def test_sweep_reports_reviewer_give_up_then_accepts_human_approval(self, gh, lin):
         lin.add("AFX-1", "In Review")
+        gh.reviews[7].clear()
         gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
         gh.now = "2026-11-26T09:40:00Z"
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
@@ -1394,7 +1477,8 @@ class TestSweep:
         assert _run(gh, lin, "--sweep") == pp.EXIT_FAILED
         assert gh.last["state"] == "failure"
         assert gh.last["description"] == (
-            f"independent reviewer gave up on {HEAD[:7]}: @widarecu can approve this commit"
+            f"independent reviewer gave up on {HEAD[:7]} (out of attempts): "
+            "@widarecu can approve this commit"
         )
 
         gh.now = "2026-11-26T09:46:00Z"
@@ -1407,6 +1491,7 @@ class TestSweep:
         self, gh, lin
     ):
         lin.add("AFX-1", "In Review")
+        gh.reviews[7].clear()
         gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
         gh.now = "2026-11-26T09:40:00Z"
         gh.review(7, pp.DEFAULT_REVIEWER, "CHANGES_REQUESTED", kind="Bot")
@@ -1426,6 +1511,7 @@ class TestSweep:
     ):
         """Prefix stays intact under GitHub's 140-char status cap so sweep still matches."""
         lin.add("AFX-1", "In Review")
+        gh.reviews[7].clear()
         gh.set_files(7, [{"filename": ".github/workflows/ci.yml"}])
         gh.now = "2026-11-26T09:40:00Z"
         long_desc = (
