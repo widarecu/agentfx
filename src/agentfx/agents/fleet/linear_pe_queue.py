@@ -867,7 +867,9 @@ def post_ticket_comment(issue_identifier: str, body: str) -> bool:
     return bool(issue_id and _comment(client, issue_id=issue_id, body=body))
 
 
-def get_ticket_summary(issue_identifier: str) -> dict[str, Any] | None:
+def get_ticket_summary(
+    issue_identifier: str, *, max_description_chars: int = MAX_COMMENT_CHARS
+) -> dict[str, Any] | None:
     """Best-effort read of a ticket's title, state, labels, and truncated description."""
     ok, _ = _linear_enabled()
     if not ok:
@@ -905,7 +907,7 @@ def get_ticket_summary(issue_identifier: str) -> dict[str, Any] | None:
             for n in (issue.get("labels") or {}).get("nodes") or []
             if isinstance(n, dict) and n.get("name")
         ],
-        "description": (issue.get("description") or "").strip()[:MAX_COMMENT_CHARS],
+        "description": (issue.get("description") or "").strip()[:max_description_chars],
     }
 
 

@@ -8,8 +8,11 @@ A PR passes when:
   4. if the ticket carries the Money-path label, Wilson's latest review
      is an approval of the PR's current head commit, and
   5. if it touches migrations, its branch includes the current main, and
-  6. if it changes delivery pipeline paths, the independent reviewer App
-     or Wilson has approved the current head commit.
+  6. the independent reviewer App or Wilson has approved the current head
+     commit (every PR, AFX-243). The reviewer's approval does not replace
+     Wilson's on a Money-path PR; when the reviewer can't review a commit
+     (too large, out of attempts, paused on its budget, or stopped after
+     repeated rejections) the status says why and waits for Wilson.
 
 Anything missing, ambiguous, unknown or unreachable fails closed, and so
 does a head commit shared by more than one open PR (one commit status
@@ -58,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agentfx.integrations import delivery_reconcile as dr  # noqa: E402
 from agentfx.integrations import linear_delivery as ld  # noqa: E402
 from agentfx.integrations import pipeline_paths  # noqa: E402
-from agentfx.integrations.pipeline_review import GIVE_UP_NOTICE_PREFIX  # noqa: E402
+from agentfx.integrations import pipeline_review  # noqa: E402
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -77,6 +80,14 @@ DEFAULT_APPROVER = "widarecu"
 REVIEW_PENDING_PHRASE = "independent review pending"
 REVIEW_CHANGES_PHRASE = "independent review requested changes"
 REVIEW_GAVE_UP_PHRASE = "independent reviewer gave up"
+REVIEW_PAUSED_PHRASE = "independent review paused"
+REVIEW_PHRASES = (
+    REVIEW_PENDING_PHRASE,
+    REVIEW_CHANGES_PHRASE,
+    REVIEW_GAVE_UP_PHRASE,
+    REVIEW_PAUSED_PHRASE,
+)
+MONEY_PATH_WAIT_PHRASE = "is Money-path: needs"
 MIGRATIONS_CURRENT_PHRASE = "migration branch includes main"
 GITHUB_API = "https://api.github.com"
 CODEOWNERS_PATH = Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
@@ -101,7 +112,6 @@ class Decision:
     reason: str
     ticket: str | None = None
     money_path: bool = False
-    pipeline_review: bool = False
 
 
 def ticket_ids(*texts: str | None) -> list[str]:
@@ -160,8 +170,63 @@ def approved_by(reviews: Iterable[dict], approver: str, head_sha: str) -> bool:
     )
 
 
+def review_state(
+    pr: dict, reviews: list[dict], approver: str, reviewer: str
+) -> tuple[bool, str]:
+    """Whether the head commit has its independent review (reviewer App or
+    Wilson), and a status phrase saying where the review stands."""
+    head = pr["head"]["sha"]
+    short = head[:7]
+    author = ((pr.get("user") or {}).get("login") or "").lower()
+    if author and author != approver.lower() and approved_by(reviews, approver, head):
+        return True, f"@{approver} approved {short}"
+    if author and author == reviewer.lower():
+        return False, "reviewer is the PR author: review does not count"
+    fallback = (
+        "merge it by hand"
+        if author == approver.lower()
+        else f"@{approver} can approve this commit"
+    )
+    latest = _latest_verdict(reviews, reviewer, "Bot")
+    at_head = bool(author and latest and latest.get("commit_id") == head)
+    if at_head and latest["state"] == "APPROVED":  # type: ignore[index]
+        return True, f"independent review approved {short}"
+    notices = [
+        review.get("body") or ""
+        for review in reviews
+        if review.get("state") == "COMMENTED"
+        and (user := review.get("user") or {}).get("type") == "Bot"
+        and (user.get("login") or "").lower() == reviewer.lower()
+    ]
+    if any(pipeline_review.is_escalation_notice(body) for body in notices):
+        return False, (
+            f"{REVIEW_GAVE_UP_PHRASE} on {short} (stopped after repeated "
+            f"rejections): {fallback}"
+        )
+    if at_head and latest["state"] == "CHANGES_REQUESTED":  # type: ignore[index]
+        return False, f"{REVIEW_CHANGES_PHRASE} on {short}"
+    head_notices = [
+        review.get("body") or ""
+        for review in reviews
+        if review.get("state") == "COMMENTED"
+        and review.get("commit_id") == head
+        and (user := review.get("user") or {}).get("type") == "Bot"
+        and (user.get("login") or "").lower() == reviewer.lower()
+    ]
+    for body in reversed(head_notices):
+        if why := pipeline_review.cannot_review_reason(body):
+            return False, f"{REVIEW_GAVE_UP_PHRASE} on {short} ({why}): {fallback}"
+        if pipeline_review.is_pause_notice(body):
+            return False, f"{REVIEW_PAUSED_PHRASE} on {short}: {fallback}"
+    return False, f"{REVIEW_PENDING_PHRASE} on {short}"
+
+
 def evaluate(
-    pr: dict, reviews: list[dict], linear: ld.LinearClient, approver: str
+    pr: dict,
+    reviews: list[dict],
+    linear: ld.LinearClient,
+    approver: str,
+    reviewer: str = DEFAULT_REVIEWER,
 ) -> Decision:
     """Policy decision for one PR. Linear API failures propagate."""
     ids = ticket_ids(pr.get("title"), (pr.get("head") or {}).get("ref"))
@@ -201,56 +266,37 @@ def evaluate(
             money_path=True,
         )
     if money and not approved_by(reviews, approver, pr["head"]["sha"]):
+        _, review = review_state(pr, reviews, approver, reviewer)
+        # The Money-path sentence already says Wilson must approve; drop the
+        # review's own fallback so the status fits GitHub's 140 characters.
+        review = review.removesuffix(f": @{approver} can approve this commit")
         return Decision(
             False,
-            f"{ident} is Money-path: needs @{approver}'s approval of the latest commit",
+            f"{ident} {MONEY_PATH_WAIT_PHRASE} @{approver}'s approval of the latest "
+            f"commit; {review}",
             ident,
             money_path=True,
         )
     return Decision(True, f"{ident} is {issue.state}", ident, money_path=money)
 
 
-def evaluate_pipeline_review(
+def evaluate_review(
     decision: Decision,
     pr: dict,
-    files: list[dict],
     reviews: list[dict],
     approver: str,
     reviewer: str,
 ) -> Decision:
-    """Apply independent review to a PR that passed the ticket and Money-path rules."""
-    if not decision.ok or not pipeline_paths.touches_pipeline(
-        files, pr.get("changed_files")
-    ):
+    """Hold a PR that passed every other rule until its head commit has an
+    independent review: the reviewer App's approval or Wilson's (AFX-243)."""
+    if not decision.ok:
         return decision
-    head = pr["head"]["sha"]
-    author = ((pr.get("user") or {}).get("login") or "").lower()
-    decision = replace(decision, pipeline_review=True)
-    if author and author != approver.lower() and approved_by(reviews, approver, head):
-        return decision
-    if author and author == reviewer.lower():
-        return replace(
-            decision,
-            ok=False,
-            reason="reviewer is the PR author: review does not count",
-        )
-    reason = f"{REVIEW_PENDING_PHRASE} on {head[:7]} (pipeline paths changed)"
-    latest = _latest_verdict(reviews, reviewer, "Bot")
-    if author and latest and latest.get("commit_id") == head:
-        if latest["state"] == "APPROVED":
-            return decision
-        if latest["state"] == "CHANGES_REQUESTED":
-            reason = f"{REVIEW_CHANGES_PHRASE} on {head[:7]}"
-    if any(
-        review.get("state") == "COMMENTED"
-        and review.get("commit_id") == head
-        and (user := review.get("user") or {}).get("type") == "Bot"
-        and (user.get("login") or "").lower() == reviewer.lower()
-        and (review.get("body") or "").startswith(GIVE_UP_NOTICE_PREFIX)
-        for review in reviews
-    ):
-        reason = f"{REVIEW_GAVE_UP_PHRASE} on {head[:7]}: @{approver} can approve this commit"
-    return replace(decision, ok=False, reason=reason)
+    ok, reason = review_state(pr, reviews, approver, reviewer)
+    # A pass names the approval, so the sweep can tell it from a pass
+    # written before every PR needed one.
+    return replace(
+        decision, ok=ok, reason=f"{decision.reason}; {reason}" if ok else reason
+    )
 
 
 def touches_migrations(files: list[dict], changed_files: object) -> bool:
@@ -505,9 +551,10 @@ def needs_recheck(
     github: GitHub, pr: dict, main_sha: str | None, main_moved_at: str | None
 ) -> bool:
     """Sweep: True when the PR's `pr-policy` status may be out of date with
-    its migration base, conflict or pipeline-review state: never checked;
-    says conflicted but no longer is; clean with an unresolved pipeline-review
-    status and a review submitted since (missed relay); conflicted, the
+    its migration base, conflict or review state: never checked;
+    says conflicted but no longer is; passed without naming an independent
+    approval (written before AFX-243); clean with an unresolved review or
+    Money-path status and a review submitted since (missed relay); conflicted, the
     status doesn't say so and `main` moved since it was written; or
     conflicted and reviewed since (the relay never ran). Each re-check
     writes a newer status, so none of these repeats by itself."""
@@ -528,8 +575,13 @@ def needs_recheck(
     if mergeable is True:
         if says_conflict:
             return True
-        if description.startswith(
-            (REVIEW_PENDING_PHRASE, REVIEW_CHANGES_PHRASE, REVIEW_GAVE_UP_PHRASE)
+        if status.get("state") == "success" and (
+            f"approved {pr['head']['sha'][:7]}" not in description
+        ):
+            return True  # passed before every PR needed an independent review
+        if (
+            description.startswith(REVIEW_PHRASES)
+            or MONEY_PATH_WAIT_PHRASE in description
         ):
             return _has_review_after(github, pr["number"], written)
         return False
@@ -582,7 +634,7 @@ def check(
             decision = Decision(False, f"head commit is also the head of {others}")
         else:
             reviews = github.reviews(number)
-            decision = evaluate(pr, reviews, linear, approver)
+            decision = evaluate(pr, reviews, linear, approver, reviewer)
             if decision.ok:
                 files = github.files(number)
                 migrations = touches_migrations(files, pr.get("changed_files"))
@@ -595,8 +647,8 @@ def check(
                         "branch, resolve any migration heads, and push to rerun CI.",
                     )
                 else:
-                    decision = evaluate_pipeline_review(
-                        decision, pr, files, reviews, approver, reviewer
+                    decision = evaluate_review(
+                        decision, pr, reviews, approver, reviewer
                     )
                     if migrations and decision.ok:
                         decision = replace(

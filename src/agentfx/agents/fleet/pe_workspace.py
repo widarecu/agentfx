@@ -66,7 +66,7 @@ from sqlalchemy.orm import Session
 from agentfx.agents.fleet import github_app
 from agentfx.api.core.config import settings
 from agentfx.api.models import AgentWorkspaceRun, AgentWorkspaceRunStatus
-from agentfx.integrations import linear_agent_api, pipeline_paths
+from agentfx.integrations import linear_agent_api
 
 logger = logging.getLogger(__name__)
 
@@ -2240,7 +2240,7 @@ class PrCiStatus:
     pr_url: str = ""
     failed_checks: tuple[dict[str, str], ...] = ()
     reason: str = ""
-    pipeline_review_pending: bool = False
+    review_pending: bool = False
 
 
 _CI_REQUIRED_CHECK_NAME = "CI required"
@@ -2416,10 +2416,8 @@ class BranchPrFinder:
                 ci_state="passed",
                 head_sha=head_sha,
                 pr_url=pr_url,
-                pipeline_review_pending=settings.AGENT_REVIEWER_ENABLED
-                and self._pipeline_review_pending(
-                    pr_number, head_sha, pr_data.get("changed_files"), headers
-                ),
+                review_pending=settings.AGENT_REVIEWER_ENABLED
+                and self._review_pending(pr_number, head_sha, headers),
             )
 
         # Collect details from every failed check run on this SHA so the
@@ -2488,20 +2486,10 @@ class BranchPrFinder:
             page += 1
         return items
 
-    def _pipeline_review_pending(
-        self,
-        pr_number: int,
-        head_sha: str,
-        changed_files: object,
-        headers: dict[str, str],
+    def _review_pending(
+        self, pr_number: int, head_sha: str, headers: dict[str, str]
     ) -> bool:
-        files = self._pull_items(
-            pr_number, "files", headers, limit=pipeline_paths.GITHUB_PR_FILE_LIMIT
-        )
-        if files is not None and not pipeline_paths.touches_pipeline(
-            files, changed_files
-        ):
-            return False
+        """Every PR waits for the independent reviewer's verdict (AFX-243)."""
         login = settings.AGENT_REVIEWER_GITHUB_LOGIN.strip().casefold()
         reviews = self._pull_items(pr_number, "reviews", headers)
         for review in reversed(reviews or []):
@@ -3344,7 +3332,7 @@ def poll_open_pr_ci(
         if not ci.ok or ci.ci_state == "pending":
             continue
 
-        if ci.ci_state == "passed" and ci.pipeline_review_pending:
+        if ci.ci_state == "passed" and ci.review_pending:
             continue
 
         if ci.ci_state in ("passed", "closed"):
