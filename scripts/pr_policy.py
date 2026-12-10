@@ -267,6 +267,9 @@ def evaluate(
         )
     if money and not approved_by(reviews, approver, pr["head"]["sha"]):
         _, review = review_state(pr, reviews, approver, reviewer)
+        # The Money-path sentence already says Wilson must approve; drop the
+        # review's own fallback so the status fits GitHub's 140 characters.
+        review = review.removesuffix(f": @{approver} can approve this commit")
         return Decision(
             False,
             f"{ident} {MONEY_PATH_WAIT_PHRASE} @{approver}'s approval of the latest "

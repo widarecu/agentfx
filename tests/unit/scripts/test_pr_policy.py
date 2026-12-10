@@ -800,7 +800,11 @@ class TestIndependentReview:
             body=pp.pipeline_review.COVERAGE_NOTICE,
         )
         assert _run(gh, lin, "--pr", "7") == pp.EXIT_FAILED
-        assert len(gh.last["description"]) <= 140
+        assert gh.last["description"] == (
+            "AFX-1 is Money-path: needs @widarecu's approval of the latest commit; "
+            f"independent reviewer gave up on {HEAD[:7]} (coverage not confirmed)"
+        )
+        assert len("AFX-9999" + gh.last["description"][5:]) <= 140
         assert gh.last["description"].startswith("AFX-1 is Money-path: needs")
 
     def test_all_pipeline_path_rules_exist_in_repo(self):
