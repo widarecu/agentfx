@@ -12,10 +12,16 @@ round-trip for every knob the modal exposes.
 
 from __future__ import annotations
 
+import signal
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from unittest.mock import Mock, call
 
 import pytest
 
+from agentfx.api.core.config import settings
+from agentfx.api.models import EvolutionRunStatus
+from agentfx.api.workers import evolution_runner
 from agentfx.api.workers.evolution_runner import (
     DataWindowNotCoveredError,
     _assert_window_covered,
@@ -25,6 +31,68 @@ from agentfx.api.workers.evolution_runner import (
     _seal_final_holdout,
     _was_window_explicitly_pinned,
 )
+
+
+def test_worker_uses_run_budget_plus_wall_clock_grace_and_clears_timer(monkeypatch):
+    monkeypatch.setattr(settings, "EVOLUTION_WORKER_GRACE_SECONDS", 7200)
+    timer = Mock()
+    handler = Mock()
+    monkeypatch.setattr(evolution_runner.signal, "setitimer", timer)
+    monkeypatch.setattr(evolution_runner.signal, "signal", handler)
+    lock = Mock(return_value=nullcontext((True, None)))
+    monkeypatch.setattr(evolution_runner, "worker_lock", lock)
+
+    def run_loop():
+        assert timer.call_args_list == [
+            call(signal.ITIMER_REAL, 7200),
+            call(signal.ITIMER_REAL, 36000),
+        ]
+        raise RuntimeError("worker error")
+
+    orchestrator = Mock(run_loop=run_loop)
+    orchestrator.stop_conditions = _build_stop_conditions(
+        {"max_wall_clock_seconds": 28800}
+    )
+    monkeypatch.setattr(
+        evolution_runner,
+        "_run_owned_evolution",
+        lambda *_: evolution_runner._run_with_wall_clock_backstop(
+            orchestrator, settings.EVOLUTION_WORKER_GRACE_SECONDS
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="worker error"):
+        evolution_runner._subprocess_entry("run")
+
+    handler.assert_called_once_with(signal.SIGALRM, signal.SIG_DFL)
+    timer.assert_called_with(signal.ITIMER_REAL, 0)
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"),
+    [
+        (EvolutionRunStatus.QUEUED, "startup_timeout"),
+        (EvolutionRunStatus.RUNNING, "wall_clock_backstop"),
+    ],
+)
+def test_watchdog_reports_deadline_instead_of_generic_crash(
+    monkeypatch, status, reason
+):
+    from agentfx.api.core import database
+    from agentfx.api.services import evolution
+
+    db = Mock()
+    run = Mock(status=status, process_pid=123)
+    monkeypatch.setattr(database, "SessionLocal", Mock(return_value=db))
+    monkeypatch.setattr(evolution, "get_run", Mock(return_value=run))
+    monkeypatch.setattr(evolution_runner, "try_recovery_lock", Mock(return_value=True))
+
+    exit_code = -signal.SIGALRM
+    evolution_runner._mark_run_failed_after_crash("run", exit_code, pid=123)
+
+    assert run.status == EvolutionRunStatus.FAILED
+    assert run.stop_reason == f"{reason} (exit_code={exit_code})"
+    db.commit.assert_called_once()
 
 
 def test_min_cagr_pct_round_trips_from_config_dict():

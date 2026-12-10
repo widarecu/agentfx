@@ -19,7 +19,7 @@ from agentfx.agents.evolution.runner import (
 
 
 class TestResourceLimits:
-    def test_defaults_are_six_gib_and_six_hours(self, monkeypatch) -> None:
+    def test_default_is_six_gib(self, monkeypatch) -> None:
         """Default RLIMIT_AS is 6 GiB. Was 2 GiB historically — too
         tight for Railway-class boxes whose larger CPU count triggers
         more glibc malloc arenas at import time, blowing the cap
@@ -28,7 +28,6 @@ class TestResourceLimits:
         monkeypatch.delenv("EVOLUTION_CHILD_MAX_RAM_GB", raising=False)
         limits = ResourceLimits()
         assert limits.max_ram_bytes == 6 * 1024 * 1024 * 1024
-        assert limits.max_cpu_seconds == 6 * 3600
 
     def test_env_override(self, monkeypatch) -> None:
         """Operators can raise/lower the cap without a code change via
@@ -51,9 +50,8 @@ class TestResourceLimits:
         assert limits.max_ram_bytes == 6 * 1024 * 1024 * 1024
 
     def test_custom_limits(self) -> None:
-        limits = ResourceLimits(max_ram_bytes=512 * 1024 * 1024, max_cpu_seconds=60)
+        limits = ResourceLimits(max_ram_bytes=512 * 1024 * 1024)
         assert limits.max_ram_bytes == 512 * 1024 * 1024
-        assert limits.max_cpu_seconds == 60
 
 
 class TestApplyResourceLimits:
@@ -63,13 +61,7 @@ class TestApplyResourceLimits:
         with pytest.raises(ValueError, match="max_ram_bytes"):
             apply_resource_limits(ResourceLimits(max_ram_bytes=-1))
 
-    def test_rejects_zero_or_negative_cpu(self) -> None:
-        with pytest.raises(ValueError, match="max_cpu_seconds"):
-            apply_resource_limits(ResourceLimits(max_cpu_seconds=0))
-        with pytest.raises(ValueError, match="max_cpu_seconds"):
-            apply_resource_limits(ResourceLimits(max_cpu_seconds=-10))
-
-    def test_calls_setrlimit_for_both_caps(self) -> None:
+    def test_default_worker_does_not_cap_aggregate_cpu_time(self) -> None:
         # Pretend the existing hard limits are infinity so the helper
         # uses our requested values verbatim.
         with (
@@ -79,15 +71,11 @@ class TestApplyResourceLimits:
             ),
             patch("resource.setrlimit") as mock_setrlimit,
         ):
-            apply_resource_limits(
-                ResourceLimits(max_ram_bytes=1_000_000_000, max_cpu_seconds=3600)
-            )
+            apply_resource_limits(ResourceLimits(max_ram_bytes=1_000_000_000))
 
-        # Should call setrlimit twice — once for RLIMIT_AS, once for RLIMIT_CPU
-        assert mock_setrlimit.call_count == 2
-        which = [call.args[0] for call in mock_setrlimit.call_args_list]
-        assert resource.RLIMIT_AS in which
-        assert resource.RLIMIT_CPU in which
+        mock_setrlimit.assert_called_once_with(
+            resource.RLIMIT_AS, (1_000_000_000, resource.RLIM_INFINITY)
+        )
 
     def test_clamps_to_existing_hard_limit(self) -> None:
         # If the existing hard limit is *lower* than requested, we must
@@ -100,9 +88,7 @@ class TestApplyResourceLimits:
             ),
             patch("resource.setrlimit") as mock_setrlimit,
         ):
-            apply_resource_limits(
-                ResourceLimits(max_ram_bytes=2_000_000_000, max_cpu_seconds=3600)
-            )
+            apply_resource_limits(ResourceLimits(max_ram_bytes=2_000_000_000))
 
         ram_call = next(
             c for c in mock_setrlimit.call_args_list if c.args[0] == resource.RLIMIT_AS

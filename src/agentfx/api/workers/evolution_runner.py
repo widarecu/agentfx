@@ -4,16 +4,16 @@
 run is created. It spawns a child process via `multiprocessing.Process`
 that:
 
-1. Opens its own DB session (the parent's can't cross the fork)
-2. Applies `resource.setrlimit()` caps for RAM + CPU
+1. Arms a startup deadline and applies an address-space cap
+2. Opens its own DB session
 3. Loads the run config
 4. Builds the orchestrator with real persister + LLM injector + validator
-5. Calls `orchestrator.run_loop()`
+5. Gives the orchestrator its run budget plus wall-clock grace, then calls `run_loop()`
 6. Exits
 
 The parent records the child's PID for diagnostics. The child checks the
 persisted run status for manual stops. On non-zero child exit, the parent
-marks the run FAILED with `stop_reason='process_crashed'`.
+marks the run FAILED with a reason based on the exit code and run state.
 
 `recover_queued_evolution_runs()` is wired into the FastAPI lifespan and
 fires at app startup. It re-schedules QUEUED runs and resets orphaned
@@ -25,13 +25,18 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import signal
 import threading
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from agentfx.agents.evolution import ResourceLimits, apply_resource_limits
 from agentfx.core.position_sizing import configured_leverage
 
 from .ownership import try_recovery_lock, worker_lock
+
+if TYPE_CHECKING:
+    from agentfx.agents.orchestrator import LoopSummary, OrchestratorAgent
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +45,6 @@ logger = logging.getLogger(__name__)
 # the FastAPI event loop + threads, which causes hangs and exhausted DB
 # connections in the child. Spawn gives a clean Python process.
 _MP_CONTEXT = multiprocessing.get_context("spawn")
-
-# How often the parent-side watchdog checks subprocess liveness. Cheap
-# (a single Process.is_alive() call), so polling every few seconds is fine.
-_WATCHDOG_POLL_SECONDS = 5.0
-
 
 # ─────────────────────────────────────────────────────────────────────────
 # Public entry points
@@ -58,10 +58,8 @@ def schedule_run(run_id: str) -> None:
     starting the child; child completion is observed via the run row's
     status (the child writes its own status updates).
 
-    A daemon watchdog thread polls `proc.is_alive()` every
-    `_WATCHDOG_POLL_SECONDS`. When the child exits, the watchdog reaps
-    it (preventing zombie accumulation) and — if the run row is still
-    marked RUNNING — flips it to FAILED with `stop_reason='process_crashed'`.
+    A daemon watchdog thread waits for and reaps the child. On a nonzero
+    exit, it marks any still-active run as FAILED.
     The watchdog is the safety net for crashes where the child can't
     update its own DB row (SIGKILL, segfault, hard OOM, anthropic SDK
     deadlock followed by external kill, etc.).
@@ -122,17 +120,18 @@ def _mark_run_failed_after_crash(
             }:
                 pre_init = run.status == EvolutionRunStatus.QUEUED
                 run.status = EvolutionRunStatus.FAILED
-                # Both reasons + " (exit_code=NNN)" must fit in the
-                # `varchar(40)` `stop_reason` column. The shortened
-                # `crashed_pre_init` variant keeps the whole string
-                # well under 40 chars even for negative exit codes.
-                reason = "crashed_pre_init" if pre_init else "process_crashed"
+                # The reason plus exit code must fit in varchar(40).
+                if exit_code == -signal.SIGALRM:
+                    reason = "startup_timeout" if pre_init else "wall_clock_backstop"
+                else:
+                    reason = "crashed_pre_init" if pre_init else "process_crashed"
                 run.stop_reason = f"{reason} (exit_code={exit_code})"
                 run.completed_at = datetime.now(UTC)
                 db.commit()
                 logger.error(
-                    "watchdog: marked run %s FAILED (child exit_code=%s, was_in=%s)",
+                    "watchdog: marked run %s FAILED (%s, child exit_code=%s, was_in=%s)",
                     run_id,
+                    reason,
                     exit_code,
                     "QUEUED" if pre_init else "RUNNING",
                 )
@@ -548,11 +547,30 @@ def _build_stop_conditions(stop_dict: dict):
 
 
 def _subprocess_entry(run_id: str) -> None:
+    from agentfx.api.core.config import settings
     from agentfx.api.core.database import engine
 
-    with worker_lock(engine, f"agentfx:evolution:{run_id}") as (owned, connection):
-        if owned:
-            _run_owned_evolution(run_id, connection)
+    # Use the OS's default action so the deadline can interrupt even stuck
+    # native code that never yields to a Python signal handler.
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, settings.EVOLUTION_WORKER_GRACE_SECONDS)
+    try:
+        with worker_lock(engine, f"agentfx:evolution:{run_id}") as (owned, connection):
+            if owned:
+                _run_owned_evolution(run_id, connection)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def _run_with_wall_clock_backstop(
+    orchestrator: OrchestratorAgent, grace_seconds: int
+) -> LoopSummary:
+    # The cooperative stop is checked between generations. Leave time to
+    # finish the current generation and validate the candidates.
+    timeout = orchestrator.stop_conditions.max_wall_clock_seconds + grace_seconds
+    signal.setitimer(signal.ITIMER_REAL, timeout)
+    logger.info("armed evolution wall-clock backstop for %d seconds", timeout)
+    return orchestrator.run_loop()
 
 
 def _run_owned_evolution(run_id: str, owner_connection) -> None:
@@ -560,11 +578,11 @@ def _run_owned_evolution(run_id: str, owner_connection) -> None:
 
     Steps:
     1. Configure logging (the spawn context loses the parent's logger)
-    2. Apply resource limits (RAM + CPU caps)
+    2. Apply the address-space cap
     3. Open a fresh DB session
     4. Load the run config
     5. Build orchestrator dependencies (persister, validator, LLM injector)
-    6. Run the loop
+    6. Run the loop with its own deadline plus grace
     7. Mark the run FAILED on any unhandled exception
 
     Any exception escaping this function ends the process with non-zero
@@ -593,9 +611,7 @@ def _run_owned_evolution(run_id: str, owner_connection) -> None:
     try:
         apply_resource_limits(ResourceLimits())
     except Exception:  # noqa: BLE001
-        # Don't let resource-limit setup failures kill the run — the
-        # orchestrator's in-Python wall-clock check is still in place.
-        logger.exception("apply_resource_limits failed; continuing without OS caps")
+        logger.exception("apply_resource_limits failed; continuing without RAM cap")
 
     from agentfx.agents.evolution.llm_client import LLMHypothesisInjector
     from agentfx.agents.orchestrator import (
@@ -875,7 +891,9 @@ def _run_owned_evolution(run_id: str, owner_connection) -> None:
             check_stop=lambda: persister.check_stop(run_id),
         )
 
-        summary = orchestrator.run_loop()
+        summary = _run_with_wall_clock_backstop(
+            orchestrator, settings.EVOLUTION_WORKER_GRACE_SECONDS
+        )
         logger.info(
             "evolution run %s completed: stop_reason=%s, validated_count=%d",
             run_id,
