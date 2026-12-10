@@ -18,6 +18,7 @@ _WINDOW = timedelta(hours=24)
 _RETENTION = timedelta(days=2)
 _BUFFER_LIMIT = 1_000
 _WAIT_SECONDS = 2
+_SHUTDOWN_WAIT_SECONDS = 15
 
 
 class WarningLogWriter(logging.Handler):
@@ -40,7 +41,9 @@ class WarningLogWriter(logging.Handler):
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
-        self._thread.join(timeout=_WAIT_SECONDS)
+        self._thread.join(timeout=_SHUTDOWN_WAIT_SECONDS)
+        if self._thread.is_alive():
+            logger.warning("Platform warning events were not drained before shutdown")
         self.close()
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -71,6 +74,7 @@ class WarningLogWriter(logging.Handler):
 
     def _write(self) -> None:
         prune_at = datetime.now(UTC)
+        retried_on_shutdown = False
         while True:
             with self._condition:
                 self._condition.wait_for(
@@ -107,8 +111,11 @@ class WarningLogWriter(logging.Handler):
                 with self._condition:
                     self._note_gap(max(max(batch, default=now), gap or now, now))
                     if self._stopping:
-                        return
-                    self._condition.wait_for(lambda: self._stopping, timeout=5)
+                        if retried_on_shutdown:
+                            return
+                        retried_on_shutdown = True
+                    else:
+                        self._condition.wait_for(lambda: self._stopping, timeout=5)
             finally:
                 with self._condition:
                     self._busy = False

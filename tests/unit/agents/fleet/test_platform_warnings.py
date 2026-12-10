@@ -1,6 +1,8 @@
 import logging
 from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet import qa_digest
@@ -62,3 +64,29 @@ def test_malformed_record_marks_count_unknown_only_inside_window(evidence_db):
     now = datetime.now(UTC)
     assert platform_warnings.count_warnings(evidence_db, now) is None
     assert platform_warnings.count_warnings(evidence_db, now + timedelta(days=1)) == 0
+
+
+def test_shutdown_retries_incomplete_marker_after_final_batch_write_fails(evidence_db):
+    engine = evidence_db.get_bind()
+    writer = platform_warnings.WarningLogWriter(engine)
+    attempts = 0
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def fail_first_insert(connection, cursor, statement, parameters, context, many):
+        nonlocal attempts
+        if not statement.startswith("INSERT INTO platform_log_events"):
+            return
+        attempts += 1
+        if attempts == 1:
+            with writer._condition:
+                writer._condition.wait_for(lambda: writer._stopping, timeout=5)
+            raise OperationalError(statement, parameters, RuntimeError("write failed"))
+
+    writer.start()
+    try:
+        logging.getLogger("test.platform_warnings").warning("final warning")
+    finally:
+        writer.stop()
+
+    assert attempts == 2
+    assert platform_warnings.count_warnings(evidence_db, datetime.now(UTC)) is None
