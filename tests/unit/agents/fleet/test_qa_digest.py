@@ -639,9 +639,40 @@ def test_grouped_finding_does_not_inflate_trade_cost(evidence_db, facts, expecte
     assert finding.cost == expected
 
 
-@pytest.mark.parametrize("second_hold", [10, 20])
+@pytest.mark.parametrize(
+    ("second_hold", "exit_reason", "stop_applied", "explanation"),
+    [
+        (
+            10,
+            "stop",
+            "strategy_at_hold_end",
+            "The strategy stop closed the trades at the end of the 10-bar minimum hold.",
+        ),
+        (20, "stop", "strategy_at_hold_end", None),
+        (
+            10,
+            "stop",
+            "failsafe",
+            "The broker's backup stop closed the trades before the minimum hold ended.",
+        ),
+        (
+            10,
+            "stop",
+            "catastrophic",
+            "The broker's emergency stop closed the trades before the minimum hold ended.",
+        ),
+        (10, "target", "none", "The configured profit target triggered the exits."),
+    ],
+)
 def test_configured_exits_reach_digest_without_a_work_order(
-    evidence_db, outbox, monkeypatch, tmp_path, second_hold
+    evidence_db,
+    outbox,
+    monkeypatch,
+    tmp_path,
+    second_hold,
+    exit_reason,
+    stop_applied,
+    explanation,
 ):
     monkeypatch.setattr(qa, "load_case_readiness", lambda _: qa.CaseReadiness())
     monkeypatch.setattr(qa, "read_weekly_qa_closures", lambda _: None)
@@ -678,7 +709,7 @@ def test_configured_exits_reach_digest_without_a_work_order(
                 "min_hold_bars": hold,
                 "max_hold_bars": None,
                 "stop_pips": 20,
-                "target_pips": None,
+                "target_pips": 30 if exit_reason == "target" else None,
                 "stop_mode": "wick",
                 "opposite_signal": False,
             },
@@ -687,8 +718,8 @@ def test_configured_exits_reach_digest_without_a_work_order(
                     "id": f"trade-{run_id}",
                     "exit_evidence_id": f"exit-{run_id}",
                     "exit_time": NOW.isoformat(),
-                    "exit_reason": "stop",
-                    "stop_applied": "strategy_at_hold_end",
+                    "exit_reason": exit_reason,
+                    "stop_applied": stop_applied,
                     "follows_configuration": True,
                     "pnl": -float(loss),
                 },
@@ -741,9 +772,6 @@ def test_configured_exits_reach_digest_without_a_work_order(
     email = outbox.call_args.kwargs
     body = email["body"]
     if second_hold == 10:
-        explanation = (
-            "The strategy stop closed the trades at the end of the 10-bar minimum hold."
-        )
         [facts] = qa_digest._call_narrative.call_args.args[0]["findings"]
         assert facts == {"what_qa_saw": explanation, "runs_affected": 2}
         for rendered in (body, email["html_body"]):

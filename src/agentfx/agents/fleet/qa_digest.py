@@ -519,8 +519,14 @@ def _shared_exit_explanation(behavior_key: str) -> str:
         return f"The trades closed at the configured {maximum}-bar time limit."
     if exits == {("stop", "strategy")}:
         return "The trades closed when they reached the configured stop."
+    if exits == {("stop", "failsafe")}:
+        return (
+            "The broker's backup stop closed the trades before the minimum hold ended."
+        )
+    if exits == {("stop", "catastrophic")}:
+        return "The broker's emergency stop closed the trades before the minimum hold ended."
     if exits == {("target", "none")}:
-        return "The trades closed at the configured profit target."
+        return "The configured profit target triggered the exits."
     if exits == {("opposite_flip", "none")}:
         return "The trades closed when the strategy signaled in the opposite direction."
     return fallback
