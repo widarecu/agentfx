@@ -671,6 +671,7 @@ class TestIndependentPipelineReview:
             "src/agentfx/integrations/__init__.py",
             "src/agentfx/integrations/linear_client.py",
             "scripts/linear/bootstrap.py",
+            "scripts/check_secrets.py",
             "Makefile",
             "docker-compose.staging.yml",
             "requirements.txt",
