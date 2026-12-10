@@ -1669,6 +1669,111 @@ class TestSessionHygiene:
             db.query(AgentWorkspaceRun).one().status == AgentWorkspaceRunStatus.RUNNING
         )
 
+    # ── AFX-241: the cap counts one turn, not the session's lifetime ──
+
+    def test_resumed_session_cap_counts_only_this_turn(self, db, monkeypatch):
+        """AFX-235's session was resumed for review feedback with 99k output
+        tokens already spent; the first poll after the resume saw 101,330
+        cumulative and killed it within a minute."""
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        calls = self._patch_linear(monkeypatch)
+        row = self._seed(db, row_id="resumed", started_at=datetime.now(UTC))
+        row.session_input_tokens_at_start = 170
+        row.session_output_tokens_at_start = 99_000
+        db.commit()
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="running",
+            usage=SimpleNamespace(input_tokens=176, output_tokens=101_330),
+        )
+        self._patch_client(monkeypatch, client)
+
+        counts = pe_workspace.poll_running_dispatches(db)
+
+        assert counts["failed"] == 0
+        assert (
+            db.query(AgentWorkspaceRun).one().status == AgentWorkspaceRunStatus.RUNNING
+        )
+        client.beta.sessions.archive.assert_not_called()
+        assert calls == []
+
+    def test_resumed_session_over_cap_in_this_turn_trips(self, db, monkeypatch):
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        calls = self._patch_linear(monkeypatch)
+        row = self._seed(db, row_id="resumed", started_at=datetime.now(UTC))
+        row.session_input_tokens_at_start = 100
+        row.session_output_tokens_at_start = 50_000
+        db.commit()
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="running",
+            usage=SimpleNamespace(input_tokens=300, output_tokens=150_001),
+        )
+        self._patch_client(monkeypatch, client)
+
+        counts = pe_workspace.poll_running_dispatches(db)
+
+        assert counts["failed"] == 1
+        row = db.query(AgentWorkspaceRun).one()
+        assert row.status == AgentWorkspaceRunStatus.WORKSPACE_FAILED
+        assert (
+            "[cost-cap] exceeded 100000 tokens in this turn "
+            "(input=200, output=100001)" in row.summary
+        )
+        client.beta.sessions.archive.assert_called_once_with(session_id="sesn_resumed")
+        assert len(calls) == 1
+
+    def test_resume_records_session_totals_for_the_cap(self, db, monkeypatch):
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        row = self._seed(
+            db,
+            row_id="idle",
+            status=AgentWorkspaceRunStatus.PR_OPEN,
+            started_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="idle",
+            archived_at=None,
+            usage=SimpleNamespace(input_tokens=176, output_tokens=99_000),
+        )
+
+        ok, reason = pe_workspace.resume_managed_session(
+            db, row=row, message="Review feedback", client=client
+        )
+
+        assert (ok, reason) == (True, "resumed")
+        db.refresh(row)
+        assert row.status == AgentWorkspaceRunStatus.RUNNING
+        assert row.session_input_tokens_at_start == 176
+        assert row.session_output_tokens_at_start == 99_000
+
+    def test_resume_without_usage_records_zero_totals(self, db, monkeypatch):
+        from types import SimpleNamespace
+
+        client = self._sessions_without_cancel()
+        row = self._seed(
+            db,
+            row_id="idle",
+            status=AgentWorkspaceRunStatus.PR_OPEN,
+            started_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+        client.beta.sessions.retrieve.return_value = SimpleNamespace(
+            status="idle", archived_at=None
+        )
+
+        ok, _ = pe_workspace.resume_managed_session(
+            db, row=row, message="CI failed", client=client
+        )
+
+        assert ok is True
+        db.refresh(row)
+        assert row.session_input_tokens_at_start == 0
+        assert row.session_output_tokens_at_start == 0
+
     # ── D: second consecutive stuck session escalates ───────────────
 
     def test_second_consecutive_stuck_session_escalates(self, db, monkeypatch):
