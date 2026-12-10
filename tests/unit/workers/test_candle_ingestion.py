@@ -1447,7 +1447,6 @@ def test_recovery_remembers_empty_window_in_mixed_fetch(recovery_dependencies):
         "M30",
         start + half_hour,
         start + 2 * half_hour,
-        reason="no_data",
     )
 
     verified.get_verified_gaps.return_value = {

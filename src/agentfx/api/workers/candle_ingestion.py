@@ -811,8 +811,8 @@ def detect_and_heal_gaps(
         verified_ranges = VerifiedGapService.get_verified_gaps(
             db, "oanda", instrument, granularity
         )
-        # Legacy records include the previous stored candle and can cover
-        # several gaps at once. Match by containment, not exact endpoints.
+        # One successfully checked range can cover several gaps. Match by
+        # containment so we still skip them if the next scan batches differently.
         verified_starts: list[datetime] = []
         verified_ends: list[datetime] = []
         for start, end in sorted(verified_ranges):
@@ -907,7 +907,6 @@ def detect_and_heal_gaps(
                     granularity,
                     gap["from"],
                     gap["to"],
-                    reason="no_data_large",
                 )
             total_healed += healed
             gaps_processed += 1
@@ -940,7 +939,6 @@ def detect_and_heal_gaps(
                     granularity,
                     gap["from"],
                     gap["to"],
-                    reason="no_data",
                 )
                 continue
 
@@ -970,7 +968,6 @@ def detect_and_heal_gaps(
                         granularity,
                         start,
                         end,
-                        reason="no_data",
                     )
                 elif stored:
                     VerifiedGapService.remove_healed_gap(
