@@ -115,6 +115,16 @@ async def _recover_run_workers() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    start_warning_logging(engine)
+    try:
+        async with _running_api():
+            yield
+    finally:
+        await asyncio.to_thread(stop_warning_logging)
+
+
+@asynccontextmanager
+async def _running_api():
     # Startup
     logger.info("Starting up AgentFX API...")
 
@@ -154,7 +164,6 @@ async def lifespan(app: FastAPI):
         shutdown_lifespan_tasks as shutdown_agent_fleet,
     )
 
-    start_warning_logging(engine)
     try:
         fleet_tasks = register_agent_fleet()
         if fleet_tasks:
@@ -162,15 +171,12 @@ async def lifespan(app: FastAPI):
 
         yield  # App runs here
     finally:
-        try:
-            logger.info("Shutting down...")
-            recovery_task.cancel()
-            supervisor_task.cancel()
-            await asyncio.gather(recovery_task, supervisor_task, return_exceptions=True)
-            await shutdown_agent_fleet()
-            await stop_ingestion_worker()
-        finally:
-            await asyncio.to_thread(stop_warning_logging)
+        logger.info("Shutting down...")
+        recovery_task.cancel()
+        supervisor_task.cancel()
+        await asyncio.gather(recovery_task, supervisor_task, return_exceptions=True)
+        await shutdown_agent_fleet()
+        await stop_ingestion_worker()
 
 
 app = FastAPI(
