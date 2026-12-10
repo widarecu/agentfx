@@ -29,6 +29,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  credential-scan:
+    name: Credential scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check tracked files for credentials
+        run: make check-secrets
+
   changes:
     name: Classify PR changes
     runs-on: ubuntu-latest
@@ -327,16 +338,18 @@ jobs:
     name: CI required
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, backend, frontend, e2e]
+    needs: [changes, credential-scan, backend, frontend, e2e]
 
     steps:
       - name: Check required suite results
         env:
           DOCS_ONLY: ${{ needs.changes.result == 'success' && needs.changes.outputs.docs_only == 'true' }}
+          CREDENTIAL_SCAN: ${{ needs.credential-scan.result }}
           BACKEND: ${{ needs.backend.result }}
           FRONTEND: ${{ needs.frontend.result }}
           E2E: ${{ needs.e2e.result }}
         run: |
+          [ "$CREDENTIAL_SCAN" = "success" ] || { echo "::error ::credential scan did not pass"; exit 1; }
           expected="success"
           if [ "$DOCS_ONLY" = "true" ]; then
             expected="skipped"
