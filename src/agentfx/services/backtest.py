@@ -1074,6 +1074,7 @@ def _quiet_candle_proof(
     parent_grids: dict[str, pd.DatetimeIndex] = {}
     child_volumes = pd.Series(dtype=object)
     accounted: dict[tuple[str, pd.Timestamp], str] = {}
+    wider_consistent: dict[tuple[str, pd.Timestamp], bool] = {}
     series = db.query(Candle).filter(
         Candle.exchange == exchange, Candle.instrument == instrument
     )
@@ -1089,7 +1090,9 @@ def _quiet_candle_proof(
             return int(value)
         return None
 
-    def evaluate_parent(parent: str, missing: pd.Timestamp) -> str:
+    def parent_bounds(
+        parent: str, missing: pd.Timestamp
+    ) -> tuple[pd.Timestamp, pd.Timestamp] | None:
         parent_seconds = GRANULARITY_SECONDS[parent]
         parents = parent_grids.get(parent)
         if parents is None:
@@ -1100,8 +1103,62 @@ def _quiet_candle_proof(
             parent_grids[parent] = parents
         position = parents.searchsorted(missing, side="right") - 1
         if position < 0 or position + 1 >= len(parents):
+            return None
+        return parents[position], parents[position + 1]
+
+    def wider_parents_consistent(parent_index: int, missing: pd.Timestamp) -> bool:
+        assert available_parents is not None
+        for wider in available_parents[parent_index + 1 :]:
+            bounds = parent_bounds(wider, missing)
+            if bounds is None:
+                continue
+            w_left, w_right = bounds
+            key = (wider, w_left)
+            cached = wider_consistent.get(key)
+            if cached is not None:
+                if not cached:
+                    return False
+                continue
+            wider_rows = (
+                series.with_entities(Candle.volume, Candle.complete)
+                .filter(Candle.timeframe == wider, Candle.timestamp == w_left)
+                .limit(2)
+                .all()
+            )
+            if not wider_rows:
+                wider_consistent[key] = True
+                continue
+            if len(wider_rows) != 1:
+                wider_consistent[key] = False
+                return False
+            if wider_rows[0].complete is not True:
+                wider_consistent[key] = True
+                continue
+            wider_vol = volume(wider_rows[0])
+            if wider_vol is None:
+                wider_consistent[key] = False
+                return False
+            observed_in_wider = child_volumes.iloc[
+                child_volumes.index.searchsorted(
+                    w_left
+                ) : child_volumes.index.searchsorted(w_right)
+            ]
+            if (
+                not observed_in_wider.empty
+                and observed_in_wider.notna().all()
+                and sum(observed_in_wider) > wider_vol
+            ):
+                wider_consistent[key] = False
+                return False
+            wider_consistent[key] = True
+        return True
+
+    def evaluate_parent(parent: str, missing: pd.Timestamp) -> str:
+        parent_seconds = GRANULARITY_SECONDS[parent]
+        bounds = parent_bounds(parent, missing)
+        if bounds is None:
             return "inconclusive"
-        left, right = parents[position], parents[position + 1]
+        left, right = bounds
         key = (parent, left)
         if key in accounted:
             return accounted[key]
@@ -1202,10 +1259,10 @@ def _quiet_candle_proof(
                 is not None
             ):
                 return False
-        for parent in available_parents:
+        for idx, parent in enumerate(available_parents):
             outcome = evaluate_parent(parent, missing)
             if outcome == "proved":
-                return True
+                return wider_parents_consistent(idx, missing)
             if outcome == "contradicted":
                 return False
         return False
