@@ -1447,3 +1447,97 @@ def test_unusable_top_failure_group_falls_back_to_next_relaxable_group(db):
     assert outcomes[0].status == "evaluated"
     assert outcomes[0].threshold_key == "min_trades"
     assert outcomes[0].current_value == 300.0
+
+
+def test_fold_only_drawdown_prefers_exact_stored_fold_drawdown_over_rounded_text(db):
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2019, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    _add_evo_run(
+        db,
+        "evorun_exact_dd",
+        created_at=_WEEK_START,
+        config={
+            "effective_data_window_start": "2021-01-01T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    for idx, exact_dd in enumerate((0.106, 0.106)):
+        genome_id = f"exact_fold_dd_{idx}"
+        db.add(
+            models.StrategyGenome(
+                id=genome_id,
+                generation_id="evorun_exact_dd-gen",
+                dsl_json=_SAMPLE_DSL,
+                origin=models.GenomeOrigin.SEED,
+                validator_passed=False,
+                # Rounded text says 11%, whereas exact stored ValidationFold says 10.6%.
+                validation_failures=["OOS fold 2/3: Max DD 11% > cap 10%"],
+                validation_walk_forward={
+                    "checks": [
+                        {
+                            "name": "aggregate_oos_gate_b",
+                            "passed": True,
+                            "failures": [],
+                            "thresholds": {
+                                "sharpe_min": 1.0,
+                                "max_drawdown": 0.10,
+                                "hit_rate_min": 0.48,
+                                "min_trades": 300,
+                                "min_cagr": 0.15,
+                            },
+                            "metrics": {
+                                "sharpe": 1.35,
+                                "max_drawdown": 0.08,
+                                "hit_rate": 0.54,
+                                "n_trades": 360,
+                                "cagr": 0.20,
+                            },
+                        }
+                    ]
+                },
+            )
+        )
+        db.add(
+            models.ValidationFold(
+                id=f"vf_exact_{idx}",
+                genome_id=genome_id,
+                fold_index=1,
+                is_oos=True,
+                fold_start=datetime(2022, 1, 1, tzinfo=UTC),
+                fold_end=datetime(2023, 1, 1, tzinfo=UTC),
+                passed_gate_b=False,
+                sharpe=1.35,
+                max_drawdown=-exact_dd,
+                hit_rate=0.54,
+                n_trades=180,
+                cagr=0.20,
+            )
+        )
+    db.commit()
+
+    outcomes = whatif.evaluate_threshold_what_ifs(
+        db,
+        start=_WEEK_START,
+        end=_MONDAY,
+        owner_id=None,
+        review_key="2026-12-14",
+        check_coverage=lambda *_: (True, None),
+        backtest_fn=lambda **_: {
+            "metrics": {
+                "sharpe": 1.2,
+                "max_drawdown": -0.07,
+                "hit_rate": 0.53,
+                "n_trades": 40,
+                "cagr": 0.17,
+            }
+        },
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "evaluated"
+    assert outcomes[0].threshold_key == "max_drawdown"
+    assert outcomes[0].proposed_value == pytest.approx(0.106, abs=1e-4)

@@ -986,8 +986,15 @@ def _extract_candidate_record(
             if (direction == "min" and val < thr) or (direction == "max" and val > thr):
                 failed_keys.add(t_key)
 
+    exact_fold_dds = [
+        abs(float(f.max_drawdown))
+        for f in oos_folds
+        if f.max_drawdown is not None and math.isfinite(f.max_drawdown)
+    ]
     if has_fold_dd_failure:
         failed_keys.add("max_drawdown")
+        if exact_fold_dds:
+            worst_fold_dd = max(exact_fold_dds)
         if "max_drawdown" not in metrics and worst_fold_dd is not None:
             metrics["max_drawdown"] = worst_fold_dd
 
