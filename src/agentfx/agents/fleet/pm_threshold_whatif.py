@@ -802,6 +802,14 @@ class _RejectedCandidate:
     metrics: dict[str, float]
     failed_threshold_keys: frozenset[str]
     has_non_gate_b_failure: bool
+    has_fold_dd_failure: bool = False
+    worst_fold_dd: float | None = None
+
+
+_FOLD_DD_PATTERN = re.compile(
+    r"(?:OOS fold \d+/\d+:\s*)?Max DD\s+(-?\d+(?:\.\d+)?)%\s*>\s*cap\s*(-?\d+(?:\.\d+)?)%",
+    re.I,
+)
 
 
 def _extract_candidate_record(
@@ -814,6 +822,12 @@ def _extract_candidate_record(
     thresholds: dict[str, float] = {k: float(v) for k, v in GATE_B_THRESHOLDS.items()}
     metrics: dict[str, float] = {}
     has_non_gate_b_failure = False
+    has_fold_dd_failure = False
+    worst_fold_dd: float | None = None
+
+    fold_dds = [abs(f.max_drawdown) for f in oos_folds if f.max_drawdown is not None]
+    if fold_dds:
+        worst_fold_dd = float(max(fold_dds))
 
     wf = genome.validation_walk_forward
     if isinstance(wf, dict) and isinstance(wf.get("checks"), list):
@@ -834,7 +848,25 @@ def _extract_candidate_record(
                         if isinstance(val, (int, float)) and math.isfinite(val):
                             metrics[key] = float(val)
             elif name == "oos_fold_floor" and check.get("passed") is False:
-                has_non_gate_b_failure = True
+                fold_failures = check.get("failures")
+                if isinstance(fold_failures, list) and fold_failures:
+                    for item in fold_failures:
+                        if not isinstance(item, str):
+                            has_non_gate_b_failure = True
+                            continue
+                        dd_match = _FOLD_DD_PATTERN.search(item.strip())
+                        if dd_match:
+                            has_fold_dd_failure = True
+                            dd_val = abs(float(dd_match.group(1))) * 0.01
+                            worst_fold_dd = (
+                                max(worst_fold_dd, dd_val)
+                                if worst_fold_dd is not None
+                                else dd_val
+                            )
+                        else:
+                            has_non_gate_b_failure = True
+                else:
+                    has_non_gate_b_failure = True
 
     if not metrics and oos_folds:
         sharpes = [f.sharpe for f in oos_folds if f.sharpe is not None]
@@ -879,8 +911,19 @@ def _extract_candidate_record(
         if not isinstance(reason, str):
             continue
         lower = reason.casefold()
+        if lower.startswith("oos fold "):
+            dd_match = _FOLD_DD_PATTERN.search(reason.strip())
+            if dd_match:
+                has_fold_dd_failure = True
+                dd_val = abs(float(dd_match.group(1))) * 0.01
+                worst_fold_dd = (
+                    max(worst_fold_dd, dd_val) if worst_fold_dd is not None else dd_val
+                )
+            else:
+                has_non_gate_b_failure = True
+            continue
         if lower.startswith(
-            ("oos fold ", "deflated sharpe", "parameter robustness", "sealed holdout")
+            ("deflated sharpe", "parameter robustness", "sealed holdout")
         ):
             if not lower.startswith("deflated sharpe unavailable"):
                 has_non_gate_b_failure = True
@@ -927,6 +970,8 @@ def _extract_candidate_record(
         metrics=metrics,
         failed_threshold_keys=frozenset(failed_keys),
         has_non_gate_b_failure=has_non_gate_b_failure,
+        has_fold_dd_failure=has_fold_dd_failure,
+        worst_fold_dd=worst_fold_dd,
     )
 
 
@@ -977,6 +1022,12 @@ def _candidate_passes_at(
     )
     if direction == "min":
         return val >= proposed_value
+    if (
+        threshold_key == "max_drawdown"
+        and candidate.worst_fold_dd is not None
+        and candidate.worst_fold_dd > proposed_value + 1e-12
+    ):
+        return False
     return val <= proposed_value
 
 
@@ -1143,12 +1194,13 @@ def evaluate_threshold_what_ifs(
             c
             for c in failing_candidates
             if not c.has_non_gate_b_failure
+            and (threshold_key == "max_drawdown" or not c.has_fold_dd_failure)
             and c.failed_threshold_keys == {threshold_key}
             and metric_key in c.metrics
             and bool(c.dsl_json)
         ]
         near_miss_values = [
-            abs(c.metrics[metric_key])
+            max(abs(c.metrics[metric_key]), c.worst_fold_dd or 0.0)
             if threshold_key == "max_drawdown"
             else c.metrics[metric_key]
             for c in near_misses
