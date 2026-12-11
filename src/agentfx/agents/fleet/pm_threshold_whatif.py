@@ -1304,6 +1304,7 @@ def evaluate_threshold_what_ifs(
                     spread_pips=spread,
                     account_balance=account_balance,
                     leverage=leverage,
+                    capture_signals=True,
                     require_complete_coverage=True,
                 )
             except backtest.IncompleteCandleWindow as exc:

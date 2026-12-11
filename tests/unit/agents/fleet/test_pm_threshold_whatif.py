@@ -595,6 +595,7 @@ def test_weekly_review_computes_what_if_files_triage_decision_and_records_window
     for call_args in replay_mock.call_args_list:
         assert call_args.kwargs["start"] >= datetime(2019, 1, 1, tzinfo=UTC)
         assert call_args.kwargs["end"] < datetime(2021, 1, 1, tzinfo=UTC)
+        assert call_args.kwargs["capture_signals"] is True
         assert call_args.kwargs["require_complete_coverage"] is True
     assert db.scalars(select(models.HoldoutEvaluation)).all() == []
 
