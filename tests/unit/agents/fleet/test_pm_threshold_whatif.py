@@ -389,6 +389,31 @@ def test_audit_fails_closed_when_backtest_run_has_unrecorded_dates(db):
     assert "run_unknown_dates" in (result.reason or "")
 
 
+def test_audit_ignores_unexecuted_pending_dev_run_records(db):
+    oldest = datetime(2019, 1, 1, tzinfo=UTC)
+    newest = datetime(2026, 12, 1, tzinfo=UTC)
+    _seed_candles_span(db, pair="EUR_USD", timeframe="H4", start=oldest, end=newest)
+    db.add(
+        models.Run(
+            id="run_pending_only",
+            pair="EUR_USD",
+            environment=models.RunEnvironment.DEV,
+            status=models.RunStatus.PENDING,
+            parameters={"granularity": "H4"},
+        )
+    )
+    db.commit()
+
+    result = whatif.audit_untouched_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        check_coverage=lambda *_: (True, None),
+    )
+    assert result.window is not None
+    assert "run_pending_only" not in result.overlapping_runs
+
+
 # ─────────────────────────────────────────────────────────────────────────
 # 2. Real candle-coverage check
 # ─────────────────────────────────────────────────────────────────────────

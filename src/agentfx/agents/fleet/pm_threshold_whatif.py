@@ -51,7 +51,7 @@ from agentfx.api.models.evolution import (
 )
 from agentfx.api.models.market_data import Candle
 from agentfx.api.models.optimization import OptimizationJob
-from agentfx.api.models.run import Run, RunEnvironment
+from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 from agentfx.core.gates import GATE_B_THRESHOLDS
 from agentfx.core.validation import FINAL_HOLDOUT, split_final_holdout
 from agentfx.services import backtest
@@ -572,6 +572,8 @@ def _collect_seen_intervals(
 
     # 7. Backtest / dev / paper / live runs.
     for run in db.scalars(select(Run).where(Run.pair.in_(pair_variants))):
+        if run.status == RunStatus.PENDING and run.started_at is None:
+            continue
         params = run.parameters if isinstance(run.parameters, dict) else {}
         run_tf = params.get("granularity") or params.get("timeframe")
         if isinstance(run_tf, str) and run_tf.strip() and run_tf.strip().upper() != tf:
