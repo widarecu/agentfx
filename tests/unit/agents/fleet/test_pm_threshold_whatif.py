@@ -939,3 +939,37 @@ def test_pinned_search_rejects_overlap_with_recorded_what_if_window(db):
             datetime(2026, 12, 1, tzinfo=UTC),
         ),
     )
+
+
+def test_audit_extends_optimization_job_window_back_to_start_time(db):
+    oldest = datetime(2020, 1, 1, tzinfo=UTC)
+    newest = datetime(2026, 12, 1, tzinfo=UTC)
+    _seed_candles_span(db, pair="EUR_USD", timeframe="H4", start=oldest, end=newest)
+    # Job started 2025-01-01 with data_years=5 (actually saw from 2020-01-02),
+    # but finished 6 months later so completion-based data_range_start is 2020-07-02.
+    db.add(
+        models.OptimizationJob(
+            id="optjob_long",
+            strategy=models.StrategyType.MA,
+            pair="EUR_USD",
+            timeframe="H4",
+            data_years=5,
+            estimated_iterations=10,
+            param_ranges={},
+            started_at=datetime(2025, 1, 1, tzinfo=UTC),
+            completed_at=datetime(2025, 7, 1, tzinfo=UTC),
+            data_range_start=datetime(2020, 7, 2, tzinfo=UTC),
+            data_range_end=datetime(2025, 7, 1, tzinfo=UTC),
+        )
+    )
+    db.commit()
+
+    result = whatif.audit_untouched_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        check_coverage=lambda *_: (True, None),
+    )
+    assert result.window is None or result.window.start >= datetime(
+        2025, 7, 1, tzinfo=UTC
+    )

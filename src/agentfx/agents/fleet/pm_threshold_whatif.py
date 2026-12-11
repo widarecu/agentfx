@@ -534,8 +534,12 @@ def _collect_seen_intervals(
             func.upper(OptimizationJob.timeframe) == tf,
         )
     ):
+        years = int(job.data_years) if job.data_years and job.data_years > 0 else 5
         if job.data_range_start is not None and job.data_range_end is not None:
             s, e = _as_utc(job.data_range_start), _as_utc(job.data_range_end)
+            early_anchor = job.started_at or job.created_at
+            if early_anchor is not None:
+                s = min(s, _as_utc(early_anchor) - timedelta(days=years * 365))
             if s < e:
                 seen.append(
                     SeenInterval(
@@ -549,12 +553,11 @@ def _collect_seen_intervals(
             anchor = job.completed_at or job.started_at or job.created_at
             if anchor is not None:
                 anchor_utc = _as_utc(anchor)
-                years = (
-                    int(job.data_years) if job.data_years and job.data_years > 0 else 5
-                )
+                early_anchor = job.started_at or job.created_at or anchor
+                s = min(anchor_utc, _as_utc(early_anchor)) - timedelta(days=years * 365)
                 seen.append(
                     SeenInterval(
-                        start=anchor_utc - timedelta(days=years * 365),
+                        start=s,
                         end=anchor_utc,
                         source="optimization",
                         label=f"optimization job {job.id}",
