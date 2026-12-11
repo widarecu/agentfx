@@ -4,6 +4,7 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -901,6 +902,170 @@ def test_failed_model_attempts_exhaust_without_approval(sweep, reason):
     assert call.call_count == 3
     assert _rows(db)[0].status == "error"
     comment.assert_called_once()
+
+
+class ReviewInterrupted(BaseException):
+    pass
+
+
+def test_three_interrupted_reviews_then_approve(sweep, monkeypatch):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
+    call.side_effect = [ReviewInterrupted()] * 3 + [_result(_review(), cost=0.05)]
+    for _ in range(3):
+        with pytest.raises(ReviewInterrupted):
+            with Session(db.get_bind()) as worker_db:
+                reviewer.poll_pipeline_reviews(worker_db, now=NOW)
+
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    (row,) = _rows(db)
+    assert (row.status, row.attempts, row.interruptions) == ("approved", 1, 3)
+    assert row.daily_attempts == 4
+    assert row.daily_cost_usd == row.cost_usd == pytest.approx(0.35)
+
+
+def test_interruption_cap_is_separate_and_per_head(sweep, monkeypatch):
+    db, gh, _, call, comment = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 3)
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
+    call.side_effect = ReviewInterrupted()
+    for _ in range(6):
+        with pytest.raises(ReviewInterrupted):
+            reviewer.poll_pipeline_reviews(db, now=NOW)
+    for _ in range(2):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call_count = call.call_count
+    assert call_count == 6
+    comment.assert_called_once()
+    [(number, sha, event, body)] = gh.posts
+    assert (number, sha, event) == (7, HEAD, "COMMENT")
+    assert "interrupted 6 times by deploys" in body
+    (row,) = _rows(db)
+    assert (row.status, row.attempts, row.interruptions) == ("error", 0, 6)
+    assert row.daily_cost_usd == pytest.approx(0.6)
+
+    gh.pulls[7]["head"]["sha"] = NEW
+    call.side_effect = None
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    assert _visible_posts(gh)[-1] == (7, NEW, "APPROVE", "Looks good.")
+
+
+def test_interrupted_call_reservation_can_pause_retries(sweep, monkeypatch):
+    db, _, _, call, _ = sweep
+    monkeypatch.setattr(llm, "estimate_max_call_cost", Mock(return_value=0.1))
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_USD_PER_DAY", 0.15)
+    call.side_effect = ReviewInterrupted()
+    with pytest.raises(ReviewInterrupted):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call.assert_called_once()
+    (row,) = _rows(db)
+    assert (row.status, row.last_error) == ("paused", reviewer.DAILY_BUDGET)
+    assert (row.attempts, row.interruptions) == (0, 1)
+    assert row.daily_attempts == 1
+    assert row.daily_cost_usd == pytest.approx(0.1)
+
+
+def test_interruption_refunds_only_the_in_flight_attempt(sweep, monkeypatch, caplog):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 3)
+    call.side_effect = [
+        _result(reason="api_failure"),
+        ReviewInterrupted(),
+        _result(),
+        RuntimeError(),
+    ]
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+    with pytest.raises(ReviewInterrupted):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    for _ in range(3):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    assert call.call_count == 4
+    assert gh.posts[0][:3] == (7, HEAD, "COMMENT")
+    (row,) = _rows(db)
+    assert (row.status, row.attempts, row.interruptions) == ("error", 3, 1)
+    assert row.last_error == "RuntimeError"
+    assert any(
+        record.exc_info and record.exc_info[0] is RuntimeError
+        for record in caplog.records
+        if record.name == reviewer.__name__
+    )
+
+
+@pytest.mark.parametrize("posted", [False, True])
+def test_interrupted_publication_reuses_the_saved_review(sweep, monkeypatch, posted):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 1)
+    post = gh.post_review
+
+    def interrupt_post(*args):
+        if posted:
+            post(*args)
+        raise ReviewInterrupted()
+
+    monkeypatch.setattr(gh, "post_review", interrupt_post)
+    with pytest.raises(ReviewInterrupted):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+    monkeypatch.setattr(gh, "post_review", post)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call.assert_called_once()
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+
+
+@pytest.mark.parametrize("republish_fails", [False, True])
+def test_interruption_cap_still_publishes_saved_review(
+    sweep, monkeypatch, republish_fails
+):
+    db, gh, _, call, _ = sweep
+    monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 3)
+    db.add(
+        PRReviewRun(
+            pr_number=7, head_sha=HEAD, model="claude-haiku-4-5", interruptions=5
+        )
+    )
+    db.commit()
+    post = gh.post_review
+    interrupted_post = Mock(side_effect=ReviewInterrupted())
+    monkeypatch.setattr(gh, "post_review", interrupted_post)
+    with pytest.raises(ReviewInterrupted):
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    if republish_fails:
+        interrupted_post.side_effect = requests.Timeout()
+        reviewer.poll_pipeline_reviews(db, now=NOW)
+        (row,) = _rows(db)
+        assert (row.status, row.attempts) == ("pending", 1)
+    monkeypatch.setattr(gh, "post_review", post)
+    reviewer.poll_pipeline_reviews(db, now=NOW)
+
+    call.assert_called_once()
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    (row,) = _rows(db)
+    assert (row.status, row.interruptions) == ("approved", 6)
+
+
+def test_shutdown_finishes_the_current_review_without_starting_the_next(sweep):
+    db, gh, _, call, _ = sweep
+    gh.add(8, head={"ref": "agent/AFX-8-change", "sha": NEW})
+    stop = Event()
+
+    def request_shutdown(**_):
+        stop.set()
+        return _result(_review())
+
+    call.side_effect = request_shutdown
+    reviewer.poll_pipeline_reviews(db, now=NOW, should_stop=stop.is_set)
+
+    call.assert_called_once()
+    assert _visible_posts(gh) == [(7, HEAD, "APPROVE", "Looks good.")]
+    assert [row.pr_number for row in _rows(db)] == [7]
 
 
 def test_existing_give_up_backfills_pr_notice_without_repeating_ticket_notice(

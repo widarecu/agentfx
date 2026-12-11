@@ -18,6 +18,7 @@ class PRReviewRun(Base):
     head_sha: Mapped[str] = mapped_column(String(64))
     status: Mapped[str] = mapped_column(String(24), default="pending")
     attempts: Mapped[int] = mapped_column(default=0)
+    interruptions: Mapped[int] = mapped_column(default=0, server_default="0")
     last_error: Mapped[str | None] = mapped_column(Text)
     cost_usd: Mapped[float] = mapped_column(default=0.0)
     model: Mapped[str] = mapped_column(String(100))

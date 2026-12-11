@@ -14,7 +14,7 @@ import json
 import logging
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from threading import Lock
@@ -22,7 +22,7 @@ from typing import Any, Literal
 
 import requests  # type: ignore[import-untyped]
 from pydantic import BaseModel, ValidationError, model_validator
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import case, func, or_, select, text, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session
 
@@ -96,6 +96,7 @@ BASE_TIMEOUT_SECONDS = 90.0
 MAX_TIMEOUT_SECONDS = 300.0
 PROMPT_CHARS_PER_TIMEOUT_SECOND = 1_000
 MAX_REJECTIONS_PER_PR = 3
+EXTRA_INTERRUPTION_ATTEMPTS = 3
 MAX_PRIOR_REVIEWS_IN_PROMPT = 10
 MAX_PRIOR_BODY_CHARS = 2000
 MAX_PRIOR_REVIEWS_TOTAL_CHARS = 12_000
@@ -1338,6 +1339,45 @@ def _failed(db: Session, row: PRReviewRun, reason: str) -> None:
     db.commit()
 
 
+def _recover_interrupted_reviews(db: Session) -> None:
+    # The sweep lock guarantees that no other reviewer owns a running row.
+    # Keep the pre-call spend reservation: the provider may have billed the call.
+    interrupted = (
+        db.execute(
+            update(PRReviewRun)
+            .where(PRReviewRun.status == "running")
+            .values(
+                status="pending",
+                attempts=case(
+                    (PRReviewRun.attempts > 0, PRReviewRun.attempts - 1), else_=0
+                ),
+                interruptions=PRReviewRun.interruptions + 1,
+            )
+            .returning(
+                PRReviewRun.pr_number, PRReviewRun.head_sha, PRReviewRun.interruptions
+            )
+        )
+        .tuples()
+        .all()
+    )
+    db.commit()
+    for number, sha, count in interrupted:
+        logger.info(
+            "pr_reviewer: recovered interrupted review of PR #%d at %s (interruption %d)",
+            number,
+            sha[:7],
+            count,
+        )
+
+
+def _new_review_interruption_cap_reached(row: PRReviewRun) -> bool:
+    return (
+        row.verdict is None
+        and row.interruptions
+        >= settings.AGENT_REVIEWER_MAX_ATTEMPTS + EXTRA_INTERRUPTION_ATTEMPTS
+    )
+
+
 def _complete(
     db: Session,
     gh: GitHub,
@@ -1645,6 +1685,13 @@ def _review_one(
         if pending_history is None or not pending_history.reviewed_files:
             row.verdict = row.review_body = None
             db.commit()
+    if _new_review_interruption_cap_reached(row):
+        row.status = "error"
+        row.pause_day = None
+        row.last_error = f"interrupted {row.interruptions} times by deploys"
+        db.commit()
+        _complete(db, gh, row, pr, reviewer)
+        return
     prior_reviews = _prior_reviews(db, gh, number, sha, reviewer)
     prior_rejections = [
         item for item in prior_reviews if item["verdict"] == "CHANGES_REQUESTED"
@@ -1657,7 +1704,7 @@ def _review_one(
         _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
     if row.attempts >= settings.AGENT_REVIEWER_MAX_ATTEMPTS:
-        _failed(db, row, row.last_error or "interrupted review")
+        _failed(db, row, row.last_error or "out of attempts")
         _complete(db, gh, row, pr, reviewer, prior_rejections=prior_rejections)
         return
     day = now.date()
@@ -1940,9 +1987,14 @@ def _review_one(
     )
 
 
-def poll_pipeline_reviews(db: Session, *, now: datetime | None = None) -> None:
+def poll_pipeline_reviews(
+    db: Session,
+    *,
+    now: datetime | None = None,
+    should_stop: Callable[[], bool] | None = None,
+) -> None:
     """Review eligible PRs with a single active sweep. Never raises."""
-    if not settings.AGENT_REVIEWER_ENABLED:
+    if not settings.AGENT_REVIEWER_ENABLED or (should_stop and should_stop()):
         return
     now = now or datetime.now(UTC)
     model = settings.AGENT_REVIEWER_MODEL.strip()
@@ -1954,6 +2006,7 @@ def poll_pipeline_reviews(db: Session, *, now: datetime | None = None) -> None:
         with _sweep_lock(db) as locked:
             if not locked:
                 return
+            _recover_interrupted_reviews(db)
             daily_pauses_to_recheck: dict[int, str] = {}
             if not _budget_disabled():
                 db.execute(
@@ -1993,31 +2046,38 @@ def poll_pipeline_reviews(db: Session, *, now: datetime | None = None) -> None:
                 return
             gh = GitHub(minted.token)
             for stub in gh.open_pulls():
+                if should_stop and should_stop():
+                    return
                 if not _eligible(stub, reviewer):
                     continue
                 number = stub["number"]
                 pr = stub
                 try:
                     pr = gh.pull(number)
+                    if should_stop and should_stop():
+                        return
                     if _eligible(pr, reviewer):
                         _review_one(
                             db, gh, pr, now, reviewer, model, daily_pauses_to_recheck
                         )
-                except (
-                    GitHubUnavailable,
-                    requests.RequestException,
-                    ValueError,
-                ) as exc:
+                except Exception as exc:
                     db.rollback()
                     logger.warning(
-                        "pr_reviewer: PR #%d failed (%s)", number, type(exc).__name__
+                        "pr_reviewer: PR #%d failed (%s)",
+                        number,
+                        type(exc).__name__,
+                        exc_info=True,
                     )
                     row = db.scalar(
                         select(PRReviewRun).filter_by(
                             pr_number=number, head_sha=_sha(pr)
                         )
                     )
-                    if row is not None and row.status in ("pending", "running"):
+                    if (
+                        row is not None
+                        and row.status in ("pending", "running")
+                        and not _new_review_interruption_cap_reached(row)
+                    ):
                         if row.status == "pending":
                             row.attempts += 1
                         _failed(db, row, type(exc).__name__)

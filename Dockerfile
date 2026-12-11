@@ -37,4 +37,4 @@ EXPOSE 8000
 #                                   deploy, so an OANDA outage can't prevent
 #                                   the service from coming up.
 #   3. uvicorn (no --reload)      — production server
-CMD ["sh", "-c", "alembic upgrade head && python scripts/seed_instruments.py && uvicorn agentfx.api.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head && python scripts/seed_instruments.py && exec uvicorn agentfx.api.main:app --host 0.0.0.0 --port 8000"]
