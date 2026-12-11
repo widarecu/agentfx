@@ -26,7 +26,6 @@ from __future__ import annotations
 import logging
 import math
 import re
-from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1183,43 +1182,38 @@ def evaluate_threshold_what_ifs(
     outcomes: list[ThresholdWhatIfOutcome] = []
 
     for (pair, timeframe), candidates in sorted(grouped.items()):
-        # Find the threshold blocking the most candidates (and at least min_blocked_candidates).
-        counts: Counter[str] = Counter()
+        # Group failures by (threshold_key, exact_threshold_value) so a split
+        # across different thresholds on one check never hides a valid proposal
+        # on another check, and never synthesizes a median across mixed runs.
+        grouped_failures: dict[tuple[str, float], list[_RejectedCandidate]] = {}
         for cand in candidates:
-            counts.update(cand.failed_threshold_keys)
-        eligible_thresholds = [
-            (count, key)
-            for key, count in counts.items()
-            if count >= min_blocked_candidates
+            for key in cand.failed_threshold_keys:
+                runtime_default = float(GATE_B_THRESHOLDS[key])
+                thr_val = float(cand.thresholds.get(key, runtime_default))
+                grouped_failures.setdefault((key, thr_val), []).append(cand)
+        eligible_groups = [
+            (key, thr_val, cands)
+            for (key, thr_val), cands in grouped_failures.items()
+            if len(cands) >= min_blocked_candidates
         ]
-        if not eligible_thresholds:
+        if not eligible_groups:
             continue
-        eligible_thresholds.sort(key=lambda item: (-item[0], item[1]))
-        failed_count, threshold_key = eligible_thresholds[0]
-        metric_key, threshold_label, _, _, _ = _THRESHOLD_SPECS[threshold_key]
-
-        failing_candidates = [
-            c for c in candidates if threshold_key in c.failed_threshold_keys
-        ]
-        runtime_default = float(GATE_B_THRESHOLDS[threshold_key])
-        by_threshold: dict[float, list[_RejectedCandidate]] = {}
-        for cand in failing_candidates:
-            thr_val = float(cand.thresholds.get(threshold_key, runtime_default))
-            by_threshold.setdefault(thr_val, []).append(cand)
-        # Pick the exact threshold value that blocked the most candidates (never
-        # synthesize a median across runs that used different thresholds), breaking
-        # ties in favor of the current runtime GATE_B_THRESHOLDS value.
-        current_value, failing_candidates = max(
-            by_threshold.items(),
+        eligible_groups.sort(
             key=lambda item: (
-                len(item[1]),
-                math.isclose(item[0], runtime_default, rel_tol=1e-9, abs_tol=1e-12),
+                -len(item[2]),
+                not math.isclose(
+                    item[1],
+                    float(GATE_B_THRESHOLDS[item[0]]),
+                    rel_tol=1e-9,
+                    abs_tol=1e-12,
+                ),
                 item[0],
-            ),
+                -item[1],
+            )
         )
+        threshold_key, current_value, failing_candidates = eligible_groups[0]
         failed_count = len(failing_candidates)
-        if failed_count < min_blocked_candidates:
-            continue
+        metric_key, threshold_label, _, _, _ = _THRESHOLD_SPECS[threshold_key]
 
         near_misses = [
             c

@@ -1174,3 +1174,82 @@ def test_different_threshold_proposals_produce_distinct_fingerprints():
     assert opt_a[slug].fingerprint != opt_b[slug].fingerprint
     assert opt_a[slug].fingerprint.endswith("300_to_250")
     assert opt_b[slug].fingerprint.endswith("300_to_275")
+
+
+def test_split_top_threshold_falls_back_to_next_eligible_threshold_group(db):
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2019, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    _add_evo_run(
+        db,
+        "evorun_split",
+        created_at=_WEEK_START,
+        config={
+            "effective_data_window_start": "2021-01-01T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    # 3 candidates failed min_cagr across 3 DIFFERENT floors (1 each -> undersized),
+    # while 2 candidates failed min_trades at the exact same floor 300.
+    for idx, floor in enumerate((0.15, 0.20, 0.25)):
+        _add_rejected_candidate(
+            db,
+            f"split_cagr_{idx}",
+            "evorun_split",
+            failures=[f"CAGR 10.0% < {floor * 100:.1f}%"],
+            thresholds={
+                "sharpe_min": 1.0,
+                "max_drawdown": 0.10,
+                "hit_rate_min": 0.48,
+                "min_trades": 300,
+                "min_cagr": floor,
+            },
+            metrics={
+                "sharpe": 1.3,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": 360,
+                "cagr": 0.10,
+            },
+        )
+    for idx, trades in enumerate((260, 270)):
+        _add_rejected_candidate(
+            db,
+            f"trades_cand_{idx}",
+            "evorun_split",
+            failures=[f"Trade Count {trades} < 300"],
+            metrics={
+                "sharpe": 1.3,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": trades,
+                "cagr": 0.20,
+            },
+        )
+    db.commit()
+
+    outcomes = whatif.evaluate_threshold_what_ifs(
+        db,
+        start=_WEEK_START,
+        end=_MONDAY,
+        owner_id=None,
+        review_key="2026-12-14",
+        check_coverage=lambda *_: (True, None),
+        backtest_fn=lambda **_: {
+            "metrics": {
+                "sharpe": 1.2,
+                "max_drawdown": -0.06,
+                "hit_rate": 0.53,
+                "n_trades": 40,
+                "cagr": 0.17,
+            }
+        },
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "evaluated"
+    assert outcomes[0].threshold_key == "min_trades"
+    assert outcomes[0].current_value == 300.0
