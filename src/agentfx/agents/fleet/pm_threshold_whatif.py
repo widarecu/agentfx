@@ -404,6 +404,11 @@ def _collect_seen_intervals(
     ).all()
     for run in evo_runs:
         cfg = run.config_json if isinstance(run.config_json, dict) else {}
+        if (
+            run.stop_reason == "data_window_not_covered"
+            and cfg.get("effective_data_window_start") is None
+        ):
+            continue
         found_window = False
         for start_key, end_key, source, suffix in (
             (

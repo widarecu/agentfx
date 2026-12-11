@@ -1344,3 +1344,34 @@ def test_fold_only_drawdown_rejections_are_counted_in_drawdown_what_if(db):
     assert outcomes[0].failed_count == 2
     assert outcomes[0].additional_passing_count == 2
     assert outcomes[0].margin_min is not None and outcomes[0].margin_min > 0
+
+
+def test_audit_ignores_pinned_evolution_run_rejected_before_running(db):
+    oldest = datetime(2019, 1, 1, tzinfo=UTC)
+    newest = datetime(2026, 12, 1, tzinfo=UTC)
+    _seed_candles_span(db, pair="EUR_USD", timeframe="H4", start=oldest, end=newest)
+    db.add(
+        models.EvolutionRun(
+            id="evorun_rejected_pin",
+            instrument="EUR_USD",
+            granularity="H4",
+            status=models.EvolutionRunStatus.FAILED,
+            stop_reason="data_window_not_covered",
+            created_at=_WEEK_START,
+            config_json={
+                "data_window_start": "2019-01-01T00:00:00+00:00",
+                "data_window_end": "2026-05-01T00:00:00+00:00",
+            },
+            stop_conditions_json={},
+        )
+    )
+    db.commit()
+
+    result = whatif.audit_untouched_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        check_coverage=lambda *_: (True, None),
+    )
+    assert result.window is not None
+    assert "evorun_rejected_pin" not in result.overlapping_runs
