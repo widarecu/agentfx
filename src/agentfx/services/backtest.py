@@ -965,13 +965,14 @@ def _intermediate_bars_consistent(
     from agentfx.api.models import Candle
     from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
 
+    max_tf_seconds = max(GRANULARITY_SECONDS[tf] for tf in intermediate)
     rows = (
         series.with_entities(
             Candle.timeframe, Candle.timestamp, Candle.volume, Candle.complete
         )
         .filter(
             Candle.timeframe.in_(intermediate),
-            Candle.timestamp >= left,
+            Candle.timestamp >= left - timedelta(seconds=max_tf_seconds),
             Candle.timestamp < right,
         )
         .all()
@@ -983,30 +984,40 @@ def _intermediate_bars_consistent(
     seen: set[tuple[str, pd.Timestamp]] = set()
     child_step = timedelta(seconds=child_seconds)
     for row in rows:
-        sub_vol = volume(row)
-        if sub_vol is None:
-            return False
         tf = row.timeframe
         tf_seconds = GRANULARITY_SECONDS[tf]
         ts = pd.to_datetime(row.timestamp, utc=True)
+        sub_end = _next_candle_start(tf, ts, tf_seconds)
+        if sub_end <= left:
+            continue
+        sub_vol = volume(row)
+        if sub_vol is None:
+            return False
         if (tf, ts) in seen:
             return False
         seen.add((tf, ts))
         grid = grids.get(tf)
         if grid is None:
-            grid = _candle_starts(tf, left, right - timedelta(microseconds=1))
+            grid = _candle_starts(
+                tf,
+                left - timedelta(seconds=tf_seconds),
+                right - timedelta(microseconds=1),
+            )
             grids[tf] = grid
         if ts not in grid:
             return False
-        sub_end = _next_candle_start(tf, ts, tf_seconds)
-        if sub_end > right:
-            if tf_seconds % child_seconds == 0:
-                partial = child_volumes.iloc[
+        if ts < left or sub_end > right:
+            overlap_start = max(ts, left)
+            overlap_end = min(sub_end, right)
+            if overlap_end - overlap_start >= child_step:
+                contained = child_volumes.iloc[
                     child_volumes.index.searchsorted(
-                        ts
-                    ) : child_volumes.index.searchsorted(right)
+                        overlap_start
+                    ) : child_volumes.index.searchsorted(
+                        overlap_end - child_step, side="right"
+                    )
                 ]
-                if not partial.empty and sum(partial) > sub_vol:
+                if not contained.empty and sum(contained) > sub_vol:
                     return False
             continue
         if tf_seconds % child_seconds == 0:

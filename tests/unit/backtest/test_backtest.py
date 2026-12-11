@@ -405,6 +405,25 @@ def test_quiet_proof_rejects_non_dividing_intermediate_bar_inside_m10_gap(candle
         )
 
 
+def test_quiet_proof_rejects_left_edge_intermediate_bar_conflict(candle_rows):
+    h4_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
+    h3_start = datetime(2023, 1, 3, 1, 0, tzinfo=UTC)
+    # M30 bars inside H4 [02:00, 06:00): [02:00..04:00) sum to 80, [04:00, 05:00) missing.
+    candle_rows("M30", h4_start, [20, 20, 20, 20, None, None, 10, 10], pair="AUD_USD")
+    candle_rows("H4", h4_start, [100], pair="AUD_USD")
+    # H3 [01:00, 04:00) starts before H4 and ends inside it; volume 50 < 80 observed in [02:00, 04:00).
+    candle_rows("H3", h3_start, [50], pair="AUD_USD")
+
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M30"):
+        bt_module.load_price_df_from_db(
+            "AUD_USD",
+            "M30",
+            h4_start,
+            h4_start + timedelta(minutes=30 * 7),
+            require_complete_coverage=True,
+        )
+
+
 def test_complete_coverage_accepts_weekend_closure():
     start = datetime(2025, 6, 13, 20, tzinfo=UTC)
     end = datetime(2025, 6, 15, 21, tzinfo=UTC)
