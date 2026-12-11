@@ -17,7 +17,11 @@ from agentfx.agents.fleet.llm import LLMCallResult
 from agentfx.agents.fleet.pm_brief import build_morning_email
 from agentfx.api import models
 from agentfx.api.models.agent_decision import AgentDecision
-from agentfx.api.workers.evolution_runner import _clamp_window_to_data
+from agentfx.api.workers.evolution_runner import (
+    DataWindowNotCoveredError,
+    _assert_no_what_if_window_overlap,
+    _clamp_window_to_data,
+)
 from agentfx.core.validation import FINAL_HOLDOUT
 from agentfx.integrations.linear_client import FilingResult
 from agentfx.services import backtest
@@ -888,3 +892,50 @@ def test_drawdown_what_if_includes_candidates_with_matching_fold_dd_breach(db):
     assert outcomes[0].status == "evaluated"
     assert outcomes[0].threshold_key == "max_drawdown"
     assert outcomes[0].additional_passing_count == 2
+
+
+def test_pinned_search_rejects_overlap_with_recorded_what_if_window(db):
+    whatif.record_what_if_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        window=whatif.AuditedWindow(
+            start=datetime(2019, 1, 1, tzinfo=UTC),
+            end=datetime(2020, 12, 31, tzinfo=UTC),
+        ),
+        threshold_key="min_trades",
+        genome_ids=("cand_1",),
+        review_key="2026-12-14",
+        owner_id=None,
+    )
+    db.commit()
+
+    with pytest.raises(DataWindowNotCoveredError, match="already been seen"):
+        _assert_no_what_if_window_overlap(
+            db,
+            instrument="EUR_USD",
+            granularity="H4",
+            requested_window=(
+                datetime(2020, 6, 1, tzinfo=UTC),
+                datetime(2025, 6, 1, tzinfo=UTC),
+            ),
+            available=(
+                datetime(2019, 1, 1, tzinfo=UTC),
+                datetime(2026, 12, 1, tzinfo=UTC),
+            ),
+        )
+
+    # Non-overlapping pinned window is allowed.
+    _assert_no_what_if_window_overlap(
+        db,
+        instrument="EUR_USD",
+        granularity="H4",
+        requested_window=(
+            datetime(2021, 1, 1, tzinfo=UTC),
+            datetime(2025, 6, 1, tzinfo=UTC),
+        ),
+        available=(
+            datetime(2019, 1, 1, tzinfo=UTC),
+            datetime(2026, 12, 1, tzinfo=UTC),
+        ),
+    )
