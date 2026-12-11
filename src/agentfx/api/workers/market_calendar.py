@@ -12,6 +12,7 @@ Source: SIFMA Holiday Schedule (https://www.sifma.org/resources/guides-playbooks
 import logging
 from collections.abc import Iterator
 from datetime import UTC, date, datetime, time, timedelta
+from functools import cache
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -71,6 +72,37 @@ def reset_calendar() -> None:
     """Reset the calendar cache. Useful for testing."""
     global _calendar
     _calendar = None
+    holiday_closures.cache_clear()
+
+
+def _holiday_bound(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("Expected a quoted New York date and time")
+    local = datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=NEW_YORK)
+    if local.utcoffset() != local.replace(fold=1).utcoffset():
+        raise ValueError(f"Ambiguous or nonexistent New York time: {value}")
+    return local.astimezone(UTC)
+
+
+@cache
+def holiday_closures() -> tuple[tuple[datetime, datetime], ...]:
+    """Return the configured half-open holiday closure windows in UTC."""
+    entries = load_calendar().get("holiday_closures", [])
+    if not isinstance(entries, list):
+        raise ValueError("holiday_closures must be a list")
+
+    windows = []
+    for index, entry in enumerate(entries):
+        try:
+            if not isinstance(entry, dict):
+                raise ValueError("Expected a mapping with start and end")
+            start, end = (_holiday_bound(entry.get(key)) for key in ("start", "end"))
+            if start >= end:
+                raise ValueError("Start must precede end")
+        except ValueError as exc:
+            raise ValueError(f"Invalid holiday_closures[{index}]: {exc}") from exc
+        windows.append((start, end))
+    return tuple(sorted(windows))
 
 
 def is_holiday(d: date) -> bool:
@@ -394,7 +426,8 @@ def market_closure_at(now: datetime) -> tuple[bool, str]:
     Check whether the FX market is closed at a single instant.
 
     Covers the weekly closure (Friday 17:00 to Sunday 17:00 New York time,
-    DST-aware) and the full-closure holidays in the calendar (UTC date).
+    DST-aware), bounded holiday windows, and other full-closure holidays
+    in the calendar (UTC date).
     Extended closures and early closes are not included: the market still
     trades on those days.
 
@@ -416,7 +449,17 @@ def market_closure_at(now: datetime) -> tuple[bool, str]:
     ):
         return True, "weekend"
 
-    today = now.astimezone(UTC).date()
+    now_utc = now.astimezone(UTC)
+    today = now_utc.date()
+    has_bounded_holiday = False
+    for start, end in holiday_closures():
+        if start <= now_utc < end:
+            return True, f"holiday:{end.date().isoformat()}"
+        if start.date() <= today <= end.date():
+            has_bounded_holiday = True
+    if has_bounded_holiday:
+        return False, ""
+
     if is_holiday(today):
         return True, f"holiday:{today.isoformat()}"
 
