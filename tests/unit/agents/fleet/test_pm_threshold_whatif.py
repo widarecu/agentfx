@@ -1375,3 +1375,75 @@ def test_audit_ignores_pinned_evolution_run_rejected_before_running(db):
     )
     assert result.window is not None
     assert "evorun_rejected_pin" not in result.overlapping_runs
+
+
+def test_unusable_top_failure_group_falls_back_to_next_relaxable_group(db):
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2019, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    _add_evo_run(
+        db,
+        "evorun_fallback",
+        created_at=_WEEK_START,
+        config={
+            "effective_data_window_start": "2021-01-01T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    # 3 candidates failed min_cagr far below safety bound (negative CAGR) -> unusable.
+    for idx in range(3):
+        _add_rejected_candidate(
+            db,
+            f"unusable_cagr_{idx}",
+            "evorun_fallback",
+            failures=["CAGR -5.0% < 15.0%"],
+            metrics={
+                "sharpe": 1.2,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": 350,
+                "cagr": -0.05,
+            },
+        )
+    # 2 candidates failed min_trades narrowly (265, 275 < 300) -> safely relaxable.
+    for idx, trades in enumerate((265, 275)):
+        _add_rejected_candidate(
+            db,
+            f"relaxable_trades_{idx}",
+            "evorun_fallback",
+            failures=[f"Trade Count {trades} < 300"],
+            metrics={
+                "sharpe": 1.3,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": trades,
+                "cagr": 0.20,
+            },
+        )
+    db.commit()
+
+    outcomes = whatif.evaluate_threshold_what_ifs(
+        db,
+        start=_WEEK_START,
+        end=_MONDAY,
+        owner_id=None,
+        review_key="2026-12-14",
+        check_coverage=lambda *_: (True, None),
+        backtest_fn=lambda **_: {
+            "metrics": {
+                "sharpe": 1.2,
+                "max_drawdown": -0.06,
+                "hit_rate": 0.53,
+                "n_trades": 40,
+                "cagr": 0.17,
+            }
+        },
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "evaluated"
+    assert outcomes[0].threshold_key == "min_trades"
+    assert outcomes[0].current_value == 300.0

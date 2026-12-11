@@ -1221,71 +1221,84 @@ def evaluate_threshold_what_ifs(
                 -item[1],
             )
         )
-        threshold_key, current_value, failing_candidates = eligible_groups[0]
-        failed_count = len(failing_candidates)
-        metric_key, threshold_label, _, _, _ = _THRESHOLD_SPECS[threshold_key]
+        selected: (
+            tuple[
+                str,
+                float,
+                list[_RejectedCandidate],
+                float,
+                list[_RejectedCandidate],
+            ]
+            | None
+        ) = None
+        for cand_key, cand_current, cand_failing in eligible_groups:
+            cand_metric_key = _THRESHOLD_SPECS[cand_key][0]
+            near_misses = [
+                c
+                for c in cand_failing
+                if not c.has_non_gate_b_failure
+                and (cand_key == "max_drawdown" or not c.has_fold_dd_failure)
+                and c.failed_threshold_keys == {cand_key}
+                and cand_metric_key in c.metrics
+                and bool(c.dsl_json)
+            ]
+            near_miss_values = [
+                max(abs(c.metrics[cand_metric_key]), c.worst_fold_dd or 0.0)
+                if cand_key == "max_drawdown"
+                else c.metrics[cand_metric_key]
+                for c in near_misses
+            ]
+            cand_proposed = _propose_threshold_value(
+                cand_key, cand_current, near_miss_values
+            )
+            if cand_proposed is None:
+                continue
+            cand_extra = [
+                c
+                for c in near_misses
+                if _candidate_passes_at(c, cand_key, cand_proposed)
+            ]
+            if not cand_extra:
+                continue
+            selected = (
+                cand_key,
+                cand_current,
+                cand_failing,
+                cand_proposed,
+                cand_extra,
+            )
+            break
 
-        near_misses = [
-            c
-            for c in failing_candidates
-            if not c.has_non_gate_b_failure
-            and (threshold_key == "max_drawdown" or not c.has_fold_dd_failure)
-            and c.failed_threshold_keys == {threshold_key}
-            and metric_key in c.metrics
-            and bool(c.dsl_json)
-        ]
-        near_miss_values = [
-            max(abs(c.metrics[metric_key]), c.worst_fold_dd or 0.0)
-            if threshold_key == "max_drawdown"
-            else c.metrics[metric_key]
-            for c in near_misses
-        ]
-        proposed_value = _propose_threshold_value(
-            threshold_key, current_value, near_miss_values
-        )
-        if proposed_value is None:
+        if selected is None:
+            top_key, top_current, top_failing = eligible_groups[0]
+            top_label = _THRESHOLD_SPECS[top_key][1]
             outcomes.append(
                 ThresholdWhatIfOutcome(
                     pair=pair,
                     timeframe=timeframe,
-                    threshold_key=threshold_key,
-                    threshold_label=threshold_label,
+                    threshold_key=top_key,
+                    threshold_label=top_label,
                     status="skipped",
                     skip_reason=(
-                        f"{failed_count} candidates failed {threshold_label} for "
+                        f"{len(top_failing)} candidates failed {top_label} for "
                         f"{pair.replace('_', '/')} {timeframe}, but no safe relaxation "
                         "would admit additional candidates without failing other checks."
                     ),
-                    current_value=current_value,
-                    failed_count=failed_count,
+                    current_value=top_current,
+                    failed_count=len(top_failing),
                 )
             )
             continue
 
-        extra_candidates = [
-            c
-            for c in near_misses
-            if _candidate_passes_at(c, threshold_key, proposed_value)
-        ]
-        if not extra_candidates:
-            outcomes.append(
-                ThresholdWhatIfOutcome(
-                    pair=pair,
-                    timeframe=timeframe,
-                    threshold_key=threshold_key,
-                    threshold_label=threshold_label,
-                    status="skipped",
-                    skip_reason=(
-                        f"Relaxing {threshold_label} to "
-                        f"{_format_threshold_value(threshold_key, proposed_value)} "
-                        "would not admit any additional candidates."
-                    ),
-                    current_value=current_value,
-                    proposed_value=proposed_value,
-                    failed_count=failed_count,
-                )
-            )
-            continue
+        (
+            threshold_key,
+            current_value,
+            failing_candidates,
+            proposed_value,
+            extra_candidates,
+        ) = selected
+        failed_count = len(failing_candidates)
+        metric_key, threshold_label, _, _, _ = _THRESHOLD_SPECS[threshold_key]
 
         # Audit stored run history for a provably untouched older window with
         # complete candle coverage.
