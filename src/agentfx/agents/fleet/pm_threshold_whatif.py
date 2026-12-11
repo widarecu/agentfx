@@ -770,8 +770,18 @@ def audit_untouched_window(
             s, pair=p, timeframe=t, start=st, end=en, exchange=exchange
         )
     )
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    bar_step = timedelta(seconds=GRANULARITY_SECONDS.get(tf, 3600))
+    missing_ts_re = re.compile(
+        r"missing \S+ candle at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\+\d{2}:\d{2}|Z)?)"
+    )
+    queue: list[tuple[datetime, datetime]] = list(eligible)
     coverage_errors: list[str] = []
-    for gap_start, gap_end in eligible:
+    splits_remaining = 16
+    while queue:
+        queue.sort(key=lambda span: (span[1] - span[0], span[0]), reverse=True)
+        gap_start, gap_end = queue.pop(0)
         ok, err = coverage_fn(db, oanda_pair, tf, gap_start, gap_end)
         if ok:
             return WindowAuditResult(
@@ -783,6 +793,17 @@ def audit_untouched_window(
             f"{gap_start.date().isoformat()} to {gap_end.date().isoformat()}: "
             f"{err or 'incomplete candles'}"
         )
+        if err and splits_remaining > 0:
+            match = missing_ts_re.search(err)
+            missing_ts = _parse_dt(match.group(1)) if match else None
+            if missing_ts is not None and gap_start <= missing_ts <= gap_end:
+                splits_remaining -= 1
+                left_end = missing_ts - timedelta(microseconds=1)
+                right_start = missing_ts + bar_step
+                if left_end - gap_start >= min_window:
+                    queue.append((gap_start, left_end))
+                if gap_end - right_start >= min_window:
+                    queue.append((right_start, gap_end))
 
     return WindowAuditResult(
         window=None,

@@ -906,7 +906,7 @@ def test_pinned_search_rejects_overlap_with_recorded_what_if_window(db):
         threshold_key="min_trades",
         genome_ids=("cand_1",),
         review_key="2026-12-14",
-        owner_id=None,
+        status="evaluated",
     )
     db.commit()
 
@@ -1070,3 +1070,54 @@ def test_mixed_threshold_runs_use_exact_baseline_never_synthetic_median(db):
     assert outcomes[0].current_value == pytest.approx(0.15)
     assert outcomes[0].failed_count == 2
     assert outcomes[0].additional_passing_count == 2
+
+
+def test_audit_recovers_complete_subwindow_around_missing_candle_gap(db):
+    # 200-day untouched span (2024-01-01 .. 2024-07-20) with a single missing bar
+    # near the start; the complete sub-window after the gap is > 90 days.
+    span_start = datetime(2024, 1, 1, 0, 0, tzinfo=UTC)
+    span_end = datetime(2024, 7, 20, 0, 0, tzinfo=UTC)
+    _seed_complete_candles(
+        db,
+        pair="EUR_USD",
+        timeframe="D",
+        start=span_start,
+        end=span_end,
+        drop_index=10,
+    )
+    # Add a tail candle far enough out so the 183-day sealed holdout doesn't overlap span_end.
+    db.add(
+        models.Candle(
+            exchange="oanda",
+            instrument="EUR_USD",
+            timeframe="D",
+            timestamp=datetime(2026, 12, 1, 0, 0, tzinfo=UTC),
+            open=1.10,
+            high=1.11,
+            low=1.09,
+            close=1.105,
+            volume=100.0,
+            complete=True,
+        )
+    )
+    _add_evo_run(
+        db,
+        "evorun_recent_d",
+        timeframe="D",
+        config={
+            "effective_data_window_start": "2024-07-21T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    db.commit()
+
+    result = whatif.audit_untouched_window(
+        db,
+        pair="EUR_USD",
+        timeframe="D",
+        min_window=timedelta(days=90),
+    )
+    assert result.window is not None
+    assert result.window.start > span_start
+    assert result.window.end < datetime(2024, 7, 21, 0, 0, tzinfo=UTC)
+    assert result.window.end - result.window.start >= timedelta(days=90)
