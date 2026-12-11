@@ -1180,18 +1180,25 @@ def evaluate_threshold_what_ifs(
         failing_candidates = [
             c for c in candidates if threshold_key in c.failed_threshold_keys
         ]
-        # Read current threshold from stored validation records (median if runs
-        # differed), falling back to runtime GATE_B_THRESHOLDS.
-        recorded_vals = [
-            c.thresholds[threshold_key]
-            for c in failing_candidates
-            if threshold_key in c.thresholds
-        ]
-        current_value = (
-            float(median(recorded_vals))
-            if recorded_vals
-            else float(GATE_B_THRESHOLDS[threshold_key])
+        runtime_default = float(GATE_B_THRESHOLDS[threshold_key])
+        by_threshold: dict[float, list[_RejectedCandidate]] = {}
+        for cand in failing_candidates:
+            thr_val = float(cand.thresholds.get(threshold_key, runtime_default))
+            by_threshold.setdefault(thr_val, []).append(cand)
+        # Pick the exact threshold value that blocked the most candidates (never
+        # synthesize a median across runs that used different thresholds), breaking
+        # ties in favor of the current runtime GATE_B_THRESHOLDS value.
+        current_value, failing_candidates = max(
+            by_threshold.items(),
+            key=lambda item: (
+                len(item[1]),
+                math.isclose(item[0], runtime_default, rel_tol=1e-9, abs_tol=1e-12),
+                item[0],
+            ),
         )
+        failed_count = len(failing_candidates)
+        if failed_count < min_blocked_candidates:
+            continue
 
         near_misses = [
             c

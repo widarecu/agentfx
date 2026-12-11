@@ -973,3 +973,100 @@ def test_audit_extends_optimization_job_window_back_to_start_time(db):
     assert result.window is None or result.window.start >= datetime(
         2025, 7, 1, tzinfo=UTC
     )
+
+
+def test_mixed_threshold_runs_use_exact_baseline_never_synthetic_median(db):
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2019, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 12, 1, tzinfo=UTC),
+    )
+    _add_evo_run(
+        db,
+        "evorun_cagr_15",
+        created_at=_WEEK_START,
+        config={
+            "effective_data_window_start": "2021-01-01T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    _add_evo_run(
+        db,
+        "evorun_cagr_25",
+        created_at=_WEEK_START,
+        config={
+            "effective_data_window_start": "2021-01-01T00:00:00+00:00",
+            "effective_data_window_end": "2026-05-01T00:00:00+00:00",
+        },
+    )
+    # Two candidates failed min_cagr=0.15; two failed min_cagr=0.25.
+    # Runtime GATE_B_THRESHOLDS["min_cagr"] is 0.15, so it must pick 0.15 (NOT 0.20)
+    # and only count the 2 candidates actually evaluated against 0.15.
+    for idx, cagr in enumerate((0.12, 0.13)):
+        _add_rejected_candidate(
+            db,
+            f"cagr15_{idx}",
+            "evorun_cagr_15",
+            failures=[f"CAGR {cagr * 100:.1f}% < 15.0%"],
+            thresholds={
+                "sharpe_min": 1.0,
+                "max_drawdown": 0.10,
+                "hit_rate_min": 0.48,
+                "min_trades": 300,
+                "min_cagr": 0.15,
+            },
+            metrics={
+                "sharpe": 1.3,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": 360,
+                "cagr": cagr,
+            },
+        )
+    for idx, cagr in enumerate((0.20, 0.21)):
+        _add_rejected_candidate(
+            db,
+            f"cagr25_{idx}",
+            "evorun_cagr_25",
+            failures=[f"CAGR {cagr * 100:.1f}% < 25.0%"],
+            thresholds={
+                "sharpe_min": 1.0,
+                "max_drawdown": 0.10,
+                "hit_rate_min": 0.48,
+                "min_trades": 300,
+                "min_cagr": 0.25,
+            },
+            metrics={
+                "sharpe": 1.3,
+                "max_drawdown": 0.06,
+                "hit_rate": 0.54,
+                "n_trades": 360,
+                "cagr": cagr,
+            },
+        )
+    db.commit()
+
+    outcomes = whatif.evaluate_threshold_what_ifs(
+        db,
+        start=_WEEK_START,
+        end=_MONDAY,
+        owner_id=None,
+        review_key="2026-12-14",
+        check_coverage=lambda *_: (True, None),
+        backtest_fn=lambda **_: {
+            "metrics": {
+                "sharpe": 1.2,
+                "max_drawdown": -0.06,
+                "hit_rate": 0.53,
+                "n_trades": 40,
+                "cagr": 0.14,
+            }
+        },
+    )
+    assert len(outcomes) == 1
+    assert outcomes[0].status == "evaluated"
+    assert outcomes[0].current_value == pytest.approx(0.15)
+    assert outcomes[0].failed_count == 2
+    assert outcomes[0].additional_passing_count == 2
