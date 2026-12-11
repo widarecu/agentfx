@@ -543,6 +543,88 @@ class TestEvidenceGates:
         return linear
 
     @pytest.mark.parametrize(
+        "state_type,state_name",
+        [("started", "In Progress"), ("completed", "Done"), ("canceled", "Canceled")],
+    )
+    @pytest.mark.parametrize("semantic_match", [False, True])
+    def test_pm_suppresses_existing_case_without_even_commenting(
+        self, linear, monkeypatch, state_type, state_name, semantic_match
+    ):
+        from agentfx.agents.fleet import case_recall
+        from agentfx.agents.fleet.case_files import CaseReadiness
+        from agentfx.api.models import QACaseFile
+
+        issue = _issue(
+            "AFX-115", state_type, state_name, completedAt="2026-11-28T00:00:00Z"
+        )
+        linear.issues[issue["id"]] = issue
+        if not semantic_match:
+            (
+                linear.open_matches
+                if state_type == "started"
+                else linear.closed_matches
+            ).append(issue)
+        evidence = linear_client.FindingEvidence(
+            "newer_evidence", "2026-12-02T00:00:00Z"
+        )
+        batch = case_recall.VerdictBatch(
+            verdicts=[
+                case_recall.ObservationVerdict(
+                    observation_index=0,
+                    verdict="explained" if semantic_match else "new",
+                    case_identifier=issue["identifier"] if semantic_match else None,
+                    related_case_identifiers=[],
+                    evidence_items=[
+                        case_recall.EvidenceCitation(
+                            id=evidence.id, timestamp=evidence.observed_at, pnl=None
+                        )
+                    ],
+                )
+            ]
+        )
+        monkeypatch.setattr(case_recall.llm, "count_input_tokens", lambda *_: 1)
+        model = MagicMock(return_value=SimpleNamespace(output=batch))
+        monkeypatch.setattr(case_recall.llm, "structured_call", model)
+        record = MagicMock()
+        monkeypatch.setattr(case_recall, "_record_call", record)
+        case = QACaseFile(issue_id=issue["id"], identifier=issue["identifier"])
+        observation = case_recall.Observation(0, "The same finding", (evidence,), {})
+        can_spend = MagicMock(return_value=True)
+        filer, reason = case_recall.prepare_case_filer(
+            MagicMock(),
+            CaseReadiness((case,)),
+            [observation],
+            key="pm",
+            allow_recurrence=False,
+            can_spend=can_spend,
+        )
+        assert not reason
+        result = filer(_spec(source_label="PM agent", evidence_items=(evidence,)), 0)
+        assert result.action == "skipped:covered"
+        assert result.identifier == "AFX-115"
+        assert result.url == issue["url"]
+        assert not result.filed
+        assert linear.writes == []
+        assert can_spend.call_args.args[0] > 0
+        assert record.call_args.args[-1] == case_recall.AgentRole.PM
+
+    def test_pm_creation_explicitly_targets_triage_and_uses_pm_source(
+        self, linear, monkeypatch
+    ):
+        resolve = MagicMock(return_value=("team", ["pm-source-label"]))
+        monkeypatch.setattr(linear_client, "_resolve_team_and_labels", resolve)
+        result = linear_client.file_case_finding(
+            _spec(source_label="PM agent"), case=None, allow_recurrence=False
+        )
+        assert result.action == "created"
+        assert "PM agent" in resolve.call_args.kwargs["names"]
+        kind, fields = linear.writes[0]
+        assert kind == "issueCreate"
+        assert fields["stateId"] == "triage"
+        assert fields["labelIds"] == ["pm-source-label"]
+        assert "priority" not in fields
+
+    @pytest.mark.parametrize(
         "type_,name,timestamp,expected",
         [
             ("completed", "Done", None, "skipped:undated_evidence"),

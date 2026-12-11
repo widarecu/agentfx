@@ -10,7 +10,7 @@ from urllib.parse import quote
 
 from sqlalchemy.orm import Session
 
-from agentfx.agents.fleet.pm_factory_review import recent_factory_review_lines
+from agentfx.agents.fleet.pm_factory_review import recent_factory_review
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
 from agentfx.api.models.evolution import EvolutionRun, Generation, StrategyGenome
 from agentfx.api.models.run import Run, RunEnvironment, RunStatus
@@ -45,6 +45,7 @@ class MorningEmail:
     worries: tuple[str, ...]
     details: BriefLine
     factory_review: tuple[str, ...] = ()
+    factory_tickets: tuple[BriefLine, ...] = ()
 
     def sections(self) -> tuple[tuple[str, tuple[BriefLine, ...]], ...]:
         sections = (
@@ -59,9 +60,12 @@ class MorningEmail:
                 tuple(map(BriefLine, self.worries)) or (BriefLine("Nothing to flag."),),
             ),
         )
-        if self.factory_review:
+        if self.factory_review or self.factory_tickets:
             sections += (
-                ("WEEKLY FACTORY REVIEW", tuple(map(BriefLine, self.factory_review))),
+                (
+                    "WEEKLY FACTORY REVIEW",
+                    (*map(BriefLine, self.factory_review), *self.factory_tickets),
+                ),
             )
         return sections
 
@@ -330,6 +334,11 @@ def build_morning_email(
         else "nothing for you today"
     )
     review_floor = actions_through - timedelta(days=7)
+    review_lines, review_tickets = recent_factory_review(
+        db,
+        since=max(previous_brief_at or review_floor, review_floor),
+        through=actions_through,
+    )
     return MorningEmail(
         subject=f"Morning brief, {today.day} {today:%b}: {ending}",
         decisions=decisions,
@@ -337,9 +346,11 @@ def build_morning_email(
         actions=actions,
         worries=tuple(worries[:2]),
         details=BriefLine("", "Details in the portal", portal_url("/")),
-        factory_review=recent_factory_review_lines(
-            db,
-            since=max(previous_brief_at or review_floor, review_floor),
-            through=actions_through,
+        factory_review=review_lines,
+        factory_tickets=tuple(
+            BriefLine(ticket.text, ticket.identifier, ticket.url)
+            if ticket.url
+            else BriefLine(f"{ticket.text}: {ticket.identifier}")
+            for ticket in review_tickets
         ),
     )

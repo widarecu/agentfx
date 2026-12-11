@@ -22,14 +22,13 @@ import re
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time
 from typing import Any
 
 from pydantic import Field
 from sqlalchemy.orm import Session
 
 from agentfx.agents.fleet.llm import LLMCallResult, structured_call_with_backoff
-from agentfx.agents.fleet.log_buffer import get_global_buffer
 from agentfx.agents.fleet.memory import DecisionRecord, record_decision
 from agentfx.agents.fleet.quant_analyst import (
     _MIN_TRADES_FOR_ANALYSIS,
@@ -47,6 +46,7 @@ from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 from agentfx.api.services.evidence import active_paper_deployments, run_granularity
 from agentfx.core.forward_test import ForwardTestEvaluation, compute_sharpe_divergence
 from agentfx.integrations.linear_client import FilingResult
+from agentfx.services.platform_warnings import count_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -161,7 +161,7 @@ class QADigest:
     runs: list[RunBlock]
     findings: list[Finding]
     platform_problems: list[PlatformProblem]
-    warnings_24h: int
+    warnings_24h: int | None
     trading: int = 0
     halts: int = 0
     # Immediate emails name what happened instead of the up/down count.
@@ -243,10 +243,15 @@ class QADigest:
             if not problems
             else f"Not healthy: {problems} problem{'s' if problems > 1 else ''}."
         )
+        warnings = (
+            "warnings in 24h: unknown"
+            if self.warnings_24h is None
+            else f"{_count(self.warnings_24h, 'warning')} in 24h"
+        )
         return (
             f"{health} {_count(trading, 'run')} trading, "
             f"{_count(halts, 'halt') if halts else 'no halts'}, "
-            f"{_count(self.warnings_24h, 'warning')} in 24h."
+            f"{warnings}."
         )
 
     @property
@@ -641,10 +646,6 @@ def platform_problems(db: Session, today: date) -> list[PlatformProblem]:
     return problems
 
 
-def _warnings_24h(now: datetime) -> int:
-    return get_global_buffer().count_since(since=now - timedelta(hours=24))
-
-
 # ─────────────────────────────────────────────────────────────────────
 # The model's part: one-line summary + plain wording of the findings
 # ─────────────────────────────────────────────────────────────────────
@@ -809,7 +810,7 @@ def build_digest(
         findings=findings[:MAX_FINDINGS],
         more_findings=max(0, len(findings) - MAX_FINDINGS),
         platform_problems=problems,
-        warnings_24h=_warnings_24h(now),
+        warnings_24h=count_warnings(db, now),
         trading=trading,
         halts=halts,
         filings=[(f.title, filing) for f in findings for filing in f.filings]
@@ -968,7 +969,7 @@ def _deliver_immediate(
                 runs=[],
                 findings=[],
                 platform_problems=problems,
-                warnings_24h=_warnings_24h(now),
+                warnings_24h=count_warnings(db, now),
                 trading=trading,
                 halts=halts,
                 event="Platform problem found.",

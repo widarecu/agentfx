@@ -159,6 +159,7 @@ def file_case_finding(
     stale_case_reasons: dict[str, str] | None = None,
     observed_evidence: tuple[FindingEvidence, ...] | None = None,
     now: datetime | None = None,
+    allow_recurrence: bool = True,
 ) -> FilingResult:
     """Verify a semantic match, using the fingerprint as a backstop for new findings."""
     now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -223,6 +224,9 @@ def file_case_finding(
                             reason=stale_case_reasons[node["identifier"]],
                         )
                 state = _issue_state(target)
+                if not allow_recurrence and state in {"open", "done", "canceled"}:
+                    verdict = "known_open" if state == "open" else "explained"
+                    return result("skipped:covered")
                 if state == "open":
                     verdict = "known_open"
                     outcome = _comment_on_open_issue(client, target, spec, now=now)
@@ -314,7 +318,13 @@ def file_case_finding(
             return result("skipped:cap_hit")
         if case is None:
             created = _create_triage_issue(
-                client, team_key=team_key, spec=spec, now=now
+                client,
+                team_key=team_key,
+                spec=spec,
+                now=now,
+                issue_id=None
+                if allow_recurrence
+                else _stable_linear_id(spec.fingerprint),
             )
         else:
             recurrence_spec = replace(
