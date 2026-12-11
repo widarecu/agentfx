@@ -971,7 +971,7 @@ def test_interrupted_call_reservation_can_pause_retries(sweep, monkeypatch):
     assert row.daily_cost_usd == pytest.approx(0.1)
 
 
-def test_interruption_refunds_only_the_in_flight_attempt(sweep, monkeypatch):
+def test_interruption_refunds_only_the_in_flight_attempt(sweep, monkeypatch, caplog):
     db, gh, _, call, _ = sweep
     monkeypatch.setattr(reviewer.settings, "AGENT_REVIEWER_MAX_ATTEMPTS", 3)
     call.side_effect = [
@@ -991,6 +991,11 @@ def test_interruption_refunds_only_the_in_flight_attempt(sweep, monkeypatch):
     (row,) = _rows(db)
     assert (row.status, row.attempts, row.interruptions) == ("error", 3, 1)
     assert row.last_error == "RuntimeError"
+    assert any(
+        record.exc_info and record.exc_info[0] is RuntimeError
+        for record in caplog.records
+        if record.name == reviewer.__name__
+    )
 
 
 @pytest.mark.parametrize("posted", [False, True])

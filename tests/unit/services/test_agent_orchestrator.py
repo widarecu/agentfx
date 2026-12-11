@@ -26,6 +26,7 @@ from agentfx.agents.fleet import (
     platform_engineer,
     pm_factory_review,
     portfolio_manager,
+    pr_reviewer,
     qa_digest,
     quant_analyst,
 )
@@ -223,6 +224,22 @@ class TestMonthlyAlert:
 
 
 class TestLifespanGating:
+    async def test_reviewer_tick_passes_lifespan_shutdown_signal(self, monkeypatch):
+        monkeypatch.setattr(agent_orchestrator, "_reviewer_stopping", Event())
+        session = MagicMock()
+        monkeypatch.setattr(agent_orchestrator, "SessionLocal", session)
+        poll = MagicMock()
+        monkeypatch.setattr(pr_reviewer, "poll_pipeline_reviews", poll)
+
+        agent_orchestrator._pr_reviewer_poll_tick()
+
+        poll.assert_called_once()
+        assert poll.call_args.args == (session.return_value.__enter__.return_value,)
+        should_stop = poll.call_args.kwargs["should_stop"]
+        assert not should_stop()
+        await agent_orchestrator.shutdown_lifespan_tasks()
+        assert should_stop()
+
     def test_disabled_flag_registers_no_tasks(self):
         with patch.object(agent_orchestrator.settings, "AGENT_FLEET_ENABLED", False):
             tasks = agent_orchestrator.register_lifespan_tasks()

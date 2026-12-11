@@ -2063,7 +2063,10 @@ def poll_pipeline_reviews(
                 except Exception as exc:
                     db.rollback()
                     logger.warning(
-                        "pr_reviewer: PR #%d failed (%s)", number, type(exc).__name__
+                        "pr_reviewer: PR #%d failed (%s)",
+                        number,
+                        type(exc).__name__,
+                        exc_info=True,
                     )
                     row = db.scalar(
                         select(PRReviewRun).filter_by(

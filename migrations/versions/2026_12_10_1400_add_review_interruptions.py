@@ -1,14 +1,14 @@
 """Track deployments that interrupted a PR review (AFX-250).
 
 Revision ID: d0a75fe9c124
-Revises: 9d2e41c7b5a3
+Revises: 5a9a50548af7
 """
 
 import sqlalchemy as sa
 from alembic import op
 
 revision = "d0a75fe9c124"
-down_revision = "9d2e41c7b5a3"
+down_revision = "5a9a50548af7"
 branch_labels = None
 depends_on = None
 
