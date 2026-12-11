@@ -424,6 +424,41 @@ def test_quiet_proof_rejects_left_edge_intermediate_bar_conflict(candle_rows):
         )
 
 
+@pytest.mark.parametrize(
+    ("m15_vol", "expected_pass"),
+    [(8, False), (3, False), (5, True)],
+    ids=["exceeds-overlap", "below-contained", "consistent"],
+)
+def test_quiet_proof_checks_non_dividing_intermediate_bar_volume(
+    candle_rows, m15_vol, expected_pass
+):
+    h1_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
+    # M10 bars in H1 [02:00, 03:00): 02:00 has vol 5, 02:10 is missing, rest have vol 5.
+    candle_rows("M10", h1_start, [5, None, 5, 5, 5, 5], pair="EUR_USD")
+    candle_rows("H1", h1_start, [25], pair="EUR_USD")
+    # M15 [02:00, 02:15) overlaps only observed M10@02:00 (vol 5) and missing M10@02:10.
+    candle_rows("M15", h1_start, [m15_vol], pair="EUR_USD")
+
+    if expected_pass:
+        df = bt_module.load_price_df_from_db(
+            "EUR_USD",
+            "M10",
+            h1_start,
+            h1_start + timedelta(minutes=50),
+            require_complete_coverage=True,
+        )
+        assert len(df) == 5
+    else:
+        with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M10"):
+            bt_module.load_price_df_from_db(
+                "EUR_USD",
+                "M10",
+                h1_start,
+                h1_start + timedelta(minutes=50),
+                require_complete_coverage=True,
+            )
+
+
 def test_complete_coverage_accepts_weekend_closure():
     start = datetime(2025, 6, 13, 20, tzinfo=UTC)
     end = datetime(2025, 6, 15, 21, tzinfo=UTC)

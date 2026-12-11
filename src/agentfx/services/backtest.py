@@ -1034,8 +1034,18 @@ def _intermediate_bars_consistent(
                     ts - child_step, side="right"
                 ) : child_volumes.index.searchsorted(sub_end)
             ]
-            if overlap.empty:
+            if overlap.empty or sum(overlap) < sub_vol:
                 return False
+            if sub_end - ts >= child_step:
+                contained = child_volumes.iloc[
+                    child_volumes.index.searchsorted(
+                        ts
+                    ) : child_volumes.index.searchsorted(
+                        sub_end - child_step, side="right"
+                    )
+                ]
+                if not contained.empty and sum(contained) > sub_vol:
+                    return False
     return True
 
 
