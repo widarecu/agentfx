@@ -938,27 +938,94 @@ def _next_candle_start(
     return _candle_starts(granularity, start, start + timedelta(seconds=2 * seconds))[1]
 
 
-_VOLUME_PARENT = {
-    "S5": "S10",
-    "S10": "S30",
-    "S15": "S30",
-    "S30": "M1",
-    "M1": "M5",
-    "M2": "M10",
-    "M4": "H1",
-    "M5": "M10",
-    "M10": "M30",
-    "M15": "M30",
-    "M30": "H1",
-    "H1": "H4",
-    "H2": "D",
-    "H3": "D",
-    "H4": "D",
-    "H6": "D",
-    "H8": "D",
-    "H12": "D",
-    "D": "W",
-}
+def _volume_parents(granularity: str) -> tuple[str, ...]:
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    child_seconds = GRANULARITY_SECONDS.get(granularity)
+    if child_seconds is None or granularity in ("W", "M"):
+        return ()
+    return tuple(
+        name
+        for name, seconds in sorted(
+            GRANULARITY_SECONDS.items(), key=lambda item: item[1]
+        )
+        if name != "M" and seconds > child_seconds and seconds % child_seconds == 0
+    )
+
+
+def _intermediate_bars_consistent(
+    series,
+    intermediate: list[str],
+    left: pd.Timestamp,
+    right: pd.Timestamp,
+    child_seconds: int,
+    child_volumes: pd.Series,
+    volume: Callable[[object], int | None],
+) -> bool:
+    from agentfx.api.models import Candle
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    rows = (
+        series.with_entities(
+            Candle.timeframe, Candle.timestamp, Candle.volume, Candle.complete
+        )
+        .filter(
+            Candle.timeframe.in_(intermediate),
+            Candle.timestamp >= left,
+            Candle.timestamp < right,
+        )
+        .all()
+    )
+    if not rows:
+        return True
+
+    grids: dict[str, pd.DatetimeIndex] = {}
+    seen: set[tuple[str, pd.Timestamp]] = set()
+    child_step = timedelta(seconds=child_seconds)
+    for row in rows:
+        sub_vol = volume(row)
+        if sub_vol is None:
+            return False
+        tf = row.timeframe
+        tf_seconds = GRANULARITY_SECONDS[tf]
+        ts = pd.to_datetime(row.timestamp, utc=True)
+        if (tf, ts) in seen:
+            return False
+        seen.add((tf, ts))
+        grid = grids.get(tf)
+        if grid is None:
+            grid = _candle_starts(tf, left, right - timedelta(microseconds=1))
+            grids[tf] = grid
+        if ts not in grid:
+            return False
+        sub_end = _next_candle_start(tf, ts, tf_seconds)
+        if sub_end > right:
+            if tf_seconds % child_seconds == 0:
+                partial = child_volumes.iloc[
+                    child_volumes.index.searchsorted(
+                        ts
+                    ) : child_volumes.index.searchsorted(right)
+                ]
+                if not partial.empty and sum(partial) > sub_vol:
+                    return False
+            continue
+        if tf_seconds % child_seconds == 0:
+            sub_observed = child_volumes.iloc[
+                child_volumes.index.searchsorted(ts) : child_volumes.index.searchsorted(
+                    sub_end
+                )
+            ]
+            if sub_observed.empty or sum(sub_observed) != sub_vol:
+                return False
+        else:
+            overlap = child_volumes.iloc[
+                child_volumes.index.searchsorted(
+                    ts - child_step, side="right"
+                ) : child_volumes.index.searchsorted(sub_end)
+            ]
+            if overlap.empty:
+                return False
+    return True
 
 
 def _quiet_candle_proof(
@@ -973,19 +1040,19 @@ def _quiet_candle_proof(
     from agentfx.api.models import Candle
     from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
 
-    parent = _VOLUME_PARENT.get(granularity) if exchange == "oanda" else None
-    if parent is None:
+    parent_candidates = _volume_parents(granularity) if exchange == "oanda" else ()
+    if not parent_candidates:
         return lambda _: False
 
     child_seconds = GRANULARITY_SECONDS[granularity]
-    parent_step = timedelta(seconds=GRANULARITY_SECONDS[parent])
     finer = [
         name for name, seconds in GRANULARITY_SECONDS.items() if seconds < child_seconds
     ]
     start_utc, end_utc = pd.to_datetime([start, end], utc=True)
-    parents = None
+    available_parents: tuple[str, ...] | None = None
+    parent_grids: dict[str, pd.DatetimeIndex] = {}
     child_volumes = pd.Series(dtype=object)
-    accounted = {}
+    accounted: dict[tuple[str, pd.Timestamp], str] = {}
     series = db.query(Candle).filter(
         Candle.exchange == exchange, Candle.instrument == instrument
     )
@@ -1001,51 +1068,104 @@ def _quiet_candle_proof(
             return int(value)
         return None
 
-    def prove(missing: pd.Timestamp) -> bool:
-        nonlocal parents, child_volumes
+    def evaluate_parent(parent: str, missing: pd.Timestamp) -> str:
+        parent_seconds = GRANULARITY_SECONDS[parent]
+        parents = parent_grids.get(parent)
         if parents is None:
-            parents = _candle_starts(parent, start_utc, end_utc + 2 * parent_step)
+            parent_step = timedelta(seconds=parent_seconds)
+            parents = _candle_starts(
+                parent, start_utc - 2 * parent_step, end_utc + 2 * parent_step
+            )
+            parent_grids[parent] = parents
+        position = parents.searchsorted(missing, side="right") - 1
+        if position < 0 or position + 1 >= len(parents):
+            return "inconclusive"
+        left, right = parents[position], parents[position + 1]
+        key = (parent, left)
+        if key in accounted:
+            return accounted[key]
+
+        child_starts = _candle_starts(
+            granularity, left, right - timedelta(microseconds=1)
+        )
+        # A partial or misaligned parent cannot prove a quiet interval.
+        if (
+            child_starts.empty
+            or child_starts[0] != left
+            or _next_candle_start(granularity, child_starts[-1], child_seconds) != right
+            or child_starts[0] < start_utc
+            or child_starts[-1] > end_utc
+        ):
+            accounted[key] = "inconclusive"
+            return "inconclusive"
+
+        parent_rows = (
+            series.with_entities(Candle.volume, Candle.complete)
+            .filter(Candle.timeframe == parent, Candle.timestamp == left)
+            .limit(2)
+            .all()
+        )
+        if not parent_rows:
+            accounted[key] = "absent"
+            return "absent"
+        if len(parent_rows) != 1:
+            accounted[key] = "contradicted"
+            return "contradicted"
+
+        parent_vol = volume(parent_rows[0])
+        observed = child_volumes.iloc[
+            child_volumes.index.searchsorted(left) : child_volumes.index.searchsorted(
+                right
+            )
+        ]
+        if (
+            parent_vol is None
+            or observed.empty
+            or not observed.index.is_unique
+            or not observed.index.isin(child_starts).all()
+            or not observed.notna().all()
+            or sum(observed) != parent_vol
+        ):
+            accounted[key] = "contradicted"
+            return "contradicted"
+
+        intermediate = [
+            name
+            for name, seconds in GRANULARITY_SECONDS.items()
+            if child_seconds < seconds < parent_seconds
+        ]
+        if intermediate and not _intermediate_bars_consistent(
+            series,
+            intermediate,
+            left,
+            right,
+            child_seconds,
+            child_volumes,
+            volume,
+        ):
+            accounted[key] = "contradicted"
+            return "contradicted"
+
+        accounted[key] = "proved"
+        return "proved"
+
+    def prove(missing: pd.Timestamp) -> bool:
+        nonlocal available_parents, child_volumes
+        if available_parents is None:
+            present = {
+                tf
+                for (tf,) in series.with_entities(Candle.timeframe)
+                .filter(Candle.timeframe.in_(parent_candidates))
+                .distinct()
+                .all()
+            }
+            available_parents = tuple(p for p in parent_candidates if p in present)
             child_volumes = pd.Series(
                 [volume(row) for row in candles],
                 index=pd.to_datetime([row.timestamp for row in candles], utc=True),
                 dtype=object,
             ).sort_index()
-        position = parents.searchsorted(missing, side="right") - 1
-        if position < 0:
-            return False
-        left, right = parents[position : position + 2]
-        if left not in accounted:
-            child_starts = _candle_starts(
-                granularity, left, right - timedelta(microseconds=1)
-            )
-            observed = child_volumes.iloc[
-                child_volumes.index.searchsorted(
-                    left
-                ) : child_volumes.index.searchsorted(right)
-            ]
-            # A partial parent cannot explain a gap at a replay window edge.
-            if (
-                child_starts.empty
-                or child_starts[0] != left
-                or _next_candle_start(granularity, child_starts[-1], child_seconds)
-                != right
-                or child_starts[-1] > end_utc
-                or not observed.index.isin(child_starts).all()
-            ):
-                accounted[left] = False
-            else:
-                parent_row = (
-                    series.with_entities(Candle.volume, Candle.complete)
-                    .filter(Candle.timeframe == parent, Candle.timestamp == left)
-                    .one_or_none()
-                )
-                accounted[left] = (
-                    parent_row is not None
-                    and not observed.empty
-                    and observed.notna().all()
-                    and sum(observed) == volume(parent_row)
-                )
-        if not accounted[left]:
+        if not available_parents:
             return False
         if finer:
             # A matching parent is not proof if another stored series saw ticks.
@@ -1061,7 +1181,13 @@ def _quiet_candle_proof(
                 is not None
             ):
                 return False
-        return True
+        for parent in available_parents:
+            outcome = evaluate_parent(parent, missing)
+            if outcome == "proved":
+                return True
+            if outcome == "contradicted":
+                return False
+        return False
 
     return prove
 
