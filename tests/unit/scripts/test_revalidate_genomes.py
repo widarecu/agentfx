@@ -4,16 +4,21 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine, event, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from agentfx.agents.validator import _default_backtest_fn
 from agentfx.api import models
+from agentfx.api.core import database
 from agentfx.api.core.database import Base
 from agentfx.api.services.evolution import (
     generate_validation_fold_id,
     holdout_spec_key,
 )
 from agentfx.api.services.paper import list_approval_queue_for_user
+from agentfx.api.services.verified_gap import VerifiedGapService
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
+from agentfx.services import backtest as bt_module
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "revalidate_genomes.py"
 _spec = importlib.util.spec_from_file_location("revalidate_genomes", _SCRIPT)
@@ -247,6 +252,126 @@ def test_dry_run_reports_failures_and_respects_id_filter_without_writing(setup, 
     assert "[queued]" in output
     assert "OOS fold 1/1" in output
     assert "Dry run: 0 pass, 1 fail, 0 skipped, 1 would replace, 0 unchanged." in output
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "contained",
+        "partial start",
+        "partial end",
+        "adjacent partials",
+        "other instrument",
+        "other timeframe",
+        "no gap",
+        "naive",
+        "malformed",
+        "read failure",
+    ],
+)
+def test_replay_verified_empty_gap_coverage(setup, monkeypatch, capsys, case):
+    db, writes, _ = setup
+    start = datetime(2022, 1, 10, 12, tzinfo=UTC)
+    bar_start = start + timedelta(hours=1)
+    bar_end = bar_start + timedelta(hours=1)
+    half_bar = timedelta(minutes=30)
+    db.add_all(
+        models.Candle(
+            exchange="oanda",
+            instrument="EUR_USD",
+            timeframe="H1",
+            timestamp=timestamp,
+            open=1.0,
+            high=1.0,
+            low=1.0,
+            close=1.0,
+            volume=1,
+            complete=True,
+        )
+        for timestamp in (start, bar_end)
+    )
+    db.commit()
+    writes.clear()
+    monkeypatch.setattr(database, "SessionLocal", lambda: Session(db.bind))
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+
+    ranges = {
+        "partial start": {(bar_start + half_bar, bar_end)},
+        "partial end": {(bar_start, bar_end - half_bar)},
+        "adjacent partials": {
+            (bar_start, bar_start + half_bar),
+            (bar_start + half_bar, bar_end),
+        },
+        "no gap": set(),
+        "naive": {(bar_start.replace(tzinfo=None), bar_end.replace(tzinfo=None))},
+        "malformed": {("invalid", bar_end), (bar_end, bar_start)},
+    }.get(case, {(bar_start, bar_end)})
+    recorded_key = (
+        "oanda",
+        "GBP_USD" if case == "other instrument" else "EUR_USD",
+        "M30" if case == "other timeframe" else "H1",
+    )
+    lookups = []
+
+    def recorded_gaps(session, exchange, instrument, timeframe):
+        lookup = (exchange, instrument, timeframe)
+        lookups.append(lookup)
+        if case == "read failure":
+            raise SQLAlchemyError("verified gap read failed")
+        return ranges if lookup == recorded_key else set()
+
+    monkeypatch.setattr(VerifiedGapService, "get_verified_gaps", recorded_gaps)
+    run_metrics_fixture = job.run_backtest_from_db
+
+    def checked_backtest(**kwargs):
+        # Use real coverage on a small price window; keep the saved-fold metrics fixture.
+        result = bt_module.run_backtest_from_db(
+            **{**kwargs, "start": start, "end": bar_end}
+        )
+        assert result["n"] == 2
+        return run_metrics_fixture(**kwargs)
+
+    monkeypatch.setattr(job, "run_backtest_from_db", checked_backtest)
+    if case == "contained":
+        assert job.revalidate(db, genome_ids=["pass", "queued-fail"]) == 0
+        output = capsys.readouterr().out
+        gap_text = f"EUR_USD H1 {bar_start.isoformat()} to {bar_end.isoformat()}"
+        for genome_id in ("pass", "queued-fail"):
+            assert (
+                f"{genome_id}: verified empty gaps used in replay coverage: {gap_text}"
+                in output
+            )
+        assert (
+            output.splitlines()[-1] == "Distinct verified empty gaps used: " + gap_text
+        )
+        assert "Dry run: 1 pass, 1 fail, 0 skipped" in output
+        assert lookups and set(lookups) == {recorded_key}
+        lookups.clear()
+
+        normal = {
+            "instrument": "EUR_USD",
+            "granularity": "H1",
+            "start": start,
+            "end": bar_end,
+            "spread_pips": 1.25,
+        }
+        assert bt_module.run_backtest_from_db(**normal)["n"] == 2
+        assert _default_backtest_fn(**normal)["n"] == 2
+        with pytest.raises(bt_module.IncompleteCandleWindow, match="missing H1 candle"):
+            bt_module.run_backtest_from_db(**normal, require_complete_coverage=True)
+        assert not lookups
+    else:
+        assert job.revalidate(db, apply=True, genome_ids=["pass"]) == 1
+        output = capsys.readouterr().out
+        assert "pass: PASS -> NOT CHECKED" in output
+        assert "Distinct verified empty gaps used: none" in output
+        assert (
+            "could not read verified empty gaps"
+            if case == "read failure"
+            else "missing H1 candle"
+        ) in output
+        assert lookups and set(lookups) == {("oanda", "EUR_USD", "H1")}
+    assert not writes
 
 
 def test_legacy_genome_without_reserved_holdout_fails_without_using_new_data(setup):

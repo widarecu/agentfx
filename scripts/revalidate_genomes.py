@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 
@@ -38,6 +39,7 @@ from agentfx.core.position_sizing import MAX_LEVERAGE
 from agentfx.core.validation import WalkForwardFold, oos_window
 from agentfx.services.backtest import (
     IncompleteCandleWindow,
+    VerifiedGap,
     reuse_candles,
     run_backtest_from_db,
 )
@@ -135,6 +137,7 @@ def _replay(
     genome: models.StrategyGenome,
     run: models.EvolutionRun,
     folds: list[WalkForwardFold],
+    on_verified_gap: Callable[[VerifiedGap], None],
 ) -> tuple[ValidationResult, models.HoldoutEvaluation | None]:
     if run.imported_from_run_id is not None:
         raise ReplayUnavailable(
@@ -174,7 +177,13 @@ def _replay(
     def backtest(**kwargs):
         nonlocal backtest_error
         try:
-            return run_backtest_from_db(**{**kwargs, "require_complete_coverage": True})
+            return run_backtest_from_db(
+                **{
+                    **kwargs,
+                    "require_complete_coverage": True,
+                    "on_verified_gap": on_verified_gap,
+                }
+            )
         except FileNotFoundError as exc:
             backtest_error = f"missing candles for {kwargs['start']} to {kwargs['end']}"
             if isinstance(exc, IncompleteCandleWindow):
@@ -275,6 +284,16 @@ def _replacement(genome, old_folds, result):
     return changed, evidence, new_folds
 
 
+def _format_verified_gaps(gaps: set[VerifiedGap]) -> str:
+    return (
+        "; ".join(
+            f"{gap.instrument} {gap.timeframe} {gap.start.isoformat()} to {gap.end.isoformat()}"
+            for gap in sorted(gaps)
+        )
+        or "none"
+    )
+
+
 def revalidate(
     db: Session, *, apply: bool = False, genome_ids: list[str] | None = None
 ) -> int:
@@ -287,6 +306,7 @@ def revalidate(
     db.rollback()
     counts: Counter[str] = Counter()
     trading_failures = []
+    distinct_gaps: set[VerifiedGap] = set()
     if genome_ids:
         for genome_id in sorted(set(genome_ids) - set(ids)):
             print(
@@ -304,12 +324,22 @@ def revalidate(
             genome, run, trading = row
             group = "trading on paper" if trading else "queued"
             old_folds = list(genome.validation_folds)
+            used_gaps: set[VerifiedGap] = set()
             try:
-                result, claim = _replay(db, genome, run, _original_folds(old_folds))
+                result, claim = _replay(
+                    db, genome, run, _original_folds(old_folds), used_gaps.add
+                )
             except ReplayUnavailable as exc:
                 counts["skipped"] += 1
                 print(f"{genome_id}: PASS -> NOT CHECKED | [{group}] {exc}")
                 continue
+            finally:
+                distinct_gaps.update(used_gaps)
+                if used_gaps:
+                    print(
+                        f"{genome_id}: verified empty gaps used in replay coverage: "
+                        + _format_verified_gaps(used_gaps)
+                    )
             changed, evidence, new_folds = _replacement(genome, old_folds, result)
             if apply and changed:
                 db.execute(
@@ -342,6 +372,7 @@ def revalidate(
         f"{counts['changed']} {'replaced' if apply else 'would replace'}, "
         f"{counts['PASS'] + counts['FAIL'] - counts['changed']} unchanged."
     )
+    print("Distinct verified empty gaps used: " + _format_verified_gaps(distinct_gaps))
     return int(counts["skipped"] > 0)
 
 
