@@ -397,10 +397,21 @@ def _filing_options(
         )
         pair_label = outcome.pair.replace("_", "/")
         summary_line = format_what_if_review_line(outcome)
+        cur_token = (
+            f"{outcome.current_value:g}"
+            if outcome.current_value is not None
+            else "unknown"
+        )
+        prop_token = (
+            f"{outcome.proposed_value:g}"
+            if outcome.proposed_value is not None
+            else "unknown"
+        )
         options[slug] = FindingSpec(
             fingerprint=(
                 f"pm:factory:threshold_what_if:{outcome.pair}:"
-                f"{outcome.timeframe}:{outcome.threshold_key}"
+                f"{outcome.timeframe}:{outcome.threshold_key}:"
+                f"{cur_token}_to_{prop_token}"
             ),
             title=(
                 f"Approve or reject {outcome.threshold_label.lower()} change for "

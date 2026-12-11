@@ -1121,3 +1121,56 @@ def test_audit_recovers_complete_subwindow_around_missing_candle_gap(db):
     assert result.window.start > span_start
     assert result.window.end < datetime(2024, 7, 21, 0, 0, tzinfo=UTC)
     assert result.window.end - result.window.start >= timedelta(days=90)
+
+
+def test_different_threshold_proposals_produce_distinct_fingerprints():
+    summary = whatif.WindowReplaySummary(
+        candidates_replayed=2,
+        total_trades=90,
+        median_sharpe=1.2,
+        median_cagr=0.18,
+        worst_max_drawdown=0.07,
+        median_hit_rate=0.53,
+        profitable_count=2,
+        within_dd_cap_count=2,
+    )
+    snap = {
+        "week_start": "2026-12-07",
+        "search_coverage": [],
+        "paper_runs": [],
+        "validation_checks_not_evaluated": {},
+    }
+    out_250 = whatif.ThresholdWhatIfOutcome(
+        pair="EUR_USD",
+        timeframe="H4",
+        threshold_key="min_trades",
+        threshold_label="Trade count",
+        status="evaluated",
+        window_start="2019-01-01",
+        window_end="2020-12-31",
+        current_value=300.0,
+        proposed_value=250.0,
+        failed_count=3,
+        additional_passing_count=2,
+        window_results=summary,
+    )
+    out_275 = whatif.ThresholdWhatIfOutcome(
+        pair="EUR_USD",
+        timeframe="H4",
+        threshold_key="min_trades",
+        threshold_label="Trade count",
+        status="evaluated",
+        window_start="2019-01-01",
+        window_end="2020-12-31",
+        current_value=300.0,
+        proposed_value=275.0,
+        failed_count=3,
+        additional_passing_count=1,
+        window_results=summary,
+    )
+    opt_a = review._filing_options(snap, now=_MONDAY, what_ifs=[out_250])
+    opt_b = review._filing_options(snap, now=_MONDAY, what_ifs=[out_275])
+    slug = "threshold_what_if_EUR_USD_H4_min_trades"
+    assert opt_a[slug].fingerprint != opt_b[slug].fingerprint
+    assert opt_a[slug].fingerprint.endswith("300_to_250")
+    assert opt_b[slug].fingerprint.endswith("300_to_275")
