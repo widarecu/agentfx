@@ -323,6 +323,26 @@ def _clamp_window_to_data(
 
     clamped_start = max(requested_window[0], oldest_ts)
     clamped_end = min(requested_window[1], newest_ts)
+    if clamped_start >= clamped_end:
+        return None
+
+    from agentfx.agents.fleet.pm_threshold_whatif import (
+        recorded_what_if_windows,
+        subtract_intervals,
+    )
+
+    used_what_if_windows = recorded_what_if_windows(
+        db, pair=instrument, timeframe=granularity
+    )
+    if used_what_if_windows:
+        remaining = subtract_intervals(
+            (clamped_start, clamped_end), used_what_if_windows
+        )
+        if not remaining:
+            return None
+        clamped_start, clamped_end = max(
+            remaining, key=lambda span: (span[1] - span[0], span[1])
+        )
     return (clamped_start, clamped_end)
 
 
