@@ -157,9 +157,9 @@ def test_full_oos_dsr_excludes_fully_closed_fx_days():
         backtest_fn=fn,
         collect_dsr_sample=True,
     )
-    # Sept 13–Dec 31 includes 16 closed Saturdays and Christmas Day.
-    # Sundays reopen in the evening and open days without trades still count.
-    assert result.dsr_sample.size == 93
+    # Sept 13–Dec 31 includes 16 closed Saturdays. Sundays and Christmas Day
+    # reopen in the evening, and open days without trades still count.
+    assert result.dsr_sample.size == 94
 
 
 def test_full_oos_without_returns_fails_explicitly():

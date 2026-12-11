@@ -178,6 +178,84 @@ def test_complete_coverage_only_exempts_bars_wholly_inside_rollover():
         )
 
 
+@pytest.fixture(params=["2024-12-24", "2024-12-31", "2025-12-24", "2025-12-31"])
+def holiday_window(request):
+    close = pd.Timestamp(f"{request.param} 22:00:00", tz="UTC")
+    return close, close + pd.Timedelta(days=1, minutes=4, seconds=55)
+
+
+@pytest.mark.parametrize(
+    ("granularity", "minutes"),
+    [("M1", 1), ("M5", 5), ("M10", 10), ("M30", 30), ("H1", 60)],
+)
+def test_complete_coverage_accepts_all_aligned_bars_inside_holiday(
+    holiday_window, granularity, minutes
+):
+    close, reopen = holiday_window
+    step = pd.Timedelta(minutes=minutes)
+    absent = pd.date_range(close, reopen - step, freq=step)
+    start, end = close - step, absent[-1] + step
+    bt_module._check_candle_coverage(
+        pd.DatetimeIndex([start, end]), granularity, start, end
+    )
+
+
+def test_holiday_coverage_requires_whole_bar_inside_closure(holiday_window):
+    close, reopen = holiday_window
+    tick = pd.Timedelta(microseconds=1)
+    minutes = pd.Timedelta(minutes=2)
+    assert bt_module._within_fx_closure(close, reopen - tick)
+    assert not bt_module._within_fx_closure(close - minutes, close + minutes - tick)
+    assert not bt_module._within_fx_closure(reopen - minutes, reopen + minutes - tick)
+
+
+@pytest.mark.parametrize(
+    ("granularity", "step", "offset"),
+    [
+        ("S5", "5s", "0s"),
+        ("M1", "1min", "-55s"),
+        ("M5", "5min", "-295s"),
+        ("M5", "5min", "5s"),
+        ("M30", "30min", "25min5s"),
+        ("H1", "1h", "55min5s"),
+    ],
+)
+def test_complete_coverage_rejects_gaps_at_or_after_holiday_reopen(
+    holiday_window, granularity, step, offset
+):
+    _, reopen = holiday_window
+    missing = reopen + pd.Timedelta(offset)
+    present = missing + pd.Timedelta(step)
+    with pytest.raises(
+        bt_module.IncompleteCandleWindow, match=f"missing {granularity} candle"
+    ):
+        bt_module._check_candle_coverage(
+            pd.DatetimeIndex([present]), granularity, missing, present
+        )
+
+
+@pytest.mark.parametrize(
+    "instant",
+    ["2023-12-24 22:00", "2023-12-31 22:00", "2026-12-24 22:00", "2026-12-31 22:00"],
+)
+def test_complete_coverage_does_not_extrapolate_holiday_eve(instant):
+    missing = pd.Timestamp(instant, tz="UTC")
+    present = missing + pd.Timedelta(hours=1)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing H1 candle"):
+        bt_module._check_candle_coverage(
+            pd.DatetimeIndex([present]), "H1", missing, present
+        )
+
+
+def test_complete_coverage_rejects_trading_gap_before_holiday_close(holiday_window):
+    close, _ = holiday_window
+    missing = close - pd.Timedelta(hours=1)
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing H1 candle"):
+        bt_module._check_candle_coverage(
+            pd.DatetimeIndex([close]), "H1", missing, close
+        )
+
+
 @pytest.mark.parametrize(
     ("granularity", "opens"),
     [

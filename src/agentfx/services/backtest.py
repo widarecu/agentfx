@@ -916,17 +916,26 @@ def _verified_gap_proof(
 
 
 def _within_fx_closure(start: pd.Timestamp, last: pd.Timestamp) -> bool:
-    from agentfx.api.workers.market_calendar import NEW_YORK, market_closure_at
+    from agentfx.api.workers.market_calendar import (
+        NEW_YORK,
+        holiday_closures,
+        market_closure_at,
+    )
 
     closure = market_closure_at(start)
     if closure[0] and market_closure_at(last) == closure:
         return True
     local_start, local_last = (ts.tz_convert(NEW_YORK) for ts in (start, last))
     # OANDA's FX session has a 16:59–17:05 New York rollover break.
+    # A documented holiday reopen takes precedence over the usual break.
     return (
         local_start.date() == local_last.date()
         and local_start.hour * 60 + local_start.minute >= 16 * 60 + 59
         and local_last.hour * 60 + local_last.minute < 17 * 60 + 5
+        and not any(
+            end.date() == last.tz_convert(UTC).date() and end <= last
+            for _, end in holiday_closures()
+        )
     )
 
 
