@@ -460,25 +460,48 @@ def test_quiet_proof_checks_non_dividing_intermediate_bar_volume(
 
 
 @pytest.mark.parametrize(
-    ("h12_vol", "h12_complete", "expected_pass"),
-    [(80, True, False), (250, True, True), (80, False, True)],
-    ids=["contradictory-h12", "consistent-h12", "incomplete-h12"],
+    ("h12_vol", "h12_complete", "add_incomplete_outside_h4", "expected_pass"),
+    [
+        (80, True, False, False),
+        (80, True, True, False),
+        (250, True, False, True),
+        (80, False, False, True),
+    ],
+    ids=[
+        "contradictory-h12",
+        "contradictory-h12-with-incomplete-sibling",
+        "consistent-h12",
+        "incomplete-h12",
+    ],
 )
 def test_quiet_proof_checks_enclosing_wider_parent_contradiction(
-    candle_rows, h12_vol, h12_complete, expected_pass
+    candle_rows, h12_vol, h12_complete, add_incomplete_outside_h4, expected_pass
 ):
     h12_start = datetime(2023, 1, 2, 22, 0, tzinfo=UTC)
     h4_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
     candle_rows("M30", h4_start, [20, 20, 20, 20, None, None, 10, 10], pair="AUD_USD")
+    if add_incomplete_outside_h4:
+        candle_rows(
+            "M30",
+            h4_start + timedelta(hours=4),
+            [1],
+            pair="AUD_USD",
+            complete=False,
+        )
     candle_rows("H4", h4_start, [100], pair="AUD_USD")
     candle_rows("H12", h12_start, [h12_vol], pair="AUD_USD", complete=h12_complete)
 
+    window_end = (
+        h4_start + timedelta(hours=4)
+        if add_incomplete_outside_h4
+        else h4_start + timedelta(minutes=30 * 7)
+    )
     if expected_pass:
         df = bt_module.load_price_df_from_db(
             "AUD_USD",
             "M30",
             h4_start,
-            h4_start + timedelta(minutes=30 * 7),
+            window_end,
             require_complete_coverage=True,
         )
         assert len(df) == 6
@@ -488,7 +511,7 @@ def test_quiet_proof_checks_enclosing_wider_parent_contradiction(
                 "AUD_USD",
                 "M30",
                 h4_start,
-                h4_start + timedelta(minutes=30 * 7),
+                window_end,
                 require_complete_coverage=True,
             )
 

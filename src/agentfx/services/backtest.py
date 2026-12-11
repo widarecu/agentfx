@@ -1138,16 +1138,12 @@ def _quiet_candle_proof(
             if wider_vol is None:
                 wider_consistent[key] = False
                 return False
-            observed_in_wider = child_volumes.iloc[
+            complete_observed = child_volumes.iloc[
                 child_volumes.index.searchsorted(
                     w_left
                 ) : child_volumes.index.searchsorted(w_right)
-            ]
-            if (
-                not observed_in_wider.empty
-                and observed_in_wider.notna().all()
-                and sum(observed_in_wider) > wider_vol
-            ):
+            ].dropna()
+            if not complete_observed.empty and sum(complete_observed) > wider_vol:
                 wider_consistent[key] = False
                 return False
             wider_consistent[key] = True
