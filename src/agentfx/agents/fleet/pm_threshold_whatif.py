@@ -981,6 +981,11 @@ def _extract_candidate_record(
             if (direction == "min" and val < thr) or (direction == "max" and val > thr):
                 failed_keys.add(t_key)
 
+    if has_fold_dd_failure:
+        failed_keys.add("max_drawdown")
+        if "max_drawdown" not in metrics and worst_fold_dd is not None:
+            metrics["max_drawdown"] = worst_fold_dd
+
     if not failed_keys:
         return None
     return _RejectedCandidate(
@@ -1061,7 +1066,7 @@ def _candidate_margin(
     if metric_key not in candidate.metrics:
         return None
     val = (
-        abs(candidate.metrics[metric_key])
+        max(abs(candidate.metrics[metric_key]), candidate.worst_fold_dd or 0.0)
         if threshold_key == "max_drawdown"
         else candidate.metrics[metric_key]
     )
