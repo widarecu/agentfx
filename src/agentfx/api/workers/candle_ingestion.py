@@ -52,6 +52,9 @@ GAP_DETECTION_MULTIPLIER = 5
 # Adaptive health check: re-run after this many seconds when gaps remain
 CATCH_UP_HEALTH_CHECK_INTERVAL = 300  # 5 minutes
 
+# Maintenance budget for previously confirmed ranges, per instrument and timeframe.
+MAX_VERIFIED_GAP_RECHECKS = 100
+
 # Wilson UAT 2026-08-02: buffer added to the minute-boundary alignment
 # in the polling loop. OANDA marks a closed bar available within ~1s of
 # bar close; the default 3s gives comfortable margin without wasted
@@ -768,6 +771,45 @@ def _missing_ranges(
                 yield start, following
 
 
+def _recheck_verified_gaps(instrument: str, granularity: str, db, limit: int) -> int:
+    from agentfx.adapters.oanda import OandaError
+
+    from ..services.verified_gap import VerifiedGapService
+
+    due = VerifiedGapService.get_due_rechecks(
+        db, "oanda", instrument, granularity, limit
+    )
+    total_healed = 0
+    for start, end in due:
+        if (end - start).total_seconds() > LARGE_GAP_THRESHOLD_SECONDS:
+            healed, verified_empty = heal_large_gap(
+                instrument, granularity, start, end, db
+            )
+        else:
+            try:
+                candles = fetch_candles_range(
+                    instrument, granularity, start, end, require_success=True
+                )
+            except OandaError:
+                continue
+            verified_empty = not candles
+            healed = (
+                store_candles(instrument, granularity, candles, db) if candles else 0
+            )
+
+        if verified_empty:
+            VerifiedGapService.mark_gap_verified(
+                db, "oanda", instrument, granularity, start, end
+            )
+        elif healed:
+            VerifiedGapService.remove_healed_gap(
+                db, "oanda", instrument, granularity, start, end
+            )
+        total_healed += healed
+
+    return total_healed
+
+
 def detect_and_heal_gaps(
     instrument: str, granularity: str, db=None
 ) -> tuple[int, bool]:
@@ -870,11 +912,6 @@ def detect_and_heal_gaps(
         small_gaps.sort(key=lambda g: g["from"], reverse=True)
         large_gaps.sort(key=lambda g: g["from"], reverse=True)
 
-        total_gaps = len(small_gaps) + len(large_gaps)
-        if total_gaps == 0:
-            logger.debug(f"No healable gaps found for {instrument}:{granularity}")
-            return 0, False
-
         if large_gaps:
             logger.info(
                 f"Found {len(large_gaps)} large gaps and {len(small_gaps)} small gaps "
@@ -975,6 +1012,14 @@ def detect_and_heal_gaps(
                     )
 
         hit_max = gaps_processed >= settings.MAX_GAPS_PER_HEALTH_CHECK
+        recheck_budget = min(
+            MAX_VERIFIED_GAP_RECHECKS,
+            settings.MAX_GAPS_PER_HEALTH_CHECK - gaps_processed,
+        )
+        if recheck_budget > 0:
+            total_healed += _recheck_verified_gaps(
+                instrument, granularity, db, recheck_budget
+            )
         return total_healed, hit_max
     finally:
         if should_close:

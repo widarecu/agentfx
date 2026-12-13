@@ -8,8 +8,8 @@ class VerifiedEmptyGap(Base):
     """A gap in candle data that OANDA confirmed has no data.
 
     When detect_and_heal_gaps() fetches from OANDA for a gap and receives
-    no candles, the gap is recorded here. Subsequent health checks skip
-    these gaps until GAP_REVERIFY_DAYS elapses.
+    no candles, the gap is recorded here. A gap remains verified while
+    waiting for its periodic recheck.
     """
 
     __tablename__ = "verified_empty_gaps"
