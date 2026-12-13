@@ -53,6 +53,14 @@ holidays:
     - "04-03"  # Good Friday
     - "12-25"  # Christmas Day
 
+# Observed OANDA holiday closures, in America/New_York wall time.
+# Start inclusive, end exclusive; do not extrapolate to unverified years.
+holiday_closures:
+  - {start: "2024-12-24 17:00:00", end: "2024-12-25 17:04:55"}
+  - {start: "2024-12-31 17:00:00", end: "2025-01-01 17:04:55"}
+  - {start: "2025-12-24 17:00:00", end: "2025-12-25 17:04:55"}
+  - {start: "2025-12-31 17:00:00", end: "2026-01-01 17:04:55"}
+
 # Early closes (reduced liquidity - gaps expected during/after these days)
 # Format: MM-DD
 early_closes:

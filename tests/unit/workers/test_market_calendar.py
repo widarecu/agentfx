@@ -1,16 +1,19 @@
 """Unit tests for the forex market calendar module."""
 
 from datetime import UTC, date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from src.agentfx.api.workers.market_calendar import (
     _is_low_liquidity_period,
     _spans_extended_closure,
     _spans_weekend,
+    holiday_closures,
     is_early_close,
     is_holiday,
     is_market_closure,
     load_calendar,
+    market_closure_at,
     reset_calendar,
 )
 
@@ -21,6 +24,71 @@ def reset_calendar_cache():
     reset_calendar()
     yield
     reset_calendar()
+
+
+@pytest.mark.parametrize(
+    ("eve", "holiday"),
+    [
+        ("2024-12-24", "2024-12-25"),
+        ("2024-12-31", "2025-01-01"),
+        ("2025-12-24", "2025-12-25"),
+        ("2025-12-31", "2026-01-01"),
+    ],
+)
+def test_market_closure_at_observed_holiday_hours(eve, holiday):
+    close = datetime.fromisoformat(f"{eve}T22:00:00+00:00")
+    reopen = datetime.fromisoformat(f"{holiday}T22:04:55+00:00")
+    tick = timedelta(microseconds=1)
+    closed = (True, f"holiday:{holiday}")
+    assert market_closure_at(close - tick) == (False, "")
+    assert market_closure_at(close) == closed
+    assert market_closure_at(close + timedelta(hours=1)) == closed
+    assert market_closure_at(reopen - tick) == closed
+    assert market_closure_at(reopen.astimezone(ZoneInfo("America/New_York"))) == (
+        False,
+        "",
+    )
+    assert market_closure_at(reopen) == (False, "")
+    assert market_closure_at(reopen + timedelta(hours=1)) == (False, "")
+
+
+def test_market_closure_at_preserves_other_holidays_without_extrapolating():
+    assert market_closure_at(datetime(2026, 12, 24, 22, tzinfo=UTC)) == (False, "")
+    assert market_closure_at(datetime(2026, 4, 3, 12, tzinfo=UTC)) == (
+        True,
+        "holiday:2026-04-03",
+    )
+
+
+def test_holiday_closure_cache_reloads_calendar_without_bounded_windows(tmp_path):
+    assert holiday_closures()
+    reset_calendar()
+    path = tmp_path / "calendar.yaml"
+    path.write_text('holidays: {2024: ["12-25"]}')
+    load_calendar(path)
+    assert holiday_closures() == ()
+    assert market_closure_at(datetime(2024, 12, 25, 23, tzinfo=UTC)) == (
+        True,
+        "holiday:2024-12-25",
+    )
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        "{}",
+        '[{start: "2024-12-24", end: "2024-12-25 17:04:55"}]',
+        '[{start: "2024-12-24 17:00:00+00:00", end: "2024-12-25 17:04:55"}]',
+        '[{start: "2024-11-03 01:30:00", end: "2024-11-03 17:00:00"}]',
+        '[{start: "2024-12-24 17:00:00", end: "2024-12-24 16:00:00"}]',
+    ],
+)
+def test_invalid_holiday_closure_configuration_is_rejected(tmp_path, entries):
+    path = tmp_path / "calendar.yaml"
+    path.write_text(f"holiday_closures: {entries}")
+    load_calendar(path)
+    with pytest.raises(ValueError, match="holiday_closures"):
+        holiday_closures()
 
 
 @pytest.mark.unit
