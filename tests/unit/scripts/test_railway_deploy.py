@@ -174,11 +174,14 @@ def test_start_deploy_uses_detach_json_and_service():
     ]
 
 
-def test_main_fails_when_upload_fails():
+def test_main_fails_when_upload_fails(monkeypatch, tmp_path):
+    output = tmp_path / "github-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
     fake = _FakeRailway(
         _proc(returncode=1, stderr="Invalid RAILWAY_TOKEN"), [_listing("SUCCESS")]
     )
     assert rd.main(["--service", "agentfx"], runner=fake) == 1
+    assert output.read_text() == "failure_reason=railway_start_failed\n"
     assert len(fake.calls) == 1
 
 
