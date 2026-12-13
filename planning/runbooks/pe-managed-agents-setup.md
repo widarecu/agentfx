@@ -99,7 +99,8 @@ HARD RULES:
 9. Railway is READ-ONLY: logs and deployment status. Never deploy,
    redeploy, restart, or change variables, settings, domains or
    services, and never print variable values. Railway changes happen
-   only through the deploy pipeline on `main`.
+   only through the deploy pipeline on `main`. The full rule is
+   `CLAUDE.md` hard rule 12.
 ```
 
 ## Environment
@@ -192,6 +193,12 @@ Whether a PR was opened is asked of GitHub (`GET /repos/widarecu/agentfx/pulls?h
 | b | Console prompt: bootstrap lines become `git config --global user.email "<APP_USER_ID>+agentfx-pe[bot]@users.noreply.github.com"` and `git config --global user.name "agentfx-pe[bot]"`. Replace `<APP_USER_ID>` with the `id` from `https://api.github.com/users/agentfx-pe%5Bbot%5D` | Commits are attributed to the App, not to Wilson's address |
 | c | After one PE PR shows `agentfx-pe[bot]` as author: delete the personal token `agentfx-fleet-pe` in GitHub and remove `GITHUB_TOKEN` from Railway. The vault credential stays; the backend now owns its value | Removes the last personal token from the hosted PE |
 | d | Linear (optional): in the Console vault, replace the OAuth credential for `https://mcp.linear.app/mcp` with a `static_bearer` credential (any placeholder value), then set `AGENT_PE_LINEAR_VAULT_CREDENTIAL_ID` on Railway to its ID | The PE's Linear writes are recorded as "AgentFX Platform Engineer", not Wilson |
+
+**AFX-254, for Wilson to apply in the Console:**
+
+| Change | Why |
+|---|---|
+| Rule 9 ends with "The full rule is `CLAUDE.md` hard rule 12." | Points the PE at the one written rule for agents' Railway access instead of restating it. The PE already reads `CLAUDE.md` at step 2, so the rule applies before the Console is updated |
 
 **AFX-126 (single-branch cutover), for Wilson to apply in the Console before `feat/agent-fleet` is deleted:**
 

@@ -35,6 +35,7 @@ A GitHub App acts as `name[bot]` with an installation token that normally lasts 
 | `RAILWAY_TOKEN`, `RAILWAY_BACKEND_URL` | GitHub Actions repository secrets for staging delivery (the URL is a legacy entry in the reported inventory). |
 | `VERCEL_TOKEN`, `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | GitHub Actions repository secrets for frontend deploy. |
 | Railway connector | Hosted PE vault; a Console OAuth sign-in by Wilson, with read-only tools for logs and deployment status. |
+| `MCP_RAILWAY_TOKEN` (AFX-254) | **Holder:** Devin (the Product Engineer Bot and the sessions it starts), as Wilson's personal Devin secret, used by the Railway CLI MCP server. **Scope:** a project token for the whole Railway staging project. **Purpose:** reading staging logs and deployment status only ([CLAUDE.md hard rule 12](../../CLAUDE.md#hard-rules)). **Known risk:** the token can read every staging variable, including the database address with its password and the OANDA key, and can change variables and settings; on 10 Dec 2026 it was used to read those and to write two price bars by hand (AFX-231, AFX-244). Only the written rule limits it. Removal or replacement is scheduled before live (AFX-190). |
 | `ANTHROPIC_API_KEY`; `DEVIN_API_KEY` and `DEVIN_ORG_ID` | Railway backend; fleet model calls and Devin session dispatch, respectively. |
 | `OANDA_API_KEY`, `OANDA_ACCOUNT_ID` | Railway, for paper trading (practice only). CI references the names, but their presence under another Actions scope was not verified. |
 
