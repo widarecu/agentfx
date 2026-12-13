@@ -1383,6 +1383,17 @@ def evaluate_threshold_what_ifs(
                 replayed_ids.append(cand.genome_id)
 
         if replay_error is not None:
+            if replayed_ids:
+                record_what_if_window(
+                    db,
+                    pair=pair,
+                    timeframe=timeframe,
+                    window=window,
+                    threshold_key=threshold_key,
+                    review_key=review_key,
+                    genome_ids=replayed_ids,
+                    status="skipped_partial_replay",
+                )
             outcomes.append(
                 ThresholdWhatIfOutcome(
                     pair=pair,

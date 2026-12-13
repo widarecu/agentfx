@@ -330,19 +330,67 @@ def _clamp_window_to_data(
         recorded_what_if_windows,
         subtract_intervals,
     )
+    from agentfx.core.validation import FINAL_HOLDOUT
 
+    min_remaining_span = 2 * FINAL_HOLDOUT
     used_what_if_windows = recorded_what_if_windows(
         db, pair=instrument, timeframe=granularity
     )
     if used_what_if_windows:
-        remaining = subtract_intervals(
-            (clamped_start, clamped_end), used_what_if_windows
-        )
+        pre_start, pre_end = clamped_start, clamped_end
+        remaining = subtract_intervals((pre_start, pre_end), used_what_if_windows)
         if not remaining:
+            logger.warning(
+                "Refusing rolling evolution window for %s:%s: "
+                "requested=%s..%s clamped=%s..%s fully covered by %d "
+                "recorded what-if window(s).",
+                instrument,
+                granularity,
+                requested_window[0].isoformat(),
+                requested_window[1].isoformat(),
+                pre_start.isoformat(),
+                pre_end.isoformat(),
+                len(used_what_if_windows),
+            )
             return None
-        clamped_start, clamped_end = max(
+        best_start, best_end = max(
             remaining, key=lambda span: (span[1] - span[0], span[1])
         )
+        if (best_start, best_end) != (pre_start, pre_end):
+            if best_end - best_start < min_remaining_span:
+                logger.warning(
+                    "Refusing rolling evolution window for %s:%s: "
+                    "requested=%s..%s clamped=%s..%s narrowed by %d "
+                    "recorded what-if window(s) to %s..%s (%d days < "
+                    "minimum %d days required for search + sealed holdout).",
+                    instrument,
+                    granularity,
+                    requested_window[0].isoformat(),
+                    requested_window[1].isoformat(),
+                    pre_start.isoformat(),
+                    pre_end.isoformat(),
+                    len(used_what_if_windows),
+                    best_start.isoformat(),
+                    best_end.isoformat(),
+                    (best_end - best_start).days,
+                    min_remaining_span.days,
+                )
+                return None
+            logger.warning(
+                "Rolling evolution window for %s:%s narrowed by %d "
+                "recorded what-if window(s): requested=%s..%s "
+                "clamped=%s..%s effective=%s..%s",
+                instrument,
+                granularity,
+                len(used_what_if_windows),
+                requested_window[0].isoformat(),
+                requested_window[1].isoformat(),
+                pre_start.isoformat(),
+                pre_end.isoformat(),
+                best_start.isoformat(),
+                best_end.isoformat(),
+            )
+            clamped_start, clamped_end = best_start, best_end
     return (clamped_start, clamped_end)
 
 
@@ -799,6 +847,17 @@ def _run_owned_evolution(run_id: str, owner_connection) -> None:
                 requested_window=requested_window,
             )
             if data_window is None:
+                if available is not None:
+                    raise DataWindowNotCoveredError(
+                        (
+                            f"Excluding recorded PM what-if windows for "
+                            f"{run.instrument}:{run.granularity} left no "
+                            f"contiguous untouched span long enough for "
+                            f"search plus sealed holdout."
+                        ),
+                        requested=requested_window,
+                        available=available,
+                    )
                 # No candles at all for this instrument+granularity —
                 # not a process crash, just an unmet precondition. Raise
                 # the structured exception so the downstream handler in

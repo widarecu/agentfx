@@ -1541,3 +1541,92 @@ def test_fold_only_drawdown_prefers_exact_stored_fold_drawdown_over_rounded_text
     assert outcomes[0].status == "evaluated"
     assert outcomes[0].threshold_key == "max_drawdown"
     assert outcomes[0].proposed_value == pytest.approx(0.106, abs=1e-4)
+
+
+def test_clamp_window_mid_history_what_if_logs_and_keeps_longest_valid_span(db, caplog):
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2019, 1, 1, tzinfo=UTC),
+        end=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    whatif.record_what_if_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        window=whatif.AuditedWindow(
+            start=datetime(2021, 1, 1, tzinfo=UTC),
+            end=datetime(2021, 7, 1, tzinfo=UTC),
+        ),
+        threshold_key="min_trades",
+        review_key="2026-12-14",
+        genome_ids=["g_mid"],
+        status="evaluated",
+    )
+    db.commit()
+
+    with caplog.at_level("WARNING"):
+        clamped = _clamp_window_to_data(
+            db,
+            instrument="EUR_USD",
+            granularity="H4",
+            requested_window=(
+                datetime(2019, 1, 1, tzinfo=UTC),
+                datetime(2026, 1, 1, tzinfo=UTC),
+            ),
+        )
+    assert clamped is not None
+    assert clamped[0] > datetime(2021, 7, 1, tzinfo=UTC)
+    assert clamped[1] == datetime(2026, 1, 1, tzinfo=UTC)
+    assert any(
+        "narrowed by 1 recorded what-if window(s)" in rec.message
+        and "requested=2019-01-01" in rec.message
+        and "effective=2021-07-01" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_clamp_window_mid_history_what_if_refuses_when_remaining_spans_too_short(
+    db, caplog
+):
+    # Total span is 500 days; a 90-day what-if right in the middle leaves ~205-day halves,
+    # each shorter than 2 * FINAL_HOLDOUT (366 days).
+    _seed_candles_span(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        start=datetime(2024, 1, 1, tzinfo=UTC),
+        end=datetime(2025, 5, 16, tzinfo=UTC),
+    )
+    whatif.record_what_if_window(
+        db,
+        pair="EUR_USD",
+        timeframe="H4",
+        window=whatif.AuditedWindow(
+            start=datetime(2024, 7, 25, tzinfo=UTC),
+            end=datetime(2024, 10, 23, tzinfo=UTC),
+        ),
+        threshold_key="min_trades",
+        review_key="2026-12-14",
+        genome_ids=["g_short"],
+        status="evaluated",
+    )
+    db.commit()
+
+    with caplog.at_level("WARNING"):
+        clamped = _clamp_window_to_data(
+            db,
+            instrument="EUR_USD",
+            granularity="H4",
+            requested_window=(
+                datetime(2024, 1, 1, tzinfo=UTC),
+                datetime(2025, 5, 16, tzinfo=UTC),
+            ),
+        )
+    assert clamped is None
+    assert any(
+        "Refusing rolling evolution window" in rec.message
+        and "minimum 366 days" in rec.message
+        for rec in caplog.records
+    )
