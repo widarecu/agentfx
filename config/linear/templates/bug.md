@@ -22,6 +22,7 @@ _Logs, screenshots, query output, run IDs, or UTC timestamps._
 _Include a regression test that fails before the fix and passes after. If Found in is not CI, link a **Test gap** issue explaining why tests missed it._
 
 _Use one checkbox per criterion, each with a test level and verification command. Use the test profile for E2E._
+_To check something on staging, say how: through the evidence service (`python3 scripts/afx.py evidence ...`, with the evidence IDs) or by asking on the ticket for a one-off job Wilson runs. Never by reading Railway variables or the staging database (`CLAUDE.md` hard rule 12)._
 
 ## Open questions
 _None, or up to three questions starting with `[NEEDS CLARIFICATION]`. If any remain, add `needs-wilson`._
