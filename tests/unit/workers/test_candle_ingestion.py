@@ -1,5 +1,6 @@
 """Unit tests for the candle ingestion worker."""
 
+import logging
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
@@ -1654,3 +1655,204 @@ def test_health_check_rebackfill_uses_full_history():
 
     svc.delete_candles.assert_called_once()
     assert backfill.call_args.kwargs["full_history"] is True
+
+
+@pytest.mark.unit
+class TestGapHealingLogging:
+    """AFX-260: gap-healing summary states fetch ranges vs missing intervals and log level."""
+
+    @pytest.fixture
+    def mock_deps(self):
+        with (
+            patch("src.agentfx.api.services.market_data.MarketDataService") as mock_mds,
+            patch(
+                "src.agentfx.api.workers.candle_ingestion.is_market_closure",
+                return_value=(False, ""),
+            ),
+            patch(
+                "src.agentfx.api.workers.candle_ingestion.fetch_candles_range",
+                return_value=[],
+            ),
+            patch(
+                "src.agentfx.api.workers.candle_ingestion.heal_large_gap",
+                return_value=(0, True),
+            ),
+            patch(
+                "src.agentfx.api.services.verified_gap.VerifiedGapService"
+            ) as mock_vgs,
+        ):
+            mock_vgs.get_verified_gaps.return_value = set()
+            yield {"mds": mock_mds, "db": MagicMock(), "vgs": mock_vgs}
+
+    def test_historical_merged_gaps_log_info_with_ranges_intervals_and_bounds(
+        self, mock_deps, caplog
+    ):
+        """Old gaps merged into fewer fetch ranges log INFO with both counts and oldest..newest."""
+        base = datetime(2023, 1, 4, 10, 0, tzinfo=UTC)
+        # Three separate 2-minute missing intervals within 60 minutes -> merged into 1 fetch range
+        # Gap 1: 10:01..10:03, Gap 2: 10:11..10:13, Gap 3: 10:21..10:23
+        timestamps = [
+            base,
+            base + timedelta(minutes=3),
+            *[base + timedelta(minutes=m) for m in range(4, 11)],
+            base + timedelta(minutes=13),
+            *[base + timedelta(minutes=m) for m in range(14, 21)],
+            base + timedelta(minutes=23),
+        ]
+        mock_deps["mds"].get_candle_timestamps.return_value = timestamps
+        now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("USD_CHF", "M1", mock_deps["db"], now=now)
+
+        warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert warnings == []
+
+        summary = [
+            r.message for r in caplog.records if "Historical gap catch-up" in r.message
+        ]
+        assert len(summary) == 1
+        assert (
+            summary[0]
+            == "Historical gap catch-up for USD_CHF:M1: 1 fetch range covering "
+            "3 missing intervals, oldest 2023-01-04T10:01:00Z "
+            "newest 2023-01-04T10:23:00Z"
+        )
+
+    def test_recent_gap_within_live_polling_window_logs_warning(
+        self, mock_deps, caplog
+    ):
+        """A gap overlapping the live polling window logs WARNING."""
+        # Wednesday 2026-12-09 (regular FX trading day)
+        now = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+        # Missing 12:16..12:20 (inside M1 30-minute live polling window 12:00..12:30)
+        timestamps = [
+            datetime(2026, 12, 9, 12, 15, tzinfo=UTC),
+            datetime(2026, 12, 9, 12, 20, tzinfo=UTC),
+        ]
+        mock_deps["mds"].get_candle_timestamps.return_value = timestamps
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"], now=now)
+
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == [
+            "Recent candle gaps in EUR_USD:M1: 1 fetch range covering "
+            "1 missing interval, oldest 2026-12-09T12:16:00Z "
+            "newest 2026-12-09T12:20:00Z"
+        ]
+
+    def test_mixed_historical_and_recent_gaps_warn_and_count_recent_ranges(
+        self, mock_deps, caplog
+    ):
+        """Mixed old and recent gaps log WARNING and call out how many ranges are recent."""
+        # Wednesday 2026-12-09 (regular FX trading day)
+        now = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+        old_base = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+        # Two nearby historical intervals (merged into 1 old range) + 1 recent interval
+        timestamps = [
+            old_base,
+            old_base + timedelta(minutes=3),  # missing 10:01..10:03
+            old_base + timedelta(minutes=4),
+            old_base + timedelta(minutes=7),  # missing 10:05..10:07
+            datetime(2026, 12, 9, 12, 15, tzinfo=UTC),
+            datetime(2026, 12, 9, 12, 20, tzinfo=UTC),  # missing 12:16..12:20 (recent)
+        ]
+        # Verify the middle span so only the historical and recent gaps remain
+        mock_deps["vgs"].get_verified_gaps.return_value = {
+            (
+                old_base + timedelta(minutes=8),
+                datetime(2026, 12, 9, 12, 15, tzinfo=UTC),
+            )
+        }
+        mock_deps["mds"].get_candle_timestamps.return_value = timestamps
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"], now=now)
+
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings == [
+            "Candle gaps in EUR_USD:M1: 2 fetch ranges (1 recent) covering "
+            "3 missing intervals, oldest 2026-12-08T10:01:00Z "
+            "newest 2026-12-09T12:20:00Z"
+        ]
+
+    def test_live_polling_window_boundary_is_exclusive_of_gap_end(
+        self, mock_deps, caplog
+    ):
+        """A gap ending right at the cutoff [from, cutoff) is historical; 1 min later is recent."""
+        now = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+        # M1 live polling window is 30 min -> cutoff is 12:00.
+        # Gap [11:56, 12:00) ends right at cutoff -> every missing bar is older than 12:00 -> INFO.
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            datetime(2026, 12, 9, 11, 55, tzinfo=UTC),
+            datetime(2026, 12, 9, 12, 0, tzinfo=UTC),
+        ]
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"], now=now)
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert any("Historical gap catch-up" in r.message for r in caplog.records)
+
+        # Gap [11:56, 12:01) includes the 12:00 bar -> WARNING.
+        caplog.clear()
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            datetime(2026, 12, 9, 11, 55, tzinfo=UTC),
+            datetime(2026, 12, 9, 12, 1, tzinfo=UTC),
+        ]
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"], now=now)
+
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+
+    def test_large_gap_respects_recency_and_reports_breakdown(self, mock_deps, caplog):
+        """Historical large gaps log INFO; a large gap ending within the live window logs WARNING."""
+        # Historical 10-day H4 gap (>7d LARGE_GAP_THRESHOLD_SECONDS)
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            datetime(2024, 1, 1, 0, 0, tzinfo=UTC),
+            datetime(2024, 1, 11, 0, 0, tzinfo=UTC),
+        ]
+        now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "H4", mock_deps["db"], now=now)
+
+        assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+        assert any(
+            "Historical gap catch-up for EUR_USD:H4: 1 fetch range (1 large) "
+            "covering 1 missing interval" in r.message
+            for r in caplog.records
+        )
+
+        # Recent 10-day H4 gap ending 1 day ago (inside H4's 30*4h = 5-day live polling window)
+        caplog.clear()
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            datetime(2026, 11, 28, 12, 0, tzinfo=UTC),
+            datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+        ]
+
+        with caplog.at_level(
+            logging.INFO, logger="src.agentfx.api.workers.candle_ingestion"
+        ):
+            detect_and_heal_gaps("EUR_USD", "H4", mock_deps["db"], now=now)
+
+        warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warnings) == 1
+        assert (
+            "Recent candle gaps in EUR_USD:H4: 1 fetch range (1 large)" in warnings[0]
+        )
