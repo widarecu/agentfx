@@ -109,6 +109,8 @@ jobs:
     # Above the wait in scripts/railway_deploy.py (25 min) so the script,
     # not the runner, reports a stuck deploy.
     timeout-minutes: 35
+    outputs:
+      failure_reason: ${{ steps.ship.outputs.failure_reason || (steps.service-config.outcome == 'failure' && 'railway_config_failed') || (steps.guard.outcome == 'failure' && 'railway_guard_failed') || '' }}
     env:
       TARGET_SHA: ${{ needs.plan.outputs.sha }}
 
@@ -119,6 +121,7 @@ jobs:
           fetch-depth: 0
 
       - name: Refuse to deploy an older commit than staging runs
+        id: guard
         run: python3 scripts/deploy_staging.py guard --sha "$TARGET_SHA" --component backend --backend-url "$BACKEND_URL"
 
       # The deploy tooling comes from this workflow's commit, so a manual
@@ -154,6 +157,7 @@ jobs:
       # plan or apply fails this job, so deploy sync moves the tickets to
       # Blocked. Destructive changes are refused (no --confirm-destructive).
       - name: Apply Railway service settings (.railway/railway.ts)
+        id: service-config
         run: |
           if [ ! -f .railway/railway.ts ]; then
             echo "No .railway/railway.ts at $TARGET_SHA; nothing to apply."
@@ -181,6 +185,7 @@ jobs:
       # the deploy, then polls that deployment until Railway reports SUCCESS
       # (exit 0) or FAILED / CRASHED / timeout (exit 1).
       - name: Deploy to Railway
+        id: ship
         run: python3 "$RUNNER_TEMP/railway_deploy.py" --service agentfx
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
@@ -359,7 +364,7 @@ jobs:
           BACKEND_RESULT: ${{ needs.deploy-backend.result }}
           FRONTEND_RESULT: ${{ needs.deploy-frontend.result }}
           VERIFY_RESULT: ${{ needs.verify.result }}
-          BACKEND_DETAIL: ${{ needs.verify.outputs.backend_detail }}
+          BACKEND_DETAIL: ${{ needs.deploy-backend.outputs.failure_reason || needs.verify.outputs.backend_detail }}
           FRONTEND_DETAIL: ${{ needs.verify.outputs.frontend_detail }}
           RECORD_RESULT: ${{ needs.record.result }}
           RECORDED: ${{ needs.record.outputs.recorded }}

@@ -106,7 +106,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _add_evidence(sub) -> None:
-    evidence = sub.add_parser("evidence", help="Read staging paper-run evidence")
+    evidence = sub.add_parser("evidence", help="Read staging evidence")
     actions = evidence.add_subparsers(dest="action", required=True)
     whoami = actions.add_parser("whoami", help="Identify the current evidence agent")
     whoami.set_defaults(path="/whoami")
@@ -132,6 +132,16 @@ def _add_evidence(sub) -> None:
         if name != "run":
             _add_evidence_pagination(action)
     _add_evidence_pagination(runs)
+    logs = actions.add_parser("logs", help="Read sanitized staging backend logs")
+    logs.add_argument("--level", choices=("INFO", "WARNING", "ERROR", "CRITICAL"))
+    logs.add_argument("--component")
+    logs.add_argument("--text")
+    deployments = actions.add_parser("deployments", help="Read staging deploy history")
+    for name, action in (("logs", logs), ("deployments", deployments)):
+        action.set_defaults(path=f"/{name}")
+        action.add_argument("--from", metavar="DATETIME")
+        action.add_argument("--to", metavar="DATETIME")
+        _add_evidence_pagination(action)
 
 
 def _add_evidence_pagination(parser: argparse.ArgumentParser) -> None:
@@ -162,6 +172,9 @@ def _read_evidence(args: argparse.Namespace) -> int:
             "from",
             "to",
             "source",
+            "level",
+            "component",
+            "text",
             "limit",
             "cursor",
         )

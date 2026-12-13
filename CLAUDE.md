@@ -19,6 +19,7 @@ Success means **profitable, live-ready strategies**, not PRs merged or experimen
 9. **Blocked on a product decision?** `python3 scripts/afx.py block AFX-<n> "question"` (Blocked + `needs-wilson` + the question), then stop. Don't guess.
 10. **Verify before you plan.** A ticket or doc saying "not done" is a starting point: grep the code first. Shipped features with stale tickets are common.
 11. **Paper trading is the aggressive sandbox.** No allocation caps or auto-halts on paper; the only guardrail there is OANDA's margin call. The risk limits in `planning/MVP_CONSTRAINTS.md` apply to live.
+12. **Railway access is for reading logs and deployment status only.** Never read service variables to obtain a credential, connect to a staging database from your own machine, write to staging data by hand, or change a Railway setting, variable, domain or network option. Instead: paper-trading data comes from the evidence service (`python3 scripts/afx.py evidence ...`); a one-off job on staging is asked for on the ticket and run inside the staging service by Wilson, or by the laptop orchestrator on his instruction; missing data access is a reason to `afx.py block` the ticket, not to find another way in. ([who holds a token](planning/runbooks/identities.md#deploy-and-other-integration-credentials), [evidence service](planning/architecture/EVIDENCE_SERVICE.md#2-who-can-read-what))
 
 ## Commands
 

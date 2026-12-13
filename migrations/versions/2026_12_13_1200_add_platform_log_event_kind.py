@@ -1,14 +1,14 @@
 """Classify platform funding events for the QA digest.
 
 Revision ID: 8c945dc275eb
-Revises: d0a75fe9c124
+Revises: c851027cb467
 """
 
 import sqlalchemy as sa
 from alembic import op
 
 revision = "8c945dc275eb"
-down_revision = "d0a75fe9c124"
+down_revision = "c851027cb467"
 branch_labels = None
 depends_on = None
 

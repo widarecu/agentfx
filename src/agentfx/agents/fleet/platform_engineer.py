@@ -515,6 +515,11 @@ def _render_dispatch_narrative(*, issue: ReadyIssue) -> str:
         "the evidence IDs. If the evidence shows designed behaviour, say so "
         "and do not build a fix. If you cannot verify it, say what is missing."
     )
+    lines.append(
+        "Read staging logs and deployments using `python3 scripts/afx.py evidence logs` "
+        "and `python3 scripts/afx.py evidence deployments`, not Railway. "
+        "Check `coverage` before drawing conclusions from missing records."
+    )
     lines.append("")
     lines.append(
         f"1. Create branch `agent/{_slugify(issue.identifier)}-"
