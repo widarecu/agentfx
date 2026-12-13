@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -110,6 +111,13 @@ def _add_evidence(sub) -> None:
     actions = evidence.add_subparsers(dest="action", required=True)
     whoami = actions.add_parser("whoami", help="Identify the current evidence agent")
     whoami.set_defaults(path="/whoami")
+    replay = actions.add_parser(
+        "revalidation",
+        help="Run read-only validation fidelity replay",
+        allow_abbrev=False,
+    )
+    replay.set_defaults(path="/revalidation")
+    replay.add_argument("--genome-ids", nargs="+", type=_revalidation_id)
     runs = actions.add_parser("runs", help="List paper runs")
     runs.set_defaults(path="/runs")
     runs.add_argument("--status")
@@ -137,6 +145,29 @@ def _add_evidence(sub) -> None:
 def _add_evidence_pagination(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--limit", type=int)
     parser.add_argument("--cursor")
+
+
+def _revalidation_id(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,119}", value):
+        raise argparse.ArgumentTypeError("expected a strategy genome ID")
+    return value
+
+
+def _stream_revalidation(response, key: str) -> int:
+    complete = False
+    for raw in response:
+        line = raw.decode("utf-8")
+        if key in line:
+            raise ValueError
+        complete = line.startswith("Dry run:") and line.endswith("\n")
+        print(line, end="", flush=True)
+    if not complete:
+        print(
+            "afx evidence: incomplete revalidation (missing Dry run: summary)",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    return EXIT_OK
 
 
 class _NoEvidenceRedirects(HTTPRedirectHandler):
@@ -168,8 +199,11 @@ def _read_evidence(args: argparse.Namespace) -> int:
         if (value := getattr(args, name, None)) is not None
     }
     url = f"{base_url.rstrip('/')}/api/v1/evidence{path}"
+    replay = args.action == "revalidation"
+    if replay and args.genome_ids:
+        filters["genome_ids"] = args.genome_ids
     if filters:
-        url += "?" + urlencode(filters)
+        url += "?" + urlencode(filters, doseq=True)
     try:
         base = urlsplit(base_url)
         if (
@@ -197,7 +231,9 @@ def _read_evidence(args: argparse.Namespace) -> int:
             if local_http
             else build_opener(_NoEvidenceRedirects())
         )
-        with opener.open(request, timeout=15) as response:
+        with opener.open(request, timeout=600 if replay else 15) as response:
+            if replay:
+                return _stream_revalidation(response, key)
             answer = json.dumps(json.load(response), ensure_ascii=False)
         if key in answer:
             raise ValueError
@@ -206,7 +242,12 @@ def _read_evidence(args: argparse.Namespace) -> int:
         print(f"afx evidence: error: HTTP {exc.code}", file=sys.stderr)
         return EXIT_ERROR
     except (URLError, OSError, HTTPException, ValueError):
-        print("afx evidence: error: could not read evidence response", file=sys.stderr)
+        detail = (
+            "incomplete revalidation (could not read full response)"
+            if replay
+            else "could not read evidence response"
+        )
+        print(f"afx evidence: error: {detail}", file=sys.stderr)
         return EXIT_ERROR
     print(answer)
     return EXIT_OK

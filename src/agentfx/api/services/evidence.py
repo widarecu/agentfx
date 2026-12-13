@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from math import isfinite
+from threading import Lock
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -30,6 +31,7 @@ from agentfx.api.models import (
     Trade,
     ValidationFold,
 )
+from agentfx.api.services.revalidation import fidelity_lines
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.stop_attribution import BrokerStopKind, StopApplied, attribute_stop
 from agentfx.services.paper_runner import _count_bars_since, pip_size_for_pair
@@ -40,13 +42,22 @@ ExitReason = Literal[
 ]
 Outcome = Literal["ok", "not_found", "refused"]
 Endpoint = Literal[
-    "whoami", "runs", "run", "trades", "trade", "orders", "equity", "decisions"
+    "whoami",
+    "runs",
+    "run",
+    "trades",
+    "trade",
+    "orders",
+    "equity",
+    "decisions",
+    "revalidation",
 ]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_RANGE = timedelta(days=90)
 _CLOSE_LOG_WINDOW = timedelta(minutes=1)
 _FOLD_FLOOR_FLAG_START = datetime(2026, 12, 6, tzinfo=UTC)
+_REVALIDATION_LOCK = Lock()
 _EXIT_REASONS = (
     "stop",
     "target",
@@ -1057,6 +1068,28 @@ class EvidenceQueries:
     def __init__(self, engine: Engine, *, agent: Agent):
         self._engine = engine
         self._agent = agent
+
+    def revalidation(self, genome_ids: list[str] | None) -> Iterator[str]:
+        if not _REVALIDATION_LOCK.acquire(blocking=False):
+            yield "Replay not started: another fidelity run is in progress.\n"
+            return
+        try:
+            _audit(
+                self._engine,
+                agent=self._agent,
+                endpoint="revalidation",
+                filters={"genome_ids": genome_ids},
+                run_id=None,
+                count=0,
+                evidence_ids=[],
+                result="ok",
+            )
+            yield "Read-only validation fidelity replay started.\n"
+            with _read_session(self._engine) as db:
+                for line in fidelity_lines(db, genome_ids):
+                    yield line + "\n"
+        finally:
+            _REVALIDATION_LOCK.release()
 
     def _answer(
         self,

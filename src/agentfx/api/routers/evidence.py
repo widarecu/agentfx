@@ -8,7 +8,9 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import StringConstraints
 
 from agentfx.api.core.agent_auth import EvidenceAuthRefusal, authenticate_evidence_agent
 from agentfx.api.core.database import engine
@@ -61,6 +63,24 @@ def _queries(request: Request) -> evidence.EvidenceQueries:
 
 
 Queries = Annotated[evidence.EvidenceQueries, Depends(_queries)]
+GenomeID = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,119}$")
+]
+
+
+@router.get("/revalidation")
+def revalidation(
+    request: Request,
+    queries: Queries,
+    genome_ids: Annotated[
+        list[GenomeID] | None, Query(min_length=1, max_length=100)
+    ] = None,
+) -> StreamingResponse:
+    if set(request.query_params) - {"genome_ids"}:
+        raise evidence.InvalidEvidenceQuery(
+            "Only genome_ids can be supplied to revalidation."
+        )
+    return StreamingResponse(queries.revalidation(genome_ids), media_type="text/plain")
 
 
 @dataclass

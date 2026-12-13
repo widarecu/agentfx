@@ -56,6 +56,7 @@ def test_all_evidence_routes_are_get_only():
         f"{PREFIX}{path}": {"GET"}
         for path in (
             "/whoami",
+            "/revalidation",
             "/runs",
             "/runs/{run_id}",
             "/runs/{run_id}/trades",
@@ -65,6 +66,32 @@ def test_all_evidence_routes_are_get_only():
             "/runs/{run_id}/decisions",
         )
     }
+
+
+@pytest.mark.parametrize(
+    "query", ["apply=true", "genome_ids=--apply", "genome_ids=x&apply=false"]
+)
+def test_revalidation_refuses_apply(client, monkeypatch, query):
+    def never_called(*args):
+        pytest.fail("invalid input reached the replay")
+
+    monkeypatch.setattr(evidence.evidence.EvidenceQueries, "revalidation", never_called)
+    response = client.get(f"{PREFIX}/revalidation?{query}", headers={HEADER: DEVIN_KEY})
+    assert response.status_code == 422
+
+
+def test_revalidation_stream_requires_evidence_key_and_accepts_ids(client, monkeypatch):
+    def replay(self, genome_ids):
+        assert genome_ids == ["first", "second"]
+        yield "Dry run: complete\n"
+
+    monkeypatch.setattr(evidence.evidence.EvidenceQueries, "revalidation", replay)
+    route = f"{PREFIX}/revalidation?genome_ids=first&genome_ids=second"
+    assert client.get(route).status_code == 401
+    response = client.get(route, headers={HEADER: DEVIN_KEY})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.text == "Dry run: complete\n"
 
 
 def test_key_identity_is_separate_from_portal_login(client, evidence_db, monkeypatch):
