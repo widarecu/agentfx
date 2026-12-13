@@ -4,7 +4,7 @@ import io
 import json
 import re
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -14,6 +14,9 @@ _ROOT = "https://api.github.com/repos/widarecu/agentfx"
 _LIMIT = 64 * 1024
 DEPLOY_RETENTION_DAYS = 30
 PAGE_SIZE = 5
+# GitHub allows reruns for 30 days after the initial run and up to 35 days
+# of workflow time (including waiting). Include both in the creation lookback.
+_MAX_RUN_START_LAG = timedelta(days=30 + 35)
 
 
 class DeploymentHistoryUnavailable(RuntimeError):
@@ -97,6 +100,7 @@ def read_page(
     incomplete = False
     deadline = monotonic() + 10
     try:
+        earliest_created = start - _MAX_RUN_START_LAG
         runs = json.loads(
             _read(
                 f"{_ROOT}/actions/workflows/deploy.yml/runs",
@@ -104,8 +108,9 @@ def read_page(
                 deadline=deadline,
                 params={
                     "branch": "main",
-                    # A rerun can start within the window even if created long before it.
-                    "created": f"<={end:%Y-%m-%dT%H:%M:%SZ}",
+                    "created": (
+                        f"{earliest_created:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}"
+                    ),
                     "per_page": PAGE_SIZE,
                     "page": page,
                     "exclude_pull_requests": "true",

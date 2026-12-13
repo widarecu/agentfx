@@ -83,7 +83,7 @@ def test_only_completed_staging_run_artifacts_are_read_and_token_stays_on_api(
             assert params == {
                 "branch": "main",
                 "exclude_pull_requests": "true",
-                "created": "<=2026-12-04T00:00:00Z",
+                "created": "2026-09-27T00:00:00Z..2026-12-04T00:00:00Z",
                 "per_page": 5,
                 "page": 1,
             }
@@ -102,6 +102,32 @@ def test_only_completed_staging_run_artifacts_are_read_and_token_stays_on_api(
     assert position == (1, 1)
     assert not incomplete
     assert get_page(offset=1) == ([], None, True)
+
+
+def test_deployment_cursor_ignores_runs_older_than_the_creation_lookback(monkeypatch):
+    start = datetime(2026, 12, 3, 12, tzinfo=UTC)
+    end = datetime(2026, 12, 3, 13, tzinfo=UTC)
+    old_runs = [
+        {"status": "completed", "event": "push", "created_at": "2026-09-29T11:59:59Z"}
+        for _ in range(history.PAGE_SIZE)
+    ]
+
+    def read(url, *, params, **_):
+        assert url.endswith("/workflows/deploy.yml/runs")
+        if params["created"].startswith("<="):
+            lower, upper = "", params["created"][2:]
+        else:
+            lower, upper = params["created"].split("..")
+        return json.dumps(
+            {
+                "workflow_runs": [
+                    run for run in old_runs if lower <= run["created_at"] <= upper
+                ]
+            }
+        ).encode()
+
+    monkeypatch.setattr(history, "_read", read)
+    assert get_page(start=start, end=end) == ([], None, False)
 
 
 @pytest.mark.parametrize(
