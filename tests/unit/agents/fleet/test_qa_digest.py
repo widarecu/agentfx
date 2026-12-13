@@ -176,6 +176,29 @@ def test_daily_email_covers_funding_gap_since_last_successful_digest(
         assert "daily fleet budget limit" not in body
 
 
+def test_daily_email_reports_when_its_own_narrative_does_not_fit(
+    evidence_db, outbox, monkeypatch, caplog
+):
+    _run(
+        evidence_db, "r1", pair="EURUSD", granularity="H1", name="Paper", days=1, pnl=0
+    )
+    can_spend = Mock(return_value=False)
+    monkeypatch.setattr(agent_orchestrator, "is_within_daily_budget", can_spend)
+
+    with caplog.at_level("INFO", logger=qa_digest.__name__):
+        assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+
+    qa_digest._call_narrative.assert_not_called()
+    assert can_spend.call_args.kwargs["reserve_usd"] > 0
+    assert any(
+        getattr(record, "funding_event", None)
+        == platform_warnings.FundingEvent.DAILY_CAP
+        for record in caplog.records
+    )
+    for body in outbox.call_args.kwargs["body"], outbox.call_args.kwargs["html_body"]:
+        assert "daily fleet budget limit was reached" in body
+
+
 def _evaluations(monkeypatch, by_run):
     monkeypatch.setattr(
         qa_digest,

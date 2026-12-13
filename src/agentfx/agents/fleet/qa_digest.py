@@ -801,7 +801,13 @@ def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
             system_chars=len(_NARRATIVE_PROMPT),
         ),
     ):
-        return None
+        logger.info(
+            "qa_digest: narrative skipped until fleet budget is available",
+            extra=FundingEvent.DAILY_CAP.log_extra,
+        )
+        return LLMCallResult(
+            None, "", settings.AGENT_QA_MODEL, 0, 0, 0, 0.0, "daily_budget"
+        )
     try:
         result = _call_narrative(facts)
     except Exception:
@@ -891,10 +897,15 @@ def _send(
     if _failed_attempts(db, key) >= MAX_SEND_ATTEMPTS:
         return False
     llm = _narrate(db, digest)
-    if not immediate and llm and llm.skipped_reason == "billing_error":
-        problem = _FUNDING_PROBLEMS[FundingEvent.BILLING]
-        if problem not in digest.platform_problems:
-            digest.platform_problems.append(problem)
+    if not immediate and llm:
+        funding_event = {
+            "billing_error": FundingEvent.BILLING,
+            "daily_budget": FundingEvent.DAILY_CAP,
+        }.get(llm.skipped_reason)
+        if funding_event is not None:
+            problem = _FUNDING_PROBLEMS[funding_event]
+            if problem not in digest.platform_problems:
+                digest.platform_problems.append(problem)
     text = render_qa_digest_text(digest, immediate=immediate)
     try:
         html = render_qa_digest_html(digest, immediate=immediate)
