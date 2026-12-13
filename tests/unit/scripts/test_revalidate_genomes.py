@@ -119,6 +119,20 @@ def test_fidelity_does_not_call_mismatched_replay_an_explained_failure(
     assert missing["today_verdict"] == "not checked"
 
 
+def test_fidelity_does_not_disclose_imported_failure_messages(setup):
+    db, _, calls = setup
+    db.get(models.EvolutionRun, "evolution").imported_from_run_id = "other-run"
+    db.get(models.StrategyGenome, "pass").validation_failures = ["private import text"]
+    db.commit()
+
+    lines = list(job.fidelity_lines(db, ["pass"]))
+    report = json.loads(next(line for line in lines if line.startswith("{")))
+    assert report["today_verdict"] == "not checked"
+    assert report["stored"]["failures"] is None
+    assert all("private import text" not in line for line in lines)
+    assert calls == []
+
+
 def test_fidelity_isolates_changed_dsr_trial_count(setup, monkeypatch):
     db, _, _ = setup
     genome = db.get(models.StrategyGenome, "pass")

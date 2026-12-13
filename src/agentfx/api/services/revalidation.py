@@ -743,12 +743,13 @@ def fidelity_lines(db: Session, genome_ids: list[str] | None = None) -> Iterator
     for genome, run, trading in rows:
         found.add(genome.id)
         old_folds = list(genome.validation_folds)
+        imported = run.imported_from_run_id is not None
         report = {
             "genome_id": genome.id,
             "group": "trading on paper" if trading else "queued",
             "stored": {
                 "passed": genome.validator_passed,
-                "failures": genome.validation_failures,
+                "failures": None if imported else genome.validation_failures,
                 "dsr": genome.validation_dsr,
                 "robustness": genome.validation_robustness,
                 "holdout": genome.validation_holdout,
