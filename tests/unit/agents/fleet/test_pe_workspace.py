@@ -907,6 +907,34 @@ class TestManagedAgentsAdapterSDK:
         assert row.provider_run_id is None
         assert "sessions.create failed" in (row.summary or "")
 
+    @pytest.mark.parametrize("during_kickoff", [False, True])
+    def test_billing_rejection_pauses_dispatch_and_emits_funding_event(
+        self, db, monkeypatch, caplog, during_kickoff
+    ):
+        import anthropic
+        from unittest.mock import MagicMock
+
+        self._configure_settings(monkeypatch)
+        fake_client = MagicMock()
+        fake_client.beta.sessions.create.return_value.id = "sess_billing"
+        error = RuntimeError("Your credit balance is too low")
+        error.status_code = 400
+        if during_kickoff:
+            fake_client.beta.sessions.events.send.side_effect = error
+        else:
+            fake_client.beta.sessions.create.side_effect = error
+        monkeypatch.setattr(anthropic, "Anthropic", lambda **_: fake_client)
+
+        result = pe_workspace.ManagedAgentsAdapter().dispatch(db, spec=_spec())
+
+        assert result.reason == "billing_error"
+        assert result.provider_run_id == ("sess_billing" if during_kickoff else None)
+        assert pe_workspace.billing_pause_until(db) is not None
+        assert any(
+            getattr(record, "funding_event", None) == "anthropic_billing"
+            for record in caplog.records
+        )
+
     def test_sessions_create_exception_never_leaks_pat(self, db, monkeypatch, caplog):
         """AFX-73: the PAT rides on the sessions.create request. If the
         SDK error echoes it, it must not reach the row summary (copied
