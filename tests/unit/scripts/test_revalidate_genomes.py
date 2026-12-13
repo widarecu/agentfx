@@ -439,3 +439,130 @@ def test_missing_replay_input_does_not_replace_a_verdict(
     assert not writes
     assert "pass: PASS -> NOT CHECKED" in capsys.readouterr().out
     assert db.get(models.StrategyGenome, "pass").validator_passed is True
+
+
+@pytest.mark.parametrize(
+    ("case", "should_pass"),
+    [
+        ("alternate_h4_quiet", True),
+        ("contradictory_h1", False),
+        ("incomplete_h4", False),
+        ("misaligned_h4", False),
+        ("may_4_real_hole", False),
+    ],
+)
+def test_replay_alternate_quiet_proof_and_misleading_matches(
+    setup, monkeypatch, capsys, case, should_pass
+):
+    db, writes, _ = setup
+    if case == "may_4_real_hole":
+        h4_start = datetime(2022, 5, 4, 17, 0, tzinfo=UTC)
+        m30_vols: list[int | None] = [100, 100, 100, 100, 291, None, None, 1]
+    elif case == "alternate_h4_quiet":
+        h4_start = datetime(2023, 1, 1, 22, 0, tzinfo=UTC)
+        m30_vols = [None, None, 50, 50, 50, 50, 50, 52]
+    else:
+        h4_start = datetime(2022, 6, 26, 21, 0, tzinfo=UTC)
+        m30_vols = [None, None, 50, 50, 50, 50, 50, 50]
+
+    observed_sum = sum(v for v in m30_vols if v is not None)
+    window_end = h4_start + timedelta(minutes=30 * 7)
+    db.add_all(
+        models.Candle(
+            exchange="oanda",
+            instrument="AUD_USD",
+            timeframe="M30",
+            timestamp=h4_start + timedelta(minutes=30 * i),
+            open=1.0,
+            high=1.0,
+            low=1.0,
+            close=1.0,
+            volume=vol,
+            complete=True,
+        )
+        for i, vol in enumerate(m30_vols)
+        if vol is not None
+    )
+    h4_ts = h4_start - timedelta(hours=1) if case == "misaligned_h4" else h4_start
+    db.add(
+        models.Candle(
+            exchange="oanda",
+            instrument="AUD_USD",
+            timeframe="H4",
+            timestamp=h4_ts,
+            open=1.0,
+            high=1.0,
+            low=1.0,
+            close=1.0,
+            volume=observed_sum,
+            complete=case != "incomplete_h4",
+        )
+    )
+    if case == "contradictory_h1":
+        db.add(
+            models.Candle(
+                exchange="oanda",
+                instrument="AUD_USD",
+                timeframe="H1",
+                timestamp=h4_start,
+                open=1.0,
+                high=1.0,
+                low=1.0,
+                close=1.0,
+                volume=12,
+                complete=True,
+            )
+        )
+    elif case == "may_4_real_hole":
+        db.add_all(
+            models.Candle(
+                exchange="oanda",
+                instrument="AUD_USD",
+                timeframe="M1",
+                timestamp=datetime(2022, 5, 4, 19, 30, tzinfo=UTC)
+                + timedelta(minutes=i),
+                open=1.0,
+                high=1.0,
+                low=1.0,
+                close=1.0,
+                volume=100,
+                complete=True,
+            )
+            for i in range(60)
+        )
+    db.commit()
+    writes.clear()
+
+    monkeypatch.setattr(database, "SessionLocal", lambda: Session(db.bind))
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (None, None))
+    monkeypatch.setattr(
+        VerifiedGapService, "get_verified_gaps", lambda *args, **kwargs: set()
+    )
+    run_metrics_fixture = job.run_backtest_from_db
+
+    def checked_backtest(**kwargs):
+        bt_module.run_backtest_from_db(
+            **{
+                **kwargs,
+                "instrument": "AUD_USD",
+                "granularity": "M30",
+                "start": h4_start,
+                "end": window_end,
+            }
+        )
+        return run_metrics_fixture(**kwargs)
+
+    monkeypatch.setattr(job, "run_backtest_from_db", checked_backtest)
+
+    exit_code = job.revalidate(db, apply=True, genome_ids=["pass"])
+    output = capsys.readouterr().out
+    assert "Distinct verified empty gaps used: none" in output
+    if should_pass:
+        assert exit_code == 0
+        assert "pass: PASS -> PASS" in output
+    else:
+        assert exit_code == 1
+        assert not writes
+        assert "pass: PASS -> NOT CHECKED" in output
+        assert "missing M30 candle" in output
+        assert db.get(models.StrategyGenome, "pass").validator_passed is True

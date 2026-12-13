@@ -157,6 +157,365 @@ def test_coverage_rejects_partial_or_ambiguous_parent(
         )
 
 
+_AUDITED_M1_FIVE_MINUTE_GAPS = [
+    datetime(2024, 7, 28, 21, 15, tzinfo=UTC),
+    datetime(2024, 8, 27, 21, 40, tzinfo=UTC),
+    datetime(2024, 10, 15, 21, 35, tzinfo=UTC),
+    datetime(2024, 11, 26, 22, 25, tzinfo=UTC),
+    datetime(2024, 12, 29, 22, 25, tzinfo=UTC),
+    datetime(2025, 2, 24, 22, 20, tzinfo=UTC),
+    datetime(2025, 4, 7, 21, 5, tzinfo=UTC),
+    datetime(2025, 4, 16, 21, 15, tzinfo=UTC),
+    datetime(2025, 5, 14, 21, 25, tzinfo=UTC),
+    datetime(2025, 5, 26, 19, 40, tzinfo=UTC),
+    datetime(2025, 6, 9, 21, 20, tzinfo=UTC),
+]
+
+_AUDITED_JAN1_H4_CASES = [
+    # (pair, child, total_slots, missing_slots, parent_volume, consistent_h1_vols)
+    ("AUD_USD", "M30", 8, 2, 302, [100, 100, 102]),
+    ("EUR_USD", "M10", 24, 6, 174, [58, 58, 58]),
+    ("EUR_USD", "M30", 8, 2, 174, [58, 58, 58]),
+    ("GBP_USD", "M30", 8, 2, 1310, [400, 450, 460]),
+]
+
+
+def test_audited_quiet_interval_fixtures_cover_all_67_intervals():
+    m1_intervals = len(_AUDITED_M1_FIVE_MINUTE_GAPS) * 5
+    jan1_intervals = sum(case[3] for case in _AUDITED_JAN1_H4_CASES)
+    assert m1_intervals == 55
+    assert jan1_intervals == 12
+    assert m1_intervals + jan1_intervals == 67
+
+
+@pytest.mark.parametrize("gap_start", _AUDITED_M1_FIVE_MINUTE_GAPS)
+def test_quiet_proof_accepts_all_55_audited_eurusd_m1_intervals_via_m10(
+    candle_rows, gap_start
+):
+    m10_start = gap_start.replace(minute=(gap_start.minute // 10) * 10)
+    missing_first_half = gap_start == m10_start
+    if gap_start == datetime(2024, 7, 28, 21, 15, tzinfo=UTC):
+        # Ticket example: 21:10-21:20 M10 bar had 4 updates, all in stored M1 bars.
+        active_half: list[int | None] = [1, 1, 1, 1, None]
+        parent_volume = 4
+    else:
+        active_half = [1, 1, 1, 1, 1]
+        parent_volume = 5
+
+    if missing_first_half:
+        volumes = [None] * 5 + active_half
+        active_m5_start = m10_start + timedelta(minutes=5)
+    else:
+        volumes = active_half + [None] * 5
+        active_m5_start = m10_start
+
+    candle_rows("M1", m10_start, volumes, pair="EUR_USD")
+    # Default M5 parent covering gap_start is absent; sibling M5 bar is consistent.
+    candle_rows("M5", active_m5_start, [parent_volume], pair="EUR_USD")
+    candle_rows("M10", m10_start, [parent_volume], pair="EUR_USD")
+
+    df = bt_module.load_price_df_from_db(
+        "EUR_USD",
+        "M1",
+        m10_start,
+        m10_start + timedelta(minutes=9),
+        require_complete_coverage=True,
+    )
+    assert len(df) == sum(v is not None for v in volumes)
+    assert int(df["volume"].sum()) == parent_volume
+
+
+@pytest.mark.parametrize(
+    ("pair", "child", "total_slots", "missing_slots", "parent_volume", "h1_volumes"),
+    _AUDITED_JAN1_H4_CASES,
+)
+def test_quiet_proof_accepts_all_12_audited_jan1_2023_intervals_via_h4(
+    candle_rows, pair, child, total_slots, missing_slots, parent_volume, h1_volumes
+):
+    from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+
+    h4_start = datetime(2023, 1, 1, 22, 0, tzinfo=UTC)
+    step = timedelta(seconds=GRANULARITY_SECONDS[child])
+    active_slots = total_slots - missing_slots
+    per_hour = active_slots // 3
+    volumes: list[int | None] = [None] * missing_slots
+    for hour_vol in h1_volumes:
+        base, rem = divmod(hour_vol, per_hour)
+        volumes.extend([base] * (per_hour - 1) + [base + rem])
+    assert sum(v for v in volumes if v is not None) == parent_volume
+
+    candle_rows(child, h4_start, volumes, pair=pair)
+    # Default parent (H1 at 22:00 / M30 at 22:00,22:30) is absent; later H1 bars match.
+    candle_rows("H1", h4_start + timedelta(hours=1), h1_volumes, pair=pair)
+    candle_rows("H4", h4_start, [parent_volume], pair=pair)
+
+    df = bt_module.load_price_df_from_db(
+        pair,
+        child,
+        h4_start,
+        h4_start + step * (total_slots - 1),
+        require_complete_coverage=True,
+    )
+    assert len(df) == active_slots
+    assert int(df["volume"].sum()) == parent_volume
+
+
+def test_quiet_proof_falls_back_when_narrower_parent_is_window_clipped(candle_rows):
+    start = datetime(2024, 7, 28, 21, 0, tzinfo=UTC)
+    # Window is 21:00..21:14 (15m). M1 at 21:12 is missing; M5 at 21:10 is absent;
+    # M10 at 21:10..21:20 is clipped by window end, while M15 at 21:00..21:15 is in-bounds.
+    volumes = [1] * 12 + [None, 1, 1]
+    candle_rows("M1", start, volumes, pair="EUR_USD")
+    candle_rows("M10", start + timedelta(minutes=10), [99], pair="EUR_USD")
+    candle_rows("M15", start, [14], pair="EUR_USD")
+
+    df = bt_module.load_price_df_from_db(
+        "EUR_USD",
+        "M1",
+        start,
+        start + timedelta(minutes=14),
+        require_complete_coverage=True,
+    )
+    assert len(df) == 14
+
+
+@pytest.mark.parametrize("missing_indices", [[5], [6], [5, 6]])
+def test_quiet_proof_rejects_may_4_2022_real_holes_even_with_matching_h4(
+    candle_rows, missing_indices
+):
+    # 4 May 2022 is in EDT (UTC-4), so H4 starts at 17:00 UTC (13:00 NY) -> 21:00 UTC.
+    # Slots 5 and 6 are 19:30 and 20:00 UTC.
+    h4_start = datetime(2022, 5, 4, 17, 0, tzinfo=UTC)
+    m30_volumes: list[int | None] = [100, 100, 100, 100, 291, 11602, 3136, 1]
+    for idx in missing_indices:
+        m30_volumes[idx] = None
+    observed_sum = sum(v for v in m30_volumes if v is not None)
+
+    candle_rows("M30", h4_start, m30_volumes, pair="AUD_USD")
+    candle_rows("H4", h4_start, [observed_sum], pair="AUD_USD")
+    # Real M1 activity in both 19:30 (11,602 updates) and 20:00 (3,136 updates).
+    candle_rows(
+        "M1",
+        datetime(2022, 5, 4, 19, 30, tzinfo=UTC),
+        [386] * 29 + [408] + [104] * 29 + [120],
+        pair="AUD_USD",
+    )
+
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M30 candle"):
+        bt_module.load_price_df_from_db(
+            "AUD_USD",
+            "M30",
+            h4_start,
+            h4_start + timedelta(minutes=30 * 7),
+            require_complete_coverage=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("h4_start", "missing_count"),
+    [
+        (datetime(2022, 6, 26, 21, 0, tzinfo=UTC), 2),  # 21:00-22:00 UTC (2 half-hours)
+        (datetime(2022, 8, 28, 21, 0, tzinfo=UTC), 4),  # 21:00-23:00 UTC (4 half-hours)
+    ],
+)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "incomplete_h4",
+        "incomplete_child",
+        "misaligned_h4",
+        "contradictory_h1_over_gap",
+        "incomplete_h1_over_gap",
+        "contradictory_h1_elsewhere",
+        "finer_bar_in_gap",
+        "window_clipped_start",
+        "window_clipped_end",
+        "wrong_pair_h4",
+        "zero_volume_h4",
+        "fractional_volume_h4",
+    ],
+)
+def test_quiet_proof_rejects_misleading_h4_volume_matches(
+    candle_rows, h4_start, missing_count, case
+):
+    m30_volumes: list[int | None] = [None] * missing_count + [50] * (8 - missing_count)
+    observed_sum = sum(v for v in m30_volumes if v is not None)
+    win_start = h4_start
+    win_end = h4_start + timedelta(minutes=30 * 7)
+
+    if case == "incomplete_child":
+        candle_rows("M30", h4_start, m30_volumes[:-1], pair="AUD_USD")
+        candle_rows("M30", win_end, [m30_volumes[-1]], pair="AUD_USD", complete=False)
+    else:
+        candle_rows("M30", h4_start, m30_volumes, pair="AUD_USD")
+
+    if case == "incomplete_h4":
+        candle_rows("H4", h4_start, [observed_sum], pair="AUD_USD", complete=False)
+    elif case == "misaligned_h4":
+        # Stored at UTC 20:00 instead of 17:00 NY (21:00 UTC in EDT).
+        candle_rows("H4", h4_start - timedelta(hours=1), [observed_sum], pair="AUD_USD")
+    elif case == "wrong_pair_h4":
+        candle_rows("H4", h4_start, [observed_sum], pair="EUR_USD")
+    elif case == "zero_volume_h4":
+        candle_rows("H4", h4_start, [0], pair="AUD_USD")
+    elif case == "fractional_volume_h4":
+        candle_rows("H4", h4_start, [observed_sum + 0.5], pair="AUD_USD")
+    else:
+        candle_rows("H4", h4_start, [observed_sum], pair="AUD_USD")
+
+    if case == "contradictory_h1_over_gap":
+        candle_rows("H1", h4_start, [25], pair="AUD_USD")
+    elif case == "incomplete_h1_over_gap":
+        candle_rows("H1", h4_start, [25], pair="AUD_USD", complete=False)
+    elif case == "contradictory_h1_elsewhere":
+        # H1 over active 00:00-01:00 disagrees with M30 sum (100 != 95), indicating error cancellation.
+        candle_rows("H1", h4_start + timedelta(hours=3), [95], pair="AUD_USD")
+    elif case == "finer_bar_in_gap":
+        candle_rows("M5", h4_start, [1], pair="AUD_USD")
+    elif case == "window_clipped_start":
+        win_start = h4_start + timedelta(minutes=30)
+    elif case == "window_clipped_end":
+        win_end = h4_start + timedelta(minutes=30 * 6)
+
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M30 candle"):
+        bt_module.load_price_df_from_db(
+            "AUD_USD",
+            "M30",
+            win_start,
+            win_end,
+            require_complete_coverage=True,
+        )
+
+
+def test_quiet_proof_rejects_non_dividing_intermediate_bar_inside_m10_gap(candle_rows):
+    h4_start = datetime(2023, 1, 1, 22, 0, tzinfo=UTC)
+    volumes: list[int | None] = [None] * 6 + [10] * 18
+    candle_rows("M10", h4_start, volumes, pair="EUR_USD")
+    candle_rows("H4", h4_start, [180], pair="EUR_USD")
+    # M15 at 22:00 covers [22:00, 22:15) where zero M10 bars exist -> contradicts quiet gap.
+    candle_rows("M15", h4_start, [3], pair="EUR_USD")
+
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M10 candle"):
+        bt_module.load_price_df_from_db(
+            "EUR_USD",
+            "M10",
+            h4_start,
+            h4_start + timedelta(minutes=10 * 23),
+            require_complete_coverage=True,
+        )
+
+
+def test_quiet_proof_rejects_left_edge_intermediate_bar_conflict(candle_rows):
+    h4_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
+    h3_start = datetime(2023, 1, 3, 1, 0, tzinfo=UTC)
+    # M30 bars inside H4 [02:00, 06:00): [02:00..04:00) sum to 80, [04:00, 05:00) missing.
+    candle_rows("M30", h4_start, [20, 20, 20, 20, None, None, 10, 10], pair="AUD_USD")
+    candle_rows("H4", h4_start, [100], pair="AUD_USD")
+    # H3 [01:00, 04:00) starts before H4 and ends inside it; volume 50 < 80 observed in [02:00, 04:00).
+    candle_rows("H3", h3_start, [50], pair="AUD_USD")
+
+    with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M30"):
+        bt_module.load_price_df_from_db(
+            "AUD_USD",
+            "M30",
+            h4_start,
+            h4_start + timedelta(minutes=30 * 7),
+            require_complete_coverage=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("m15_vol", "expected_pass"),
+    [(8, False), (3, False), (5, True)],
+    ids=["exceeds-overlap", "below-contained", "consistent"],
+)
+def test_quiet_proof_checks_non_dividing_intermediate_bar_volume(
+    candle_rows, m15_vol, expected_pass
+):
+    h1_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
+    # M10 bars in H1 [02:00, 03:00): 02:00 has vol 5, 02:10 is missing, rest have vol 5.
+    candle_rows("M10", h1_start, [5, None, 5, 5, 5, 5], pair="EUR_USD")
+    candle_rows("H1", h1_start, [25], pair="EUR_USD")
+    # M15 [02:00, 02:15) overlaps only observed M10@02:00 (vol 5) and missing M10@02:10.
+    candle_rows("M15", h1_start, [m15_vol], pair="EUR_USD")
+
+    if expected_pass:
+        df = bt_module.load_price_df_from_db(
+            "EUR_USD",
+            "M10",
+            h1_start,
+            h1_start + timedelta(minutes=50),
+            require_complete_coverage=True,
+        )
+        assert len(df) == 5
+    else:
+        with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M10"):
+            bt_module.load_price_df_from_db(
+                "EUR_USD",
+                "M10",
+                h1_start,
+                h1_start + timedelta(minutes=50),
+                require_complete_coverage=True,
+            )
+
+
+@pytest.mark.parametrize(
+    ("h12_vol", "h12_complete", "add_incomplete_outside_h4", "expected_pass"),
+    [
+        (80, True, False, False),
+        (80, True, True, False),
+        (250, True, False, True),
+        (80, False, False, True),
+    ],
+    ids=[
+        "contradictory-h12",
+        "contradictory-h12-with-incomplete-sibling",
+        "consistent-h12",
+        "incomplete-h12",
+    ],
+)
+def test_quiet_proof_checks_enclosing_wider_parent_contradiction(
+    candle_rows, h12_vol, h12_complete, add_incomplete_outside_h4, expected_pass
+):
+    h12_start = datetime(2023, 1, 2, 22, 0, tzinfo=UTC)
+    h4_start = datetime(2023, 1, 3, 2, 0, tzinfo=UTC)
+    candle_rows("M30", h4_start, [20, 20, 20, 20, None, None, 10, 10], pair="AUD_USD")
+    if add_incomplete_outside_h4:
+        candle_rows(
+            "M30",
+            h4_start + timedelta(hours=4),
+            [1],
+            pair="AUD_USD",
+            complete=False,
+        )
+    candle_rows("H4", h4_start, [100], pair="AUD_USD")
+    candle_rows("H12", h12_start, [h12_vol], pair="AUD_USD", complete=h12_complete)
+
+    window_end = (
+        h4_start + timedelta(hours=4)
+        if add_incomplete_outside_h4
+        else h4_start + timedelta(minutes=30 * 7)
+    )
+    if expected_pass:
+        df = bt_module.load_price_df_from_db(
+            "AUD_USD",
+            "M30",
+            h4_start,
+            window_end,
+            require_complete_coverage=True,
+        )
+        assert len(df) == 6
+    else:
+        with pytest.raises(bt_module.IncompleteCandleWindow, match="missing M30"):
+            bt_module.load_price_df_from_db(
+                "AUD_USD",
+                "M30",
+                h4_start,
+                window_end,
+                require_complete_coverage=True,
+            )
+
+
 def test_complete_coverage_accepts_weekend_closure():
     start = datetime(2025, 6, 13, 20, tzinfo=UTC)
     end = datetime(2025, 6, 15, 21, tzinfo=UTC)
