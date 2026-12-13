@@ -360,7 +360,6 @@ def main():
     logger.info("AgentFX Instrument Seeder")
     logger.info("=" * 60)
     logger.info(f"Environment: {settings.ENVIRONMENT}")
-    logger.info(f"Database URL: {settings.DATABASE_URL[:50]}...")
     logger.info("")
 
     if not args.refresh_financing and not args.refresh_spreads:
