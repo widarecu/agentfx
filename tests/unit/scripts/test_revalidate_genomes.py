@@ -133,6 +133,26 @@ def test_fidelity_does_not_disclose_imported_failure_messages(setup):
     assert calls == []
 
 
+def test_fidelity_preserves_leverage_below_current_cap(setup, monkeypatch):
+    db, _, _ = setup
+    run = db.get(models.EvolutionRun, "evolution")
+    run.config_json = {**run.config_json, "leverage": 12}
+    db.commit()
+    leverages = []
+
+    def backtest(**kwargs):
+        leverages.append(kwargs["leverage"])
+        return {"metrics": METRICS}
+
+    monkeypatch.setattr(job, "run_backtest_from_db", backtest)
+    report = json.loads(
+        next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
+    )
+    assert report["inputs"]["today"]["leverage"]["value"] == 12
+    assert report["inputs"]["original"]["leverage"]["value"] == 12
+    assert leverages and set(leverages) == {12}
+
+
 def test_fidelity_isolates_changed_dsr_trial_count(setup, monkeypatch):
     db, _, _ = setup
     genome = db.get(models.StrategyGenome, "pass")

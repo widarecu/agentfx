@@ -24,7 +24,7 @@ from agentfx.api.services.evolution import (
 )
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.gates import GATE_B_THRESHOLDS, evaluate_gate_b
-from agentfx.core.position_sizing import MAX_LEVERAGE
+from agentfx.core.position_sizing import configured_leverage
 from agentfx.core.validation import WalkForwardFold, oos_window
 from agentfx.services.backtest import (
     IncompleteCandleWindow,
@@ -169,7 +169,7 @@ def _today_inputs(run):
     inputs = {
         "instrument": run.instrument,
         "granularity": run.granularity,
-        "leverage": MAX_LEVERAGE,
+        "leverage": configured_leverage(config),
         "spread_pips": spread,
         "gate_b_overrides": (
             {"min_cagr": config["min_cagr_pct"]} if "min_cagr_pct" in config else None
@@ -400,13 +400,13 @@ def _original_inputs(run, old_folds, today, spec):
     config = run.config_json
     validated = min(_utc(row.created_at) for row in old_folds)
     inputs = dict(today)
-    try:
-        leverage = int(config.get("leverage", 30))
-    except (TypeError, ValueError) as exc:
-        raise ReplayUnavailable("invalid original leverage") from exc
     if validated >= _LEVERAGE_CAP:
-        leverage = max(1, min(leverage, MAX_LEVERAGE))
-    inputs["leverage"] = leverage
+        inputs["leverage"] = configured_leverage(config)
+    else:
+        try:
+            inputs["leverage"] = int(config.get("leverage", 30))
+        except (TypeError, ValueError) as exc:
+            raise ReplayUnavailable("invalid original leverage") from exc
     inputs["account_balance"] = float(config.get("account_balance", 10_000.0))
     inputs["gate_b_overrides"] = {"min_cagr": float(config.get("min_cagr_pct", 0.15))}
 
@@ -650,7 +650,7 @@ def _fidelity_strategy(db, genome, run, old_folds, report):
         inputs=today_inputs,
         run=run,
         spread_source=spread_source,
-        leverage_source="core.position_sizing.MAX_LEVERAGE",
+        leverage_source="EvolutionRun.config_json.leverage resolved by core.position_sizing.configured_leverage (same as evolution worker)",
         execution={
             name: {"value": True, "source": "run_backtest_from_db"}
             for name, _, _ in _EXECUTION_CHANGES
