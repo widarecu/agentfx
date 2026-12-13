@@ -20,10 +20,21 @@ Deliberately not set (the cloud agent must not touch these):
 
 | Env var | Why withheld |
 |---|---|
-| `RAILWAY_TOKEN` | deploys only run from `main` CI, never from an agent branch |
+| `RAILWAY_TOKEN` (the deploy token) | deploys only run from `main` CI, never from an agent branch. This withholds the deploy token from a cloud Claude session only; other agents do hold Railway access today, see below |
 | `FERNET_KEY` | encrypts user credentials at rest; only the deployed app needs it |
 | `SMTP_PASSWORD` / SendGrid key | notifications go via the deployed app, not the agent |
 | Any `*_UAT` or `*_PRODUCTION` database URL | agent only runs the `test` profile |
+
+### Railway access agents hold today (AFX-254)
+
+Cloud Claude Code is not in use (AFX-173 was canceled), but two other agents can reach Railway staging. Both are for reading logs and deployment status only ([CLAUDE.md hard rule 12](../../CLAUDE.md#hard-rules)):
+
+| Agent | Railway access | What it is for | Limit |
+|---|---|---|---|
+| Devin (Product Engineer Bot and the sessions it starts) | `MCP_RAILWAY_TOKEN`, a Railway project token for the whole staging project, stored as Wilson's personal Devin secret and used by the Railway CLI MCP server | Reading staging logs and deployment status | The rule only. The token itself can read every staging variable and change settings; it is not locked down |
+| Fleet PE (hosted Managed Agents) | Railway connector, a Console OAuth sign-in by Wilson | Reading logs and deployment status | Nine read-only tools enabled by name ([PE setup](pe-managed-agents-setup.md)) |
+
+Both are scheduled for removal or narrowing before live trading (AFX-190). Paper-run data comes from the evidence service instead ([EVIDENCE_SERVICE.md](../architecture/EVIDENCE_SERVICE.md#2-who-can-read-what)). The full inventory is in [identities.md](identities.md#deploy-and-other-integration-credentials).
 
 ### 1b. In GitHub (one click)
 
