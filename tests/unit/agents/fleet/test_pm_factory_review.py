@@ -377,7 +377,8 @@ def test_empty_week_has_an_evidence_note_and_no_model_call(db, monkeypatch):
         "No Triage tickets filed" in line for line in decision.outputs_json["lines"]
     )
     assert any(
-        "separate evaluation dataset" in line for line in decision.outputs_json["lines"]
+        "sealed promotion holdout" in line.lower()
+        for line in decision.outputs_json["lines"]
     )
     assert (
         "No paper runs to assess for live readiness." in decision.outputs_json["lines"]
@@ -477,7 +478,7 @@ def test_weekly_review_files_at_most_five_and_brief_only_lists_them(db, monkeypa
         assert "1 of 1 searches" in spec.body
         assert "## Question" in spec.body
         assert "**Suggested priority:** Medium" in spec.body
-        assert "separate evaluation dataset" in spec.body
+        assert "sealed promotion holdout" in spec.body.lower()
     through = db.scalars(select(AgentDecision)).one().created_at.replace(
         tzinfo=UTC
     ) + timedelta(seconds=1)
