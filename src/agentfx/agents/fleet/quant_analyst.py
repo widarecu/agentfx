@@ -33,7 +33,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -53,6 +53,7 @@ from agentfx.agents.fleet.case_recall import (
 )
 from agentfx.agents.fleet.llm import (
     LLMCallResult,
+    estimate_max_call_cost,
     structured_call_with_backoff,
 )
 from agentfx.agents.fleet.log_buffer import get_global_buffer
@@ -313,7 +314,12 @@ class QADivergenceReport(_AllRequiredModel):
 # ─────────────────────────────────────────────────────────────────────
 
 
-def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
+def scan_and_run_reports(
+    *,
+    db: Session,
+    now: datetime | None = None,
+    can_spend: Callable[[float], bool] | None = None,
+) -> int:
     """Scan paper runs for any that need a QA report today, and run
     them. Returns the number of reports produced.
 
@@ -331,9 +337,34 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
 
     batch: list[tuple[_DivergenceAnalysis, int]] = []
     observations: list[Observation] = []
+    unrecorded_usd = 0.0
+
+    def can_analyze(estimate: float) -> bool:
+        return can_spend is None or can_spend(unrecorded_usd + estimate)
+
     for run_id in candidates:
         try:
-            analysis = _analyze_divergence_report(db, run_id, today)
+            analysis = _analyze_divergence_report(
+                db,
+                run_id,
+                today,
+                can_spend=can_analyze if can_spend is not None else None,
+            )
+            if can_spend is not None:
+                unrecorded_usd += analysis.decision.usd_cost or 0.0
+            if analysis.budget_deferred:
+                if analysis.decision.usd_cost:
+                    record_decision(
+                        db,
+                        replace(
+                            analysis.decision,
+                            action="divergence_deferred",
+                            decision_key=f"{analysis.decision.decision_key}_deferred",
+                        ),
+                    )
+                    db.commit()
+                    unrecorded_usd -= analysis.decision.usd_cost
+                continue
             offset = len(observations)
             observations.extend(_divergence_observations(analysis, offset))
             batch.append((analysis, offset))
@@ -348,6 +379,7 @@ def scan_and_run_reports(*, db: Session, now: datetime | None = None) -> int:
         readiness,
         observations,
         key=f"qa_divergence_batch_{today.isoformat()}",
+        can_spend=can_analyze if can_spend is not None else None,
     )
     weekly_closures = read_weekly_qa_closures(now)
     produced = 0
@@ -408,7 +440,7 @@ def _already_reported(db: Session, *, run_id: str, today: date) -> bool:
     exists = (
         db.query(AgentDecision)
         .filter(AgentDecision.agent_role == AgentRole.QA.value)
-        .filter(AgentDecision.decision_key == key)
+        .filter(AgentDecision.decision_key.in_((key, f"{key}_deferred")))
         .first()
     )
     return exists is not None
@@ -676,6 +708,9 @@ def _render_user_prompt(snapshot: dict[str, Any]) -> str:
 # ─────────────────────────────────────────────────────────────────────
 
 
+_QA_MAX_TOKENS = 32768
+
+
 def _call_sonnet(snapshot: dict[str, Any]) -> LLMCallResult:
     # QA uses the retrying variant: a transient Anthropic blip during
     # a 30-min scan window is the exact failure mode Wilson flagged on
@@ -695,13 +730,32 @@ def _call_sonnet(snapshot: dict[str, Any]) -> LLMCallResult:
         system=_SYSTEM_PROMPT,
         user=_render_user_prompt(snapshot),
         schema=QADivergenceReport,
-        max_tokens=32768,
+        max_tokens=_QA_MAX_TOKENS,
     )
 
 
 def _call_with_evidence(
-    db: Session, *, run_id: str, snapshot: dict[str, Any]
+    db: Session,
+    *,
+    run_id: str,
+    snapshot: dict[str, Any],
+    can_spend: Callable[[float], bool] | None = None,
 ) -> LLMCallResult:
+    def fits_budget(spent: float) -> bool:
+        return can_spend is None or can_spend(
+            spent
+            + estimate_max_call_cost(
+                settings.AGENT_QA_MODEL,
+                len(_render_user_prompt(snapshot)),
+                _QA_MAX_TOKENS,
+                system_chars=len(_SYSTEM_PROMPT),
+            )
+        )
+
+    if not fits_budget(0.0):
+        return LLMCallResult(
+            None, "", settings.AGENT_QA_MODEL, 0, 0, 0, 0.0, "daily_budget"
+        )
     result = _call_sonnet(snapshot)
     last_key = None
     next_cursor = None
@@ -747,6 +801,8 @@ def _call_with_evidence(
             {"question": question.model_dump(mode="json"), **payload}
         )
         last_key, next_cursor = key, answer.next_cursor
+        if not fits_budget(result.usd_cost):
+            return replace(result, output=None, skipped_reason="daily_budget")
         follow_up = _call_sonnet(snapshot)
         result = replace(
             follow_up,
@@ -830,14 +886,19 @@ class _DivergenceAnalysis:
     snapshot: dict[str, Any]
     report: QADivergenceReport
     decision: DecisionRecord
+    budget_deferred: bool = False
 
 
 def _analyze_divergence_report(
-    db: Session, run_id: str, today: date
+    db: Session,
+    run_id: str,
+    today: date,
+    *,
+    can_spend: Callable[[float], bool] | None = None,
 ) -> _DivergenceAnalysis:
     snapshot = _snapshot_run(db, run_id=run_id)
 
-    llm = _call_with_evidence(db, run_id=run_id, snapshot=snapshot)
+    llm = _call_with_evidence(db, run_id=run_id, snapshot=snapshot, can_spend=can_spend)
     if llm.output is None:
         logger.info(
             "qa_agent: LLM skipped (%s) run=%s; using fallback",
@@ -876,6 +937,7 @@ def _analyze_divergence_report(
             cache_read_tokens=cache_read,
             usd_cost=usd,
         ),
+        budget_deferred=llm.output is None and llm.skipped_reason == "daily_budget",
     )
 
 
@@ -1579,7 +1641,7 @@ def _call_sonnet_tech(snapshot: dict[str, Any]) -> LLMCallResult:
         system=_TECH_SYSTEM_PROMPT,
         user=_render_tech_user_prompt(snapshot),
         schema=TechnicalHealthReport,
-        max_tokens=32768,
+        max_tokens=_QA_MAX_TOKENS,
     )
 
 
@@ -1628,7 +1690,12 @@ def _render_tech_markdown(
     return "\n".join(lines)
 
 
-def scan_for_technical_anomalies(*, db: Session, now: datetime | None = None) -> bool:
+def scan_for_technical_anomalies(
+    *,
+    db: Session,
+    now: datetime | None = None,
+    can_spend: Callable[[float], bool] | None = None,
+) -> bool:
     """Produce today's technical-health report if the log buffer has
     enough content to analyse AND the report hasn't been written yet.
 
@@ -1657,6 +1724,19 @@ def scan_for_technical_anomalies(*, db: Session, now: datetime | None = None) ->
             _MIN_LOGS_FOR_TECH_HEALTH,
         )
         return False
+    if (
+        can_spend is not None
+        and snapshot["record_count"] >= _MIN_LOGS_FOR_TECH_HEALTH
+        and not can_spend(
+            estimate_max_call_cost(
+                settings.AGENT_QA_MODEL,
+                len(_render_tech_user_prompt(snapshot)),
+                _QA_MAX_TOKENS,
+                system_chars=len(_TECH_SYSTEM_PROMPT),
+            )
+        )
+    ):
+        return False
 
     try:
         _write_tech_report(
@@ -1665,6 +1745,7 @@ def scan_for_technical_anomalies(*, db: Session, now: datetime | None = None) ->
             snapshot=snapshot,
             pool_anomalies=pool_anomalies,
             now=now,
+            can_spend=can_spend,
         )
         return True
     except Exception:
@@ -2014,6 +2095,7 @@ def _write_tech_report(
     snapshot: dict[str, Any],
     pool_anomalies: list[TechnicalAnomaly] | None = None,
     now: datetime | None = None,
+    can_spend: Callable[[float], bool] | None = None,
 ) -> None:
     pool_anomalies = pool_anomalies or []
     readiness = load_case_readiness(db)
@@ -2034,6 +2116,10 @@ def _write_tech_report(
         reasoning = "deterministic — OANDA pool-health flags only"
     else:
         llm = _call_sonnet_tech(snapshot)
+        usd = llm.usd_cost
+        input_tokens = llm.input_tokens
+        output_tokens = llm.output_tokens
+        cache_read = llm.cache_read_tokens
         if llm.output is None:
             logger.info(
                 "qa_agent: tech-health LLM skipped (%s); using fallback",
@@ -2056,10 +2142,6 @@ def _write_tech_report(
             report = llm.output
             model_used = llm.model
             reasoning = llm.reasoning or "Sonnet structured output; no prose."
-            usd = llm.usd_cost
-            input_tokens = llm.input_tokens
-            output_tokens = llm.output_tokens
-            cache_read = llm.cache_read_tokens
         if pool_anomalies:
             report.headline = f"OANDA pool health needs attention · {report.headline}"
 
@@ -2097,6 +2179,9 @@ def _write_tech_report(
             for root, symptoms in _anomaly_groups(report.anomalies).items()
         ],
         key=_tech_health_key_for(today),
+        can_spend=(lambda reserve: can_spend(usd + reserve))
+        if can_spend is not None
+        else None,
     )
     filing_results = _file_tech_anomalies_to_linear(
         report=report,

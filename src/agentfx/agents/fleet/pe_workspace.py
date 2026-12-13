@@ -63,10 +63,11 @@ import requests
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from agentfx.agents.fleet import github_app
+from agentfx.agents.fleet import github_app, llm
 from agentfx.api.core.config import settings
 from agentfx.api.models import AgentWorkspaceRun, AgentWorkspaceRunStatus
 from agentfx.integrations import linear_agent_api
+from agentfx.services.platform_warnings import FundingEvent
 
 logger = logging.getLogger(__name__)
 
@@ -938,6 +939,17 @@ class ManagedAgentsAdapter:
             row.status = AgentWorkspaceRunStatus.WORKSPACE_FAILED
             # The request carried the PAT; never let it reach the row
             # summary (copied into Linear comments) or a traceback.
+            if llm.is_billing_error(exc):
+                llm.log_billing_error()
+                row.summary = OUTCOME_FAILED_BILLING
+                row.started_at = row.ended_at = now
+                db.commit()
+                return WorkspaceDispatchResult(
+                    accepted=True,
+                    workspace_run_id=row.id,
+                    agent_branch=row.agent_branch,
+                    reason=BILLING_ERROR_TYPE,
+                )
             error_text = _redact_secrets(f"{type(exc).__name__}: {exc}")[:400]
             row.summary = f"ManagedAgentsAdapter: sessions.create failed — {error_text}"
             row.started_at = now
@@ -1003,6 +1015,18 @@ class ManagedAgentsAdapter:
             # cost container-time; operator can inspect in console).
             row.status = AgentWorkspaceRunStatus.WORKSPACE_FAILED
             row.provider_run_id = session_id
+            if llm.is_billing_error(exc):
+                llm.log_billing_error()
+                row.summary = OUTCOME_FAILED_BILLING
+                row.started_at = row.ended_at = now
+                db.commit()
+                return WorkspaceDispatchResult(
+                    accepted=True,
+                    workspace_run_id=row.id,
+                    provider_run_id=session_id,
+                    agent_branch=row.agent_branch,
+                    reason=BILLING_ERROR_TYPE,
+                )
             row.summary = _redact_secrets(
                 f"ManagedAgentsAdapter: events.send failed — "
                 f"{type(exc).__name__}: {str(exc)[:400]}"
@@ -2803,6 +2827,7 @@ def _close_run_from_outcome(
             "PE sessions paused until %s",
             row.provider_run_id,
             pause_until,
+            extra=FundingEvent.BILLING.log_extra,
         )
     if not row.linear_issue_identifier and not row.linear_agent_session_id:
         return result

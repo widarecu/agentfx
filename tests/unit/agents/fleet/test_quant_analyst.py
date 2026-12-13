@@ -126,6 +126,45 @@ def test_scan_batches_run_findings_and_preserves_their_indexes(monkeypatch):
     ]
 
 
+def test_scan_reserves_cost_before_each_run_in_uncommitted_batch(monkeypatch):
+    db = MagicMock()
+    call = Mock(
+        return_value=qa.LLMCallResult(
+            qa.QADivergenceReport(headline="QA"), "", "sonnet", 1, 1, 0, 0.25
+        )
+    )
+    monkeypatch.setattr(qa, "_candidate_runs", Mock(return_value=["r1", "r2", "r3"]))
+    monkeypatch.setattr(qa, "_snapshot_run", lambda _db, *, run_id: {"run_id": run_id})
+    monkeypatch.setattr(qa, "_call_sonnet", call)
+    monkeypatch.setattr(qa, "estimate_max_call_cost", lambda *a, **k: 0.35)
+    monkeypatch.setattr(qa, "load_case_readiness", Mock())
+    publish = Mock()
+    monkeypatch.setattr(qa, "_publish_divergence_report", publish)
+    prepare = Mock(return_value=(None, ""))
+    monkeypatch.setattr(qa, "prepare_case_filer", prepare)
+
+    assert qa.scan_and_run_reports(db=db, can_spend=lambda reserve: reserve < 0.8) == 2
+    assert call.call_count == 2
+    assert [c.args[1].run_id for c in publish.call_args_list] == ["r1", "r2"]
+    assert not prepare.call_args.kwargs["can_spend"](0.35)
+
+
+def test_tech_scan_defers_model_call_if_reserve_does_not_fit(monkeypatch):
+    db = MagicMock()
+    db.query.return_value.filter.return_value.filter.return_value.first.return_value = (
+        None
+    )
+    monkeypatch.setattr(qa, "_snapshot_logs", Mock(return_value={"record_count": 15}))
+    monkeypatch.setattr(qa, "_pool_health_anomalies", Mock(return_value=[]))
+    write = Mock()
+    monkeypatch.setattr(qa, "_write_tech_report", write)
+    can_spend = Mock(return_value=False)
+
+    assert not qa.scan_for_technical_anomalies(db=db, can_spend=can_spend)
+    assert can_spend.call_args.args[0] > 0
+    write.assert_not_called()
+
+
 def test_snapshot_carries_trade_entry_and_genome_validation_evidence(evidence_db):
     from agentfx.api.models import (
         EvidenceCall,

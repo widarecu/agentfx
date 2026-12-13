@@ -28,7 +28,11 @@ from typing import Any
 from pydantic import Field
 from sqlalchemy.orm import Session
 
-from agentfx.agents.fleet.llm import LLMCallResult, structured_call_with_backoff
+from agentfx.agents.fleet.llm import (
+    LLMCallResult,
+    estimate_max_call_cost,
+    structured_call_with_backoff,
+)
 from agentfx.agents.fleet.memory import DecisionRecord, record_decision
 from agentfx.agents.fleet.quant_analyst import (
     _MIN_TRADES_FOR_ANALYSIS,
@@ -46,7 +50,11 @@ from agentfx.api.models.run import Run, RunEnvironment, RunStatus
 from agentfx.api.services.evidence import active_paper_deployments, run_granularity
 from agentfx.core.forward_test import ForwardTestEvaluation, compute_sharpe_divergence
 from agentfx.integrations.linear_client import FilingResult
-from agentfx.services.platform_warnings import count_warnings
+from agentfx.services.platform_warnings import (
+    FundingEvent,
+    count_warnings,
+    recent_funding_events,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -153,6 +161,20 @@ class Finding:
 class PlatformProblem:
     headline: str
     filing: dict[str, Any] | None
+
+
+_FUNDING_PROBLEMS = {
+    FundingEvent.DAILY_CAP: PlatformProblem(
+        "AgentFX's daily fleet budget limit was reached. Some agent work was paused "
+        "or deferred to stay within the limit, which resets at midnight UTC.",
+        None,
+    ),
+    FundingEvent.BILLING: PlatformProblem(
+        "Anthropic rejected requests because of an account credit or spend limit. "
+        "Check the credit balance and spending limits in the Anthropic Console.",
+        None,
+    ),
+}
 
 
 @dataclass
@@ -685,13 +707,16 @@ Plain words only. No IDs, no field or file names, no confidence figures, no
 jargon without a short explanation."""
 
 
+_NARRATIVE_MAX_TOKENS = 16384
+
+
 def _call_narrative(facts: dict[str, Any]) -> LLMCallResult:
     return structured_call_with_backoff(
         model=settings.AGENT_QA_MODEL,
         system=_NARRATIVE_PROMPT,
         user=json.dumps(facts, indent=2, default=str),
         schema=DigestNarrative,
-        max_tokens=16384,
+        max_tokens=_NARRATIVE_MAX_TOKENS,
     )
 
 
@@ -736,9 +761,7 @@ def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
         finding.headline = plain(finding.title)
         finding.explanation = plain(finding.observation)
     digest.summary = _default_summary(digest.runs)
-    if (not digest.runs and not digest.findings) or not is_within_daily_budget(
-        db, today=digest.today
-    ):
+    if not digest.runs and not digest.findings:
         return None
     facts = {
         "runs": [
@@ -768,6 +791,17 @@ def _narrate(db: Session, digest: QADigest) -> LLMCallResult | None:
             for f in digest.findings
         ],
     }
+    if not is_within_daily_budget(
+        db,
+        today=digest.today,
+        reserve_usd=estimate_max_call_cost(
+            settings.AGENT_QA_MODEL,
+            len(json.dumps(facts, indent=2, default=str)),
+            _NARRATIVE_MAX_TOKENS,
+            system_chars=len(_NARRATIVE_PROMPT),
+        ),
+    ):
+        return None
     try:
         result = _call_narrative(facts)
     except Exception:
@@ -803,6 +837,11 @@ def build_digest(
     blocks = [build_run_block(db, run, now) for run in runs]
     findings = _rank(collect_findings(db, today, [b.run_id for b in blocks]))
     problems = platform_problems(db, today) if include_platform else []
+    if include_platform:
+        events = recent_funding_events(db, now)
+        problems.extend(
+            problem for kind, problem in _FUNDING_PROBLEMS.items() if kind in events
+        )
     trading, halts = _fleet_counts(db)
     return QADigest(
         today=today,
@@ -841,6 +880,10 @@ def _send(
     if _failed_attempts(db, key) >= MAX_SEND_ATTEMPTS:
         return False
     llm = _narrate(db, digest)
+    if not immediate and llm and llm.skipped_reason == "billing_error":
+        problem = _FUNDING_PROBLEMS[FundingEvent.BILLING]
+        if problem not in digest.platform_problems:
+            digest.platform_problems.append(problem)
     text = render_qa_digest_text(digest, immediate=immediate)
     try:
         html = render_qa_digest_html(digest, immediate=immediate)

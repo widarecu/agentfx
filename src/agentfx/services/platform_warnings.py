@@ -1,8 +1,9 @@
-"""Durable WARNING+ event timestamps for the QA email."""
+"""Durable warning and funding events for the QA email."""
 
 import logging
 from collections import deque
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from threading import Condition, Thread, current_thread
 
 from sqlalchemy import delete, func, insert, select
@@ -21,12 +22,21 @@ _WAIT_SECONDS = 2
 _SHUTDOWN_WAIT_SECONDS = 15
 
 
+class FundingEvent(StrEnum):
+    DAILY_CAP = "fleet_daily_cap"
+    BILLING = "anthropic_billing"
+
+    @property
+    def log_extra(self) -> dict[str, str]:
+        return {"funding_event": self.value}
+
+
 class WarningLogWriter(logging.Handler):
     def __init__(self, bind: Engine):
-        super().__init__(level=logging.WARNING)
+        super().__init__(level=logging.INFO)
         self._bind = bind
         self._condition = Condition()
-        self._pending: deque[datetime] = deque()
+        self._pending: deque[tuple[datetime, str | None]] = deque()
         self._gap: datetime | None = None
         self._busy = False
         self._stopping = False
@@ -49,6 +59,11 @@ class WarningLogWriter(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         if record.name == __name__ or current_thread() is self._thread:
             return
+        kind = getattr(record, "funding_event", None)
+        if kind not in (FundingEvent.DAILY_CAP, FundingEvent.BILLING):
+            kind = None
+        if record.levelno < logging.WARNING and kind is None:
+            return
         try:
             timestamp = datetime.fromtimestamp(record.created, tz=UTC)
         except (TypeError, ValueError, OSError, OverflowError):
@@ -59,7 +74,7 @@ class WarningLogWriter(logging.Handler):
             if timestamp is None or len(self._pending) >= _BUFFER_LIMIT:
                 self._note_gap(timestamp or datetime.now(UTC))
             else:
-                self._pending.append(timestamp)
+                self._pending.append((timestamp, kind))
             self._condition.notify_all()
 
     def _note_gap(self, timestamp: datetime) -> None:
@@ -93,9 +108,14 @@ class WarningLogWriter(logging.Handler):
 
             try:
                 with self._bind.begin() as connection:
-                    rows = [{"created_at": t, "incomplete": False} for t in batch]
+                    rows = [
+                        {"created_at": t, "incomplete": False, "kind": kind}
+                        for t, kind in batch
+                    ]
                     if gap is not None:
-                        rows.append({"created_at": gap, "incomplete": True})
+                        rows.append(
+                            {"created_at": gap, "incomplete": True, "kind": None}
+                        )
                     if rows:
                         connection.execute(insert(PlatformLogEvent), rows)
                     if now >= prune_at:
@@ -109,7 +129,9 @@ class WarningLogWriter(logging.Handler):
             except SQLAlchemyError:
                 logger.warning("Could not store platform warning events")
                 with self._condition:
-                    self._note_gap(max(max(batch, default=now), gap or now, now))
+                    self._note_gap(
+                        max(max((t for t, _ in batch), default=now), gap or now, now)
+                    )
                     if self._stopping:
                         if retried_on_shutdown:
                             return
@@ -154,9 +176,30 @@ def count_warnings(db: Session, now: datetime) -> int | None:
                 .where(
                     PlatformLogEvent.created_at >= now - _WINDOW,
                     PlatformLogEvent.created_at <= now,
+                    PlatformLogEvent.kind.is_distinct_from(FundingEvent.DAILY_CAP),
                 )
             ).one()
     except SQLAlchemyError:
         logger.warning("Could not read stored platform warning events")
         return None
     return None if gaps else count
+
+
+def recent_funding_events(db: Session, now: datetime) -> set[FundingEvent]:
+    if _writer is not None:
+        _writer.ready()
+    try:
+        with Session(db.get_bind()) as logs:
+            kinds = logs.scalars(
+                select(PlatformLogEvent.kind)
+                .distinct()
+                .where(
+                    PlatformLogEvent.created_at >= now - _WINDOW,
+                    PlatformLogEvent.created_at <= now,
+                    PlatformLogEvent.kind.in_(list(FundingEvent)),
+                )
+            )
+            return {FundingEvent(kind) for kind in kinds}
+    except SQLAlchemyError:
+        logger.warning("Could not read stored funding events")
+        return set()
