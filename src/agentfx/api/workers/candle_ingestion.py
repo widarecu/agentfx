@@ -452,6 +452,20 @@ def heal_large_gap(
     gap_end: datetime,
     db=None,
 ) -> tuple[int, bool]:
+    """Return the number of candles stored and whether the gap was verified empty."""
+    stored, verified_empty, _ = _heal_large_gap(
+        instrument, granularity, gap_start, gap_end, db
+    )
+    return stored, verified_empty
+
+
+def _heal_large_gap(
+    instrument: str,
+    granularity: str,
+    gap_start: datetime,
+    gap_end: datetime,
+    db,
+) -> tuple[int, bool, bool]:
     """
     Heal a large gap by processing in chunks with retry logic.
 
@@ -467,7 +481,8 @@ def heal_large_gap(
         db: Optional database session for testing
 
     Returns:
-        Number of candles stored and whether the entire range returned no candles
+        Number of candles stored, whether the whole range was verified empty,
+        and whether OANDA returned candles in any chunk.
     """
     from agentfx.adapters.oanda import OandaError
 
@@ -477,6 +492,7 @@ def heal_large_gap(
 
     total_stored = 0
     verified_empty = True
+    returned_candles = False
     current = gap_start
     chunk_count = 0
 
@@ -503,6 +519,7 @@ def heal_large_gap(
                 )
                 if candles:
                     verified_empty = False
+                    returned_candles = True
                     stored = store_candles(instrument, granularity, candles, db)
                     total_stored += stored
                     if stored > 0:
@@ -559,7 +576,7 @@ def heal_large_gap(
         f"Finished healing gap for {instrument}:{granularity}: "
         f"{total_stored} candles across {chunk_count} chunks"
     )
-    return total_stored, verified_empty and chunk_count > 0
+    return total_stored, verified_empty and chunk_count > 0, returned_candles
 
 
 def backfill_instrument(
@@ -782,7 +799,7 @@ def _recheck_verified_gaps(instrument: str, granularity: str, db, limit: int) ->
     total_healed = 0
     for start, end in due:
         if (end - start).total_seconds() > LARGE_GAP_THRESHOLD_SECONDS:
-            healed, verified_empty = heal_large_gap(
+            healed, verified_empty, returned_candles = _heal_large_gap(
                 instrument, granularity, start, end, db
             )
         else:
@@ -792,7 +809,8 @@ def _recheck_verified_gaps(instrument: str, granularity: str, db, limit: int) ->
                 )
             except OandaError:
                 continue
-            verified_empty = not candles
+            returned_candles = bool(candles)
+            verified_empty = not returned_candles
             healed = (
                 store_candles(instrument, granularity, candles, db) if candles else 0
             )
@@ -801,7 +819,7 @@ def _recheck_verified_gaps(instrument: str, granularity: str, db, limit: int) ->
             VerifiedGapService.mark_gap_verified(
                 db, "oanda", instrument, granularity, start, end
             )
-        elif healed:
+        elif returned_candles:
             VerifiedGapService.remove_healed_gap(
                 db, "oanda", instrument, granularity, start, end
             )
