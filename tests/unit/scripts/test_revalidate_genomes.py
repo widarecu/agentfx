@@ -17,6 +17,7 @@ from agentfx.api.services import revalidation as job
 from agentfx.api.services.evolution import (
     generate_validation_fold_id,
     holdout_spec_key,
+    override_validator_verdict,
 )
 from agentfx.api.services.paper import list_approval_queue_for_user
 from agentfx.api.services.verified_gap import VerifiedGapService
@@ -61,6 +62,9 @@ def test_evidence_cli_requires_complete_summary(output, expected, capsys):
 
 def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):
     db, writes, _ = setup
+    genome = db.get(models.StrategyGenome, "pass")
+    genome.validation_failures = []
+    genome.validation_robustness = None
     for fold in db.scalars(
         select(models.ValidationFold).where(models.ValidationFold.genome_id == "pass")
     ):
@@ -153,9 +157,57 @@ def test_fidelity_preserves_leverage_below_current_cap(setup, monkeypatch):
     assert leverages and set(leverages) == {12}
 
 
+@pytest.mark.parametrize("stored_gate", ["failures", "robustness", "holdout"])
+def test_fidelity_does_not_attribute_an_overridden_verdict(
+    setup, monkeypatch, stored_gate
+):
+    db, _, _ = setup
+    genome = db.get(models.StrategyGenome, "pass")
+    genome.validator_passed = False
+    genome.validation_failures = []
+    genome.validation_robustness = None
+    setattr(
+        genome,
+        f"validation_{stored_gate}",
+        ["Original validation failed"]
+        if stored_gate == "failures"
+        else {"status": "failed"},
+    )
+    for fold in genome.validation_folds:
+        for name, value in METRICS.items():
+            setattr(fold, name, value)
+    override_validator_verdict(
+        db,
+        genome_id=genome.id,
+        new_value=True,
+        reason="Manual approval",
+        actor_user=models.User(id=1, email="admin@example.test"),
+    )
+
+    def backtest(**kwargs):
+        return {
+            "metrics": {**METRICS, "sharpe": 0.5 if kwargs["leverage"] == 30 else 2.0}
+        }
+
+    monkeypatch.setattr(job, "run_backtest_from_db", backtest)
+    report = json.loads(
+        next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
+    )
+    assert report["stored"]["passed"] is True
+    assert report["agreement"] == "match"
+    assert report["today_verdict"] == "fail"
+    assert report["first_failing_change"] is None
+    assert (
+        report["attribution_unavailable"]
+        == "Stored validation evidence does not show an original pass"
+    )
+
+
 def test_fidelity_isolates_changed_dsr_trial_count(setup, monkeypatch):
     db, _, _ = setup
     genome = db.get(models.StrategyGenome, "pass")
+    genome.validation_failures = []
+    genome.validation_robustness = None
     genome.validation_dsr = {"trial_count": 1, "threshold": 0.95, "passed": True}
     run = db.get(models.EvolutionRun, "evolution")
     run.config_json = {**run.config_json, "leverage": 30}

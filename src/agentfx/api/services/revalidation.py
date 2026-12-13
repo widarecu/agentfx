@@ -492,6 +492,16 @@ def _first_failing_change(
     require_successful_backtests,
     stored,
 ):
+    if (
+        stored["passed"] is not True
+        or stored["failures"]
+        or (stored["dsr"] and stored["dsr"].get("passed") is not True)
+        or any(
+            stored[gate] and stored[gate].get("status") != "passed"
+            for gate in ("robustness", "holdout")
+        )
+    ):
+        return None, "Stored validation evidence does not show an original pass", []
     magnitude = validated >= _DRAWDOWN_MAGNITUDE
     original_floor = validated >= _FOLD_FLOOR
     failures = _base_gates(
