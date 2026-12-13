@@ -37,6 +37,8 @@ except ImportError:  # pragma: no cover — the SDK is in requirements
 
 from pydantic import BaseModel, ValidationError
 
+from agentfx.services.platform_warnings import FundingEvent
+
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
@@ -46,9 +48,15 @@ def count_input_tokens(model: str, text: str) -> int:
     if anthropic is None or not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("Anthropic token counting is unavailable")
     with anthropic.Anthropic(timeout=20.0, max_retries=2) as client:
-        return client.messages.count_tokens(
-            model=model, messages=[{"role": "user", "content": text}]
-        ).input_tokens
+        try:
+            return client.messages.count_tokens(
+                model=model, messages=[{"role": "user", "content": text}]
+            ).input_tokens
+        except Exception as exc:
+            if is_billing_error(exc):
+                log_billing_error()
+                raise RuntimeError("Anthropic billing error") from None
+            raise
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -240,8 +248,8 @@ def structured_call(
         ) as stream:
             resp = stream.get_final_message()
     except Exception as exc:  # noqa: BLE001 — logged + wrapped
-        if _is_billing_error(exc):
-            logger.warning("fleet.llm: Anthropic billing error for model=%s", model)
+        if is_billing_error(exc):
+            log_billing_error()
             return _skipped_result(model, "billing_error")
         if isinstance(exc, ValidationError):
             logger.warning(
@@ -281,13 +289,23 @@ def structured_call(
     )
 
 
-def _is_billing_error(exc: Exception) -> bool:
+def log_billing_error() -> None:
+    logger.warning(
+        "fleet.llm: Anthropic billing error", extra=FundingEvent.BILLING.log_extra
+    )
+
+
+def is_billing_error(exc: Exception) -> bool:
     body = getattr(exc, "body", None)
     error = body.get("error", body) if isinstance(body, dict) else {}
     if isinstance(error, dict) and error.get("type") == "billing_error":
         return True
-    return getattr(exc, "status_code", None) in (400, 402) and any(
-        word in str(exc).lower()
+    status = getattr(exc, "status_code", None)
+    if status == 402:
+        return True
+    message = error.get("message", "") if isinstance(error, dict) else ""
+    return status == 400 and any(
+        word in f"{message} {exc}".lower()
         for word in ("credit balance", "billing", "spend limit")
     )
 

@@ -45,6 +45,7 @@ from agentfx.agents.fleet.memory import agent_memory_root, write_memory_file
 from agentfx.api.core.config import settings
 from agentfx.api.core.database import SessionLocal
 from agentfx.api.models.agent_decision import AgentDecision, AgentRole
+from agentfx.services.platform_warnings import FundingEvent
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,15 @@ def is_within_daily_budget(
     today = today or datetime.now(UTC).date()
     spent = _usd_spent_on(db, day=today)
     return spent + reserve_usd < settings.AGENT_FLEET_DAILY_USD_CAP * max_fraction
+
+
+def _log_daily_cap_skip(job: str) -> None:
+    logger.info(
+        "agent_orchestrator: %s skipped until fleet budget is available (UTC day %s)",
+        job,
+        datetime.now(UTC).date(),
+        extra=FundingEvent.DAILY_CAP.log_extra,
+    )
 
 
 def should_alert_monthly_overspend(db: Session, *, today: date | None = None) -> bool:
@@ -163,10 +173,7 @@ def _pm_daily_tick() -> None:
             db.rollback()
 
         if not is_within_daily_budget(db):
-            logger.warning(
-                "agent_orchestrator: PM run skipped — daily budget exceeded for %s",
-                datetime.now(UTC).date(),
-            )
+            _log_daily_cap_skip("PM run")
         else:
             run_morning_brief_if_due(db=db)
 
@@ -210,10 +217,7 @@ def _evolution_filler_tick() -> None:
 
     with SessionLocal() as db:
         if not is_within_daily_budget(db):
-            logger.warning(
-                "agent_orchestrator: filler skipped — daily budget exceeded for %s",
-                datetime.now(UTC).date(),
-            )
+            _log_daily_cap_skip("filler")
         else:
             fired = run_evolution_filler(db=db)
             if fired:
@@ -315,10 +319,7 @@ def _pe_scan_tick() -> None:
 
     with pe_workspace_operation_lock, SessionLocal() as db:
         if not is_within_daily_budget(db):
-            logger.warning(
-                "agent_orchestrator: PE scan skipped — daily budget exceeded for %s",
-                datetime.now(UTC).date(),
-            )
+            _log_daily_cap_skip("PE scan")
         else:
             _, attempted = scan_and_dispatch(db=db)
             if attempted:
@@ -377,20 +378,24 @@ def _qa_scan_tick() -> None:
     )
 
     with track_qa_run_changes(), SessionLocal() as db:
+
+        def can_spend(reserve: float) -> bool:
+            if is_within_daily_budget(db, reserve_usd=reserve):
+                return True
+            _log_daily_cap_skip("QA model call")
+            return False
+
         if not is_within_daily_budget(db):
-            logger.warning(
-                "agent_orchestrator: QA analysis skipped — daily budget exceeded for %s",
-                datetime.now(UTC).date(),
-            )
+            _log_daily_cap_skip("QA analysis")
         else:
-            produced = scan_and_run_reports(db=db)
+            produced = scan_and_run_reports(db=db, can_spend=can_spend)
             if produced:
                 logger.info(
                     "agent_orchestrator: QA stored %d divergence report(s)", produced
                 )
             # Tech-health scan is idempotent per day; this
             # call is a no-op once the day's report exists.
-            if scan_for_technical_anomalies(db=db):
+            if scan_for_technical_anomalies(db=db, can_spend=can_spend):
                 logger.info("agent_orchestrator: QA produced tech-health report")
         emails = deliver_qa_emails(db=db)
         if emails:

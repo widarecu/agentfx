@@ -362,7 +362,7 @@ async def test_fleet_tick_keeps_event_loop_responsive(
         release.wait(timeout=0.1 if get_ident() == loop_thread else 5)
         return result
 
-    monkeypatch.setattr(agent_module, entry_point, lambda db: block(db))
+    monkeypatch.setattr(agent_module, entry_point, lambda db, **_: block(db))
     monkeypatch.setattr(
         pm_factory_review, "run_factory_review_if_due", lambda **_: None
     )
@@ -375,7 +375,7 @@ async def test_fleet_tick_keeps_event_loop_responsive(
         agent_module is pe_workspace,
     )
     monkeypatch.setattr(
-        quant_analyst, "scan_for_technical_anomalies", lambda *, db: False
+        quant_analyst, "scan_for_technical_anomalies", lambda *, db, can_spend: False
     )
     monkeypatch.setattr(qa_digest, "deliver_qa_emails", lambda *, db: 0)
 
