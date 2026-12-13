@@ -17,7 +17,7 @@ On 6 Dec the QA agent filed AFX-211 and AFX-212 as stop-loss faults. Whether the
 | Who | What they can read on staging |
 |---|---|
 | QA agent (inside the backend) | One fixed snapshot per run: last 30 trades, last 50 equity points, the strategy and its validation folds (`_snapshot_run` in `agents/fleet/quant_analyst.py`). No follow-up questions. |
-| PE, Devin, Claude Code on the laptop | Railway logs and deploy status only. |
+| PE, Devin, Claude Code on the laptop | Previously used Railway for logs and deploy status. Use the evidence service for both. |
 | Portal API | Runs, trades and orders, but only for a logged-in user. No agent has a login, and none should use Wilson's. |
 
 ## 2. Who can read what
@@ -72,6 +72,39 @@ One module, the **query layer** (`src/agentfx/api/services/evidence.py`), holds 
 | Its orders | `/runs/{run_id}/orders` | Side, size, status, fill price and time. |
 | Its equity | `/runs/{run_id}/equity?from=&to=` | Time, balance, open P&L. |
 | What did the runner and the agents decide? | `/runs/{run_id}/decisions?source=runner` or `source=agents` | The paper runner's log for the run (`decision_logs`: orders placed, stops set, exits) and the fleet agents' own decisions about it (`agent_decisions`: QA reports and findings). |
+| What did the staging backend log? | `/logs?from=&to=&level=&component=&text=` | Time, severity, logger name and sanitized message from the backend process. |
+| What happened to recent staging deployments? | `/deployments?from=&to=` | Workflow start, target commit, outcome and a safe explanation of the failed phase. |
+
+### Staging diagnostics
+
+- **Backend logs:** `platform_log_events` keeps 48 hours. Before AFX-255 it stored
+  warning timestamps only, so old rows have no text to backfill. Keep WARN and
+  above and add INFO from AgentFX loggers for startup and agent-call context;
+  exclude HTTP access logs, third-party INFO, DEBUG, and raw traceback bodies.
+  This is the backend process stream, not Railway build output or child process
+  stdout. For paper-run events in separate processes, use the existing runner
+  decisions endpoint. The queue is bounded to 1,000 records and each message to
+  2,048 characters; storage scales with two days of accepted application events,
+  not every HTTP request. Loss markers signal queue or write failures when
+  storage recovers; the lack of a marker is not proof no events were lost.
+- **Deployment history:** the backend reads the existing GitHub Actions
+  `deploy-result` artifacts for the deploy workflow on `main`. They survive a
+  failed or unavailable backend and include the actual target SHA even on manual
+  retries. Show the latest attempt for each completed workflow run, not successful
+  no-change runs or stale retries. This is workflow history, not out-of-band
+  Railway changes. The backend needs a fine-grained token for `widarecu/agentfx`
+  with **Actions: read** only, in the staging service's
+  `EVIDENCE_GITHUB_ACTIONS_TOKEN` setting. Do not put this token in an agent's
+  environment. A missing token or unreachable upstream returns an audited 503.
+- Each answer includes the requested and queried time span, retention, the oldest
+  available log when known, and an incomplete flag. Deployment queries look back
+  at most 30 days; missing or expired artifacts are flagged as gaps. The
+  deployment source scans at most five workflow runs per response, so a short
+  or empty page may still have a `next_cursor`. Follow it with the same filters.
+- `level` is a minimum severity (omit it for all captured levels);
+  `component` is an exact logger name and `text` is a case-insensitive literal
+  substring of the sanitized message. Use non-sensitive search text only;
+  the call record stores its digest rather than the text.
 
 ### The trade answer
 
@@ -131,6 +164,11 @@ AFX-211 and AFX-212 are the first test cases. AFX-212's five trades held exactly
 - **No credentials or keys.** The query layer never reads `users`, `user_oanda_credentials` or `user_oanda_accounts`. No answer contains an OANDA key, a password hash, a login token, an agent key or any Railway setting.
 - **No personal or account details.** Run fields `user_id`, `approved_by_user_id`, `oanda_account_id` and `process_pid`, and order `metadata`, are left out.
 - **No raw stored blobs.** Answers are built field by field from declared shapes that reject unknown fields. Stored JSON (`runs.parameters`, log `outputs_json`) is never passed through as-is: the strategy is re-read through the strategy language's own model, and runner log entries keep only listed fields.
+- **No raw platform log text or deployment artifacts.** Messages and logger names
+  are sanitized before storage and again before serving. Configured secrets and
+  common credential shapes (including authorization headers and connection URLs)
+  are redacted, and emails and account numbers are masked. Deployment errors use
+  fixed descriptions, not provider replies or raw GitHub job output.
 - **No writes.** Every evidence endpoint is `GET`. The only row the service writes is its own call record (section 6), in a separate session.
 - **No database login and no free-form queries** for any agent. A new question means a new query function in a reviewed PR.
 
@@ -155,9 +193,14 @@ python3 scripts/afx.py evidence whoami
 python3 scripts/afx.py evidence run run_1795119693507_paper_AUD_USD_M30_c0e9f35e28
 python3 scripts/afx.py evidence trades run_1795119693507_paper_AUD_USD_M30_c0e9f35e28 --exit-reason stop
 python3 scripts/afx.py evidence trade tr_1796347845790_...
+python3 scripts/afx.py evidence logs --level WARNING --text dispatch
+python3 scripts/afx.py evidence deployments --limit 5
 ```
 
 It prints the JSON answer, uses only the Python standard library (so it runs in Devin's VM and the hosted PE), and never prints the key.
+
+Before revoking any agent's Railway access, record a real staging-ticket
+read by Devin, the hosted PE, and the laptop orchestrator on AFX-255.
 
 QA memory (AFX-199) recalls past tickets; this service gives the facts to judge them against. The two stay separate.
 

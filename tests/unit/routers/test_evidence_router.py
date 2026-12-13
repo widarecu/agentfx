@@ -1,4 +1,6 @@
-from datetime import UTC, datetime
+import logging
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 
 import pytest
 from cryptography.fernet import Fernet
@@ -16,6 +18,7 @@ from agentfx.api.models import (
     EvidenceCall,
     Order,
     PaperEquitySnapshot,
+    PlatformLogEvent,
     Run,
     RunEnvironment,
     RunStatus,
@@ -26,6 +29,7 @@ from agentfx.api.models import (
 from agentfx.api.models.user_credentials import OandaEnvironment
 from agentfx.api.routers import evidence
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
+from agentfx.integrations import deployment_history
 
 PREFIX = "/api/v1/evidence"
 HEADER = "X-AFX-Evidence-Key"
@@ -63,8 +67,194 @@ def test_all_evidence_routes_are_get_only():
             "/runs/{run_id}/orders",
             "/runs/{run_id}/equity",
             "/runs/{run_id}/decisions",
+            "/logs",
+            "/deployments",
         )
     }
+
+
+def test_logs_filter_and_page_by_time_and_id(client, evidence_db):
+    now = datetime.now(UTC) - timedelta(minutes=1)
+    start = now - timedelta(minutes=1)
+    evidence_db.add_all(
+        PlatformLogEvent(
+            created_at=at, incomplete=False, level=level, component=name, message=text
+        )
+        for at, level, name, text in (
+            (start - timedelta(seconds=1), logging.ERROR, "api", "literal % crash"),
+            (now, logging.WARNING, "api", "LITERAL % match one"),
+            (now, logging.ERROR, "api", "literal % match two"),
+            (now, logging.ERROR, "api", "literal X not a wildcard match"),
+            (now, logging.ERROR, "other", "literal % wrong logger"),
+            (now, logging.INFO, "api", "literal % below threshold"),
+        )
+    )
+    evidence_db.commit()
+    filters = {
+        "from": start.isoformat(),
+        "to": now.isoformat(),
+        "level": "WARNING",
+        "component": "api",
+        "text": "literal %",
+        "limit": 1,
+    }
+    url = f"{PREFIX}/logs"
+    response = client.get(url, headers={HEADER: PE_KEY}, params=filters)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    first = response.json()
+    assert [row["level"] for row in first["items"]] == ["ERROR"]
+    assert first["coverage"]["retention_days"] == 2
+    assert first["coverage"]["requested_from"] == first["coverage"]["queried_from"]
+    assert first["coverage"]["requested_to"] == first["coverage"]["queried_to"]
+    assert not first["coverage"]["incomplete"]
+    assert first["next_cursor"]
+    second = client.get(
+        url, headers={HEADER: PE_KEY}, params=filters | {"cursor": first["next_cursor"]}
+    ).json()
+    assert [row["level"] for row in second["items"]] == ["WARNING"]
+    assert first["evidence_ids"] != second["evidence_ids"]
+    assert second["next_cursor"] is None
+    bad = client.get(
+        url,
+        headers={HEADER: PE_KEY},
+        params=filters | {"cursor": first["next_cursor"], "text": "different filter"},
+    )
+    assert bad.status_code == 422
+    calls = evidence_db.scalars(select(EvidenceCall).order_by(EvidenceCall.id)).all()
+    assert [(call.agent, call.result) for call in calls] == [
+        ("pe", "ok"),
+        ("pe", "ok"),
+        ("pe", "refused"),
+    ]
+    expected_filters = filters.copy()
+    expected_filters["text_sha256"] = sha256(
+        expected_filters.pop("text").encode()
+    ).hexdigest()
+    assert calls[0].question == {
+        "endpoint": "logs",
+        "filters": expected_filters | {"cursor": None},
+    }
+    assert calls[0].evidence_ids == first["evidence_ids"]
+
+
+@pytest.mark.parametrize("endpoint", ["logs", "deployments"])
+def test_unknown_key_refused_for_staging_diagnostics(client, evidence_db, endpoint):
+    denied = client.get(f"{PREFIX}/{endpoint}", headers={HEADER: "made-up-key"})
+    assert denied.status_code == 401
+    call = evidence_db.scalars(select(EvidenceCall)).one()
+    assert (call.agent, call.result, call.question) == (
+        "unknown",
+        "refused",
+        {"endpoint": endpoint, "filters": {}},
+    )
+    assert "made-up-key" not in denied.text
+
+
+def test_logs_report_gaps_and_sanitize_rows_at_the_read_boundary(client, evidence_db):
+    now = datetime.now(UTC)
+    evidence_db.add_all(
+        [
+            PlatformLogEvent(created_at=now - timedelta(minutes=3), incomplete=True),
+            PlatformLogEvent(
+                created_at=now - timedelta(minutes=5),
+                incomplete=False,
+                level=logging.ERROR,
+                component="api",
+                message="account 001-003-12345678-001 for person@example.test token=abc",
+            ),
+        ]
+    )
+    evidence_db.commit()
+    response = client.get(
+        f"{PREFIX}/logs",
+        headers={HEADER: PE_KEY},
+        params={"from": (now - timedelta(days=3)).isoformat()},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["items"]) == 1
+    assert body["coverage"]["incomplete"]
+    assert body["coverage"]["requested_from"] < body["coverage"]["queried_from"]
+    assert body["coverage"]["oldest_available"] == body["items"][0]["timestamp"]
+    assert "[redacted]" in body["items"][0]["message"]
+    assert all(
+        secret not in response.text
+        for secret in ("001-003-12345678-001", "person@example.test", "token=abc")
+    )
+
+
+def test_deployments_shape_history_page_and_audit(client, evidence_db, monkeypatch):
+    monkeypatch.setattr(
+        agent_auth.settings,
+        "EVIDENCE_GITHUB_ACTIONS_TOKEN",
+        SecretStr("test-actions-token"),
+    )
+    at = (datetime.now(UTC) - timedelta(minutes=2)).isoformat()
+
+    def read_page(token, *, start, end, page, offset, limit):
+        assert token == "test-actions-token"
+        failed = offset == 0
+        return (
+            [
+                (
+                    {"id": 400 + offset, "run_started_at": at, "run_attempt": 2},
+                    {
+                        "sha": "f" * 40,
+                        "outcome": "failure" if failed else "success",
+                        "backend": "failed" if failed else "deployed",
+                        "frontend": "unchanged",
+                        "verify": "not-run" if failed else "passed",
+                        "backend_detail": "Migration head check failed before deploy: token=hidden",
+                        "unknown": "do not pass through",
+                    },
+                )
+            ],
+            (1, 1) if failed else None,
+            False,
+        )
+
+    monkeypatch.setattr(deployment_history, "read_page", read_page)
+    url = f"{PREFIX}/deployments"
+    headers = {HEADER: DEVIN_KEY}
+    response = client.get(url, headers=headers, params={"limit": 1})
+    assert response.status_code == 200
+    first = response.json()
+    assert first["items"] == [
+        {
+            "id": "deploy_400_2",
+            "started_at": at.replace("+00:00", "Z"),
+            "commit": "f" * 40,
+            "status": "failure",
+            "reason": "Migration head check failed before deploy.",
+        }
+    ]
+    assert first["coverage"]["retention_days"] == 30
+    assert "token" not in response.text
+    second = client.get(
+        url, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
+    ).json()
+    assert second["items"][0]["status"] == "success"
+    assert second["items"][0]["reason"] is None
+    assert second["coverage"] == first["coverage"]
+    assert second["next_cursor"] is None
+    calls = evidence_db.scalars(select(EvidenceCall)).all()
+    assert [(call.agent, call.result, call.evidence_ids) for call in calls] == [
+        ("devin", "ok", ["deploy_400_2"]),
+        ("devin", "ok", ["deploy_401_2"]),
+    ]
+
+
+def test_deployments_without_source_returns_audited_503(
+    client, evidence_db, monkeypatch
+):
+    monkeypatch.setattr(
+        agent_auth.settings, "EVIDENCE_GITHUB_ACTIONS_TOKEN", SecretStr("")
+    )
+    response = client.get(f"{PREFIX}/deployments", headers={HEADER: PE_KEY})
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert evidence_db.scalars(select(EvidenceCall)).one().result == "refused"
 
 
 def test_key_identity_is_separate_from_portal_login(client, evidence_db, monkeypatch):

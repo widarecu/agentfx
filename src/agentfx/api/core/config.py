@@ -102,6 +102,11 @@ class Settings(BaseSettings):
     EVIDENCE_KEY_CLAUDE_LAPTOP: SecretStr = Field(
         default=SecretStr(""), env="EVIDENCE_KEY_CLAUDE_LAPTOP"
     )
+    EVIDENCE_GITHUB_ACTIONS_TOKEN: SecretStr = Field(
+        default=SecretStr(""),
+        env="EVIDENCE_GITHUB_ACTIONS_TOKEN",
+        description="Backend-only repository token with GitHub Actions read access.",
+    )
 
     @field_validator("DEBUG", "TESTING", mode="before")
     @classmethod

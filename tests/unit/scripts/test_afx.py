@@ -16,9 +16,9 @@ from pathlib import Path
 import pytest
 import yaml
 
+from agentfx.integrations import claim_store as cs
 from agentfx.integrations import deploy_sync as ds
 from agentfx.integrations import linear_delivery as ld
-from agentfx.integrations import claim_store as cs
 from tests.unit.scripts.linear_fake import FakeClaims, FakeLinear
 
 _REPO = Path(__file__).resolve().parents[3]
@@ -183,6 +183,26 @@ def test_runs_as_standalone_script_without_backend_env():
         (["orders", "r", "--cursor", "a+/="], "/runs/r/orders?cursor=a%2B%2F%3D"),
         (["equity", "r", "--from", "2026-12-01"], "/runs/r/equity?from=2026-12-01"),
         (["decisions", "r", "--source", "agents"], "/runs/r/decisions?source=agents"),
+        (
+            [
+                "logs",
+                "--from",
+                "2026-12-10",
+                "--to",
+                "2026-12-11",
+                "--level",
+                "WARNING",
+                "--component",
+                "agentfx.api.main",
+                "--text",
+                "failed & risky",
+                "--limit",
+                "1",
+            ],
+            "/logs?from=2026-12-10&to=2026-12-11&level=WARNING"
+            "&component=agentfx.api.main&text=failed+%26+risky&limit=1",
+        ),
+        (["deployments", "--cursor", "a+/="], "/deployments?cursor=a%2B%2F%3D"),
     ],
 )
 def test_evidence_gets_the_matching_endpoint(monkeypatch, capsys, args, path):
