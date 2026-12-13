@@ -838,7 +838,18 @@ def build_digest(
     findings = _rank(collect_findings(db, today, [b.run_id for b in blocks]))
     problems = platform_problems(db, today) if include_platform else []
     if include_platform:
-        events = recent_funding_events(db, now)
+        last_sent_at = (
+            db.query(AgentDecision.created_at)
+            .filter(
+                AgentDecision.agent_role == AgentRole.QA.value,
+                AgentDecision.action == "daily_digest",
+                AgentDecision.created_at < now,
+            )
+            .order_by(AgentDecision.created_at.desc())
+            .limit(1)
+            .scalar()
+        )
+        events = recent_funding_events(db, now, since=_aware(last_sent_at))
         problems.extend(
             problem for kind, problem in _FUNDING_PROBLEMS.items() if kind in events
         )

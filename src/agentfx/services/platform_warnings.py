@@ -185,7 +185,9 @@ def count_warnings(db: Session, now: datetime) -> int | None:
     return None if gaps else count
 
 
-def recent_funding_events(db: Session, now: datetime) -> set[FundingEvent]:
+def recent_funding_events(
+    db: Session, now: datetime, *, since: datetime | None = None
+) -> set[FundingEvent]:
     if _writer is not None:
         _writer.ready()
     try:
@@ -194,7 +196,8 @@ def recent_funding_events(db: Session, now: datetime) -> set[FundingEvent]:
                 select(PlatformLogEvent.kind)
                 .distinct()
                 .where(
-                    PlatformLogEvent.created_at >= now - _WINDOW,
+                    PlatformLogEvent.created_at
+                    > (since if since is not None else now - _WINDOW),
                     PlatformLogEvent.created_at <= now,
                     PlatformLogEvent.kind.in_(list(FundingEvent)),
                 )

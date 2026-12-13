@@ -144,6 +144,38 @@ def test_daily_email_surfaces_both_funding_events_after_restart(
     )
 
 
+def test_daily_email_covers_funding_gap_since_last_successful_digest(
+    evidence_db, outbox
+):
+    evidence_db.add_all(
+        [
+            AgentDecision(
+                id=action,
+                agent_role="QA",
+                action=action,
+                decision_key=action,
+                created_at=NOW - timedelta(hours=hours),
+            )
+            for action, hours in [("daily_digest", 28), ("daily_digest_failed", 25)]
+        ]
+        + [
+            PlatformLogEvent(
+                created_at=NOW - timedelta(hours=hours), kind=kind, incomplete=False
+            )
+            for hours, kind in [
+                (29, platform_warnings.FundingEvent.DAILY_CAP),
+                (27, platform_warnings.FundingEvent.BILLING),
+            ]
+        ]
+    )
+    evidence_db.commit()
+
+    assert qa_digest.deliver_qa_emails(db=evidence_db, now=NOW) == 1
+    for body in outbox.call_args.kwargs["body"], outbox.call_args.kwargs["html_body"]:
+        assert "account credit or spend limit" in body
+        assert "daily fleet budget limit" not in body
+
+
 def _evaluations(monkeypatch, by_run):
     monkeypatch.setattr(
         qa_digest,
