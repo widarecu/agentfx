@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -116,6 +117,7 @@ def wait_for_deployment(
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     log: Callable[[str], None] = print,
+    report_failure: Callable[[str], None] = lambda _: None,
 ) -> int:
     """Poll until the deployment is terminal. Return the process exit code."""
     deadline = clock() + timeout
@@ -129,6 +131,7 @@ def wait_for_deployment(
             errors += 1
             log(f"Could not read deployment status ({errors}): {exc}")
             if errors >= MAX_CONSECUTIVE_POLL_ERRORS:
+                report_failure("railway_status_unavailable")
                 log(
                     f"::error::Gave up reading Railway deployment {deployment_id} "
                     f"after {errors} consecutive errors."
@@ -144,6 +147,7 @@ def wait_for_deployment(
             log(f"Railway deployment {deployment_id} is live ({status}).")
             return 0
         if status in FAILURE_STATUSES:
+            report_failure(f"railway_{status.lower()}")
             log(
                 f"::error::Railway deployment {deployment_id} ended {status}; "
                 "staging is not running this commit. Check the build and "
@@ -151,12 +155,19 @@ def wait_for_deployment(
             )
             return 1
         if clock() >= deadline:
+            report_failure("railway_timeout")
             log(
                 f"::error::Railway deployment {deployment_id} did not finish within "
                 f"{int(timeout)}s (last status: {last_status or 'unknown'})."
             )
             return 1
         sleep(interval)
+
+
+def _report_failure(reason: str) -> None:
+    if path := os.environ.get("GITHUB_OUTPUT"):
+        with open(path, "a", encoding="utf-8") as output:
+            print(f"failure_reason={reason}", file=output)
 
 
 def main(argv: list[str] | None = None, runner: Runner = run_cli) -> int:
@@ -180,6 +191,7 @@ def main(argv: list[str] | None = None, runner: Runner = run_cli) -> int:
         deployment_id, logs_url = start_deploy(args.service, runner)
     except DeployError as exc:
         print(f"::error::{exc}")
+        _report_failure("railway_start_failed")
         return 1
     print(f"Started Railway deployment {deployment_id}")
     if logs_url:
@@ -190,6 +202,7 @@ def main(argv: list[str] | None = None, runner: Runner = run_cli) -> int:
         timeout=args.timeout,
         interval=args.interval,
         runner=runner,
+        report_failure=_report_failure,
     )
 
 

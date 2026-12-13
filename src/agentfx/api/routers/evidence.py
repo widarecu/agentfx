@@ -16,6 +16,7 @@ from agentfx.api.core.agent_auth import EvidenceAuthRefusal, authenticate_eviden
 from agentfx.api.core.database import engine
 from agentfx.api.models import RunStatus
 from agentfx.api.services import evidence
+from agentfx.integrations.deployment_history import DeploymentHistoryUnavailable
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -48,6 +49,12 @@ class EvidenceRoute(APIRoute):
             except evidence.InvalidEvidenceQuery as exc:
                 raise HTTPException(
                     status_code=422, detail=str(exc), headers=_NO_STORE
+                ) from None
+            except DeploymentHistoryUnavailable:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Staging deployment history is unavailable.",
+                    headers=_NO_STORE,
                 ) from None
             response.headers.update(_NO_STORE)
             return response
@@ -92,6 +99,36 @@ class Pagination:
 Page = Annotated[Pagination, Depends()]
 DateFrom = Annotated[datetime | None, Query(alias="from")]
 DateTo = Annotated[datetime | None, Query(alias="to")]
+
+
+@router.get("/logs")
+def logs(
+    queries: Queries,
+    page: Page,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+    level: evidence.LogLevel | None = None,
+    component: Annotated[str | None, Query(min_length=1, max_length=160)] = None,
+    text: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
+) -> evidence.WindowedEvidenceAnswer[evidence.PlatformLog]:
+    return queries.logs(
+        date_from=date_from,
+        date_to=date_to,
+        level=level,
+        component=component,
+        text=text,
+        limit=page.limit,
+        cursor=page.cursor,
+    )
+
+
+@router.get("/deployments")
+def deployments(
+    queries: Queries, page: Page, date_from: DateFrom = None, date_to: DateTo = None
+) -> evidence.WindowedEvidenceAnswer[evidence.Deployment]:
+    return queries.deployments(
+        date_from=date_from, date_to=date_to, limit=page.limit, cursor=page.cursor
+    )
 
 
 @router.get("/whoami")

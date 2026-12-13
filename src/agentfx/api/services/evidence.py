@@ -3,12 +3,14 @@
 import base64
 import binascii
 import json
+import logging
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from math import isfinite
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -16,6 +18,7 @@ from sqlalchemy import String, cast, func, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, load_only
 
+from agentfx.api.core.config import settings
 from agentfx.api.models import (
     AgentDecision,
     DecisionLog,
@@ -24,6 +27,7 @@ from agentfx.api.models import (
     Generation,
     Order,
     PaperEquitySnapshot,
+    PlatformLogEvent,
     Run,
     RunEnvironment,
     RunStatus,
@@ -34,7 +38,10 @@ from agentfx.api.models import (
 from agentfx.api.services.revalidation import fidelity_lines
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.stop_attribution import BrokerStopKind, StopApplied, attribute_stop
+from agentfx.integrations import deployment_history
+from agentfx.services.log_redaction import redact
 from agentfx.services.paper_runner import _count_bars_since, pip_size_for_pair
+from agentfx.services.platform_warnings import LOG_RETENTION
 
 Agent = Literal["qa", "pe", "devin", "claude-laptop"]
 ExitReason = Literal[
@@ -50,11 +57,28 @@ Endpoint = Literal[
     "orders",
     "equity",
     "decisions",
+    "logs",
+    "deployments",
     "revalidation",
 ]
+LogLevel = Literal["INFO", "WARNING", "ERROR", "CRITICAL"]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_RANGE = timedelta(days=90)
+_DEPLOY_READERS = BoundedSemaphore(2)
+_BACKEND_DEPLOY_FAILURES = {
+    "railway_config_failed": "Railway service configuration could not be applied.",
+    "railway_guard_failed": "The deploy guard refused an older or invalid commit.",
+    "railway_start_failed": "Railway did not accept the deployment upload.",
+    "railway_status_unavailable": "Railway did not return deployment status.",
+    "railway_timeout": "Railway did not report a terminal deploy status before the deadline.",
+    "railway_failed": "Railway reported a failed build or deployment.",
+    "railway_crashed": "Railway reported that the backend crashed during deployment.",
+    "railway_removed": "The deployment was removed before it went live.",
+    "railway_removing": "The deployment was being removed before it went live.",
+    "railway_skipped": "Railway skipped the deployment.",
+    "railway_needs_approval": "Railway required approval for the deployment.",
+}
 _CLOSE_LOG_WINDOW = timedelta(minutes=1)
 _FOLD_FLOOR_FLAG_START = datetime(2026, 12, 6, tzinfo=UTC)
 _REVALIDATION_LOCK = Lock()
@@ -82,6 +106,76 @@ class EvidenceAnswer(EvidenceItem, Generic[T]):
     items: list[T]
     next_cursor: str | None = None
     evidence_ids: list[str]
+
+
+class Coverage(EvidenceItem):
+    requested_from: datetime | None
+    requested_to: datetime | None
+    queried_from: datetime | None
+    queried_to: datetime | None
+    retention_days: int
+    oldest_available: datetime | None
+    incomplete: bool
+
+
+class WindowedEvidenceAnswer(EvidenceAnswer[T]):
+    coverage: Coverage
+
+
+class PlatformLog(EvidenceItem):
+    id: str
+    timestamp: datetime
+    level: LogLevel
+    component: str
+    message: str
+
+
+class Deployment(EvidenceItem):
+    id: str
+    started_at: datetime
+    commit: str
+    status: Literal["success", "failure"]
+    reason: str | None
+
+
+def _log_level(level: int) -> LogLevel:
+    if level >= logging.CRITICAL:
+        return "CRITICAL"
+    if level >= logging.ERROR:
+        return "ERROR"
+    if level >= logging.WARNING:
+        return "WARNING"
+    return "INFO"
+
+
+def _deployment_item(run: dict, result: dict) -> Deployment:
+    reasons = []
+    if result["outcome"] == "failure":
+        if result["backend"] == "failed":
+            detail = result.get("backend_detail", "")
+            if detail.startswith("Migration head check failed"):
+                reasons.append("Migration head check failed before deploy.")
+            else:
+                reasons.append(
+                    _BACKEND_DEPLOY_FAILURES.get(
+                        detail, "The backend deployment job failed."
+                    )
+                )
+        if result["frontend"] == "failed":
+            reasons.append("The frontend deployment job failed.")
+        if result["verify"] == "failed":
+            reasons.append("Staging did not pass the source and health checks.")
+        if not reasons:
+            reasons.append(
+                "The workflow did not finish planning, deploying, or recording staging."
+            )
+    return Deployment(
+        id=f"deploy_{run['id']}_{run['run_attempt']}",
+        started_at=deployment_history.run_start_time(run),
+        commit=result["sha"],
+        status=result["outcome"],
+        reason=" ".join(reasons) or None,
+    )
 
 
 class Identity(EvidenceItem):
@@ -411,6 +505,18 @@ def _within(query, column, start, end):
     if end is not None:
         query = query.where(column <= end)
     return query
+
+
+def _time_bounds(
+    date_from: datetime | None,
+    date_to: datetime | None,
+    now: datetime,
+    retention: timedelta,
+) -> tuple[datetime, datetime]:
+    start, end = _utc(date_from), _utc(date_to)
+    if start is not None and end is not None:
+        _window(start, end)
+    return max(start or now - retention, now - retention), min(end or now, now)
 
 
 @contextmanager
@@ -1102,6 +1208,7 @@ class EvidenceQueries:
         limit: int = 50,
         cursor: str | None = None,
         paged: bool = False,
+        database: bool = True,
     ) -> EvidenceAnswer[T]:
         filters = filters or {}
         scope = json.dumps([endpoint, run_id, filters], sort_keys=True)
@@ -1116,9 +1223,12 @@ class EvidenceQueries:
                 options = dict(
                     limit=limit, position=_decode_cursor(cursor, scope), scope=scope
                 )
-            with _read_session(self._engine) as db:
-                result = query(db, **options)
-        except InvalidEvidenceQuery:
+            if database:
+                with _read_session(self._engine) as db:
+                    result = query(db, **options)
+            else:
+                result = query(None, **options)
+        except (InvalidEvidenceQuery, deployment_history.DeploymentHistoryUnavailable):
             record_refusal(self._engine, endpoint, agent=self._agent)
             raise
         items, next_cursor = result if result is not None else ([], None)
@@ -1150,6 +1260,217 @@ class EvidenceQueries:
     def whoami(self) -> EvidenceAnswer[Identity]:
         return self._answer(
             Identity, "whoami", lambda db: ([Identity(agent=self._agent)], None)
+        )
+
+    def logs(
+        self,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        level: LogLevel | None = None,
+        component: str | None = None,
+        text: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> WindowedEvidenceAnswer[PlatformLog]:
+        now = datetime.now(UTC)
+        try:
+            start, end = _time_bounds(date_from, date_to, now, LOG_RETENTION)
+            if level not in (None, "INFO", "WARNING", "ERROR", "CRITICAL"):
+                raise InvalidEvidenceQuery("Invalid log level.")
+            if component and (len(component) > 160 or redact(component) != component):
+                raise InvalidEvidenceQuery("Invalid log component.")
+            if text and (len(text) > 200 or redact(text) != text):
+                raise InvalidEvidenceQuery("Invalid log text filter.")
+        except InvalidEvidenceQuery:
+            record_refusal(self._engine, "logs", agent=self._agent)
+            raise
+
+        available_from = now - LOG_RETENTION
+        table = PlatformLogEvent
+        coverage: Coverage | None = None
+
+        def select_logs(db, *, limit, position, scope):
+            nonlocal coverage
+            available = select(table).where(table.created_at >= available_from)
+            oldest = db.scalar(
+                available.with_only_columns(func.min(table.created_at)).where(
+                    table.message.is_not(None)
+                )
+            )
+            gaps = db.scalar(
+                _within(
+                    available.with_only_columns(table.id).where(
+                        table.incomplete.is_(True)
+                    ),
+                    table.created_at,
+                    start,
+                    end,
+                ).limit(1)
+            )
+            coverage = Coverage(
+                requested_from=_utc(date_from),
+                requested_to=_utc(date_to),
+                queried_from=start if start <= end else None,
+                queried_to=end if start <= end else None,
+                retention_days=LOG_RETENTION.days,
+                oldest_available=_utc(oldest),
+                incomplete=(
+                    start > end
+                    or oldest is None
+                    or start < _utc(oldest)
+                    or gaps is not None
+                    or (date_from is not None and _utc(date_from) < available_from)
+                    or (date_to is not None and _utc(date_to) > now)
+                ),
+            )
+            query = _within(available, table.created_at, start, end).where(
+                table.incomplete.is_(False),
+                table.message.is_not(None),
+                table.component.is_not(None),
+                table.level.is_not(None),
+            )
+            if level:
+                query = query.where(table.level >= getattr(logging, level))
+            if component:
+                query = query.where(table.component == component)
+            if text:
+                query = query.where(table.message.icontains(text, autoescape=True))
+            if position:
+                last_time, last_id = position
+                try:
+                    row_id = int(last_id)
+                    if not 0 < row_id < 2**31:
+                        raise ValueError
+                except ValueError:
+                    raise InvalidEvidenceQuery("Invalid evidence cursor.") from None
+                query = query.where(
+                    (table.created_at < last_time)
+                    | ((table.created_at == last_time) & (table.id < row_id))
+                )
+            rows = db.scalars(
+                query.order_by(table.created_at.desc(), table.id.desc()).limit(
+                    limit + 1
+                )
+            ).all()
+            next_cursor = None
+            if len(rows) > limit:
+                last = rows[limit - 1]
+                next_cursor = _encode_cursor(scope, last.created_at, str(last.id))
+            return [
+                PlatformLog(
+                    id=f"log_{row.id}",
+                    timestamp=_utc(row.created_at),
+                    level=_log_level(row.level),
+                    component=redact(row.component),
+                    message=redact(row.message),
+                )
+                for row in rows[:limit]
+            ], next_cursor
+
+        filters = _date_filters(_utc(date_from), _utc(date_to))
+        if level:
+            filters["level"] = level
+        if component:
+            filters["component"] = component
+        if text:
+            filters["text_sha256"] = sha256(text.encode()).hexdigest()
+        answer = self._answer(
+            PlatformLog,
+            "logs",
+            select_logs,
+            filters=filters,
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+        assert coverage is not None
+        return WindowedEvidenceAnswer[PlatformLog](
+            **answer.model_dump(), coverage=coverage
+        )
+
+    def deployments(
+        self,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> WindowedEvidenceAnswer[Deployment]:
+        retention = timedelta(days=deployment_history.DEPLOY_RETENTION_DAYS)
+        now = datetime.now(UTC)
+        coverage: Coverage | None = None
+
+        def query(_, *, limit, position, scope):
+            nonlocal coverage
+            snapshot, page, offset = now, 1, 0
+            if position:
+                snapshot, raw = position
+                try:
+                    page, offset = map(int, raw.split(":"))
+                    if not (
+                        now - retention <= snapshot <= now
+                        and 1 <= page <= 1000 // deployment_history.PAGE_SIZE
+                        and 0 <= offset < deployment_history.PAGE_SIZE
+                    ):
+                        raise ValueError
+                except ValueError:
+                    raise InvalidEvidenceQuery("Invalid evidence cursor.") from None
+            start, end = _time_bounds(date_from, date_to, snapshot, retention)
+            records, next_position, incomplete = [], None, False
+            if start <= end:
+                if not _DEPLOY_READERS.acquire(blocking=False):
+                    raise deployment_history.DeploymentHistoryUnavailable
+                try:
+                    records, next_position, incomplete = deployment_history.read_page(
+                        settings.EVIDENCE_GITHUB_ACTIONS_TOKEN.get_secret_value(),
+                        start=start,
+                        end=end,
+                        page=page,
+                        offset=offset,
+                        limit=min(limit, deployment_history.PAGE_SIZE),
+                    )
+                    items = [_deployment_item(run, record) for run, record in records]
+                except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                    raise deployment_history.DeploymentHistoryUnavailable from None
+                finally:
+                    _DEPLOY_READERS.release()
+            else:
+                items = []
+            coverage = Coverage(
+                requested_from=_utc(date_from),
+                requested_to=_utc(date_to),
+                queried_from=start if start <= end else None,
+                queried_to=end if start <= end else None,
+                retention_days=retention.days,
+                oldest_available=None,
+                incomplete=(
+                    incomplete
+                    or start > end
+                    or (date_from is not None and _utc(date_from) < start)
+                    or (date_to is not None and _utc(date_to) > end)
+                ),
+            )
+            next_cursor = None
+            if next_position:
+                next_cursor = _encode_cursor(
+                    scope, snapshot, f"{next_position[0]}:{next_position[1]}"
+                )
+            return items, next_cursor
+
+        answer = self._answer(
+            Deployment,
+            "deployments",
+            query,
+            filters=_date_filters(_utc(date_from), _utc(date_to)),
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+            database=False,
+        )
+        assert coverage is not None
+        return WindowedEvidenceAnswer[Deployment](
+            **answer.model_dump(), coverage=coverage
         )
 
     def runs(

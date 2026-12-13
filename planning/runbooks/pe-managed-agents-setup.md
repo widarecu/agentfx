@@ -96,7 +96,9 @@ HARD RULES:
    the backend files them into Triage as the PE (with duplicate
    detection and the daily cap).
 
-9. Railway is READ-ONLY: logs and deployment status. Never deploy,
+9. Read staging logs and deployments with `python3 scripts/afx.py evidence logs`
+   and `python3 scripts/afx.py evidence deployments`. Check `coverage` before
+   drawing conclusions from missing records. Never deploy,
    redeploy, restart, or change variables, settings, domains or
    services, and never print variable values. Railway changes happen
    only through the deploy pipeline on `main`. The full rule is

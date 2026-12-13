@@ -1,21 +1,22 @@
-"""Durable WARNING+ event timestamps for the QA email."""
+"""Durable backend logs for evidence and WARNING+ counts for the QA email."""
 
 import logging
 from collections import deque
 from datetime import UTC, datetime, timedelta
 from threading import Condition, Thread, current_thread
 
-from sqlalchemy import delete, func, insert, select
+from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from agentfx.api.models.platform_log_event import PlatformLogEvent
+from agentfx.services.log_redaction import redact
 
 logger = logging.getLogger(__name__)
 
 _WINDOW = timedelta(hours=24)
-_RETENTION = timedelta(days=2)
+LOG_RETENTION = timedelta(days=2)
 _BUFFER_LIMIT = 1_000
 _WAIT_SECONDS = 2
 _SHUTDOWN_WAIT_SECONDS = 15
@@ -23,11 +24,11 @@ _SHUTDOWN_WAIT_SECONDS = 15
 
 class WarningLogWriter(logging.Handler):
     def __init__(self, bind: Engine):
-        super().__init__(level=logging.WARNING)
+        super().__init__(level=logging.INFO)
         self._bind = bind
         self._condition = Condition()
-        self._pending: deque[datetime] = deque()
-        self._gap: datetime | None = None
+        self._pending: deque[dict] = deque()
+        self._gaps: dict[int, datetime] = {}
         self._busy = False
         self._stopping = False
         self._thread = Thread(target=self._write, name="platform-warnings", daemon=True)
@@ -47,28 +48,52 @@ class WarningLogWriter(logging.Handler):
         self.close()
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.name == __name__ or current_thread() is self._thread:
+        severity = (
+            logging.WARNING if record.levelno >= logging.WARNING else logging.INFO
+        )
+        if (
+            record.levelno < logging.INFO
+            or (severity == logging.INFO and not record.name.startswith("agentfx."))
+            or record.name in (__name__, "uvicorn.access")
+            or current_thread() is self._thread
+        ):
             return
         try:
             timestamp = datetime.fromtimestamp(record.created, tz=UTC)
         except (TypeError, ValueError, OSError, OverflowError):
             timestamp = None
+        try:
+            message = redact(record.getMessage())
+        except Exception:  # noqa: BLE001
+            message = None
         with self._condition:
             if self._stopping:
                 return
-            if timestamp is None or len(self._pending) >= _BUFFER_LIMIT:
-                self._note_gap(timestamp or datetime.now(UTC))
+            if (
+                timestamp is None
+                or message is None
+                or len(self._pending) >= _BUFFER_LIMIT
+            ):
+                self._note_gap(timestamp or datetime.now(UTC), severity)
             else:
-                self._pending.append(timestamp)
+                self._pending.append(
+                    {
+                        "created_at": timestamp,
+                        "incomplete": False,
+                        "level": record.levelno,
+                        "component": redact(record.name)[:160],
+                        "message": message,
+                    }
+                )
             self._condition.notify_all()
 
-    def _note_gap(self, timestamp: datetime) -> None:
-        self._gap = max(timestamp, self._gap or timestamp)
+    def _note_gap(self, timestamp: datetime, severity: int) -> None:
+        self._gaps[severity] = max(timestamp, self._gaps.get(severity, timestamp))
 
     def ready(self) -> bool:
         with self._condition:
             return self._condition.wait_for(
-                lambda: not (self._pending or self._busy or self._gap),
+                lambda: not (self._pending or self._busy or self._gaps),
                 timeout=_WAIT_SECONDS,
             )
 
@@ -78,14 +103,14 @@ class WarningLogWriter(logging.Handler):
         while True:
             with self._condition:
                 self._condition.wait_for(
-                    lambda: self._pending or self._gap or self._stopping,
+                    lambda: self._pending or self._gaps or self._stopping,
                     timeout=60,
                 )
                 batch = list(self._pending)
                 self._pending.clear()
-                gap, self._gap = self._gap, None
+                gaps, self._gaps = self._gaps, {}
                 now = datetime.now(UTC)
-                if not batch and not gap and (self._stopping or now < prune_at):
+                if not batch and not gaps and (self._stopping or now < prune_at):
                     if self._stopping:
                         return
                     continue
@@ -93,15 +118,22 @@ class WarningLogWriter(logging.Handler):
 
             try:
                 with self._bind.begin() as connection:
-                    rows = [{"created_at": t, "incomplete": False} for t in batch]
-                    if gap is not None:
-                        rows.append({"created_at": gap, "incomplete": True})
+                    rows = batch + [
+                        {
+                            "created_at": timestamp,
+                            "incomplete": True,
+                            "level": severity,
+                            "component": None,
+                            "message": None,
+                        }
+                        for severity, timestamp in gaps.items()
+                    ]
                     if rows:
                         connection.execute(insert(PlatformLogEvent), rows)
                     if now >= prune_at:
                         connection.execute(
                             delete(PlatformLogEvent).where(
-                                PlatformLogEvent.created_at < now - _RETENTION
+                                PlatformLogEvent.created_at < now - LOG_RETENTION
                             )
                         )
                 if now >= prune_at:
@@ -109,7 +141,15 @@ class WarningLogWriter(logging.Handler):
             except SQLAlchemyError:
                 logger.warning("Could not store platform warning events")
                 with self._condition:
-                    self._note_gap(max(max(batch, default=now), gap or now, now))
+                    for row in batch:
+                        severity = (
+                            logging.WARNING
+                            if row["level"] >= logging.WARNING
+                            else logging.INFO
+                        )
+                        self._note_gap(max(row["created_at"], now), severity)
+                    for severity, timestamp in gaps.items():
+                        self._note_gap(max(timestamp, now), severity)
                     if self._stopping:
                         if retried_on_shutdown:
                             return
@@ -154,6 +194,10 @@ def count_warnings(db: Session, now: datetime) -> int | None:
                 .where(
                     PlatformLogEvent.created_at >= now - _WINDOW,
                     PlatformLogEvent.created_at <= now,
+                    or_(
+                        PlatformLogEvent.level.is_(None),
+                        PlatformLogEvent.level >= logging.WARNING,
+                    ),
                 )
             ).one()
     except SQLAlchemyError:
