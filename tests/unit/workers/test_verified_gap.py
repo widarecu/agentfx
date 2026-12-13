@@ -5,12 +5,16 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 from src.agentfx.api.core.config import settings
 from src.agentfx.api.models.verified_gap import VerifiedEmptyGap
 from src.agentfx.api.services.verified_gap import VerifiedGapService
 from src.agentfx.api.workers.candle_ingestion import (
     detect_and_heal_gaps,
 )
+
+from agentfx.adapters.oanda import OandaError
 
 
 @pytest.mark.unit
@@ -314,6 +318,121 @@ class TestDetectAndHealGapsWithVerifiedGaps:
         # Should process 5 remaining gaps (15 - 10 = 5)
         assert mock_deps["fetch"].call_count == 5
         assert mock_deps["vgs"].mark_gap_verified.call_count == 5
+
+    def test_same_date_rechecks_are_bounded_without_triggering_catch_up(
+        self, mock_deps
+    ):
+        timestamps = self._make_timestamps_with_gaps(103)
+        windows = [
+            (previous + timedelta(minutes=1), following)
+            for previous, following in zip(timestamps, timestamps[1:], strict=False)
+            if following - previous > timedelta(minutes=1)
+        ]
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            timestamp.replace(tzinfo=None) for timestamp in timestamps
+        ]
+        mock_deps["fetch"].return_value = []
+        verified_at = datetime.now(UTC) - timedelta(days=settings.GAP_REVERIFY_DAYS + 1)
+
+        engine = create_engine("sqlite://")
+        VerifiedEmptyGap.__table__.create(engine)
+        with (
+            Session(engine) as db,
+            patch(
+                "src.agentfx.api.workers.candle_ingestion.weekend_closures",
+                side_effect=lambda *_: iter(()),
+            ),
+            patch(
+                "src.agentfx.api.services.verified_gap.VerifiedGapService",
+                VerifiedGapService,
+            ),
+        ):
+            db.add_all(
+                VerifiedEmptyGap(
+                    exchange="oanda",
+                    instrument="EUR_USD",
+                    timeframe="M1",
+                    gap_start=start,
+                    gap_end=end,
+                    gap_duration_seconds=(end - start).total_seconds(),
+                    first_verified_at=verified_at,
+                    last_verified_at=verified_at,
+                    reason="provider_empty",
+                )
+                for start, end in windows
+            )
+            db.commit()
+
+            assert detect_and_heal_gaps("EUR_USD", "M1", db) == (0, False)
+            batch_size = mock_deps["fetch"].call_count
+            assert 0 < batch_size < len(windows)
+            assert (
+                db.query(VerifiedEmptyGap)
+                .filter(VerifiedEmptyGap.attempt_count == 2)
+                .count()
+                == batch_size
+            )
+
+            mock_deps["fetch"].reset_mock()
+            assert detect_and_heal_gaps("EUR_USD", "M1", db) == (0, False)
+            assert mock_deps["fetch"].call_count == len(windows) - batch_size
+        engine.dispose()
+
+    @pytest.mark.parametrize("stored_count", [1, 0])
+    def test_recheck_keeps_prior_proof_on_error_and_removes_it_when_candles_exist(
+        self, mock_deps, stored_count
+    ):
+        timestamps = self._make_timestamps_with_gaps(2)
+        first, second = (
+            (previous + timedelta(minutes=1), following)
+            for previous, following in zip(timestamps, timestamps[1:], strict=False)
+            if following - previous > timedelta(minutes=1)
+        )
+        mock_deps["mds"].get_candle_timestamps.return_value = timestamps
+        mock_deps["vgs"].get_verified_gaps.return_value = {first, second}
+        mock_deps["vgs"].get_due_rechecks.return_value = [first, second]
+        data = [{"time": second[0].isoformat()}]
+        mock_deps["fetch"].side_effect = [OandaError("provider unavailable"), data]
+        mock_deps["store"].return_value = stored_count
+
+        assert detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"]) == (
+            stored_count,
+            False,
+        )
+        mock_deps["store"].assert_called_once_with(
+            "EUR_USD", "M1", data, mock_deps["db"]
+        )
+        mock_deps["vgs"].mark_gap_verified.assert_not_called()
+        mock_deps["vgs"].remove_healed_gap.assert_called_once_with(
+            mock_deps["db"], "oanda", "EUR_USD", "M1", *second
+        )
+
+    @pytest.mark.parametrize("candles_returned", [True, False])
+    def test_large_recheck_distinguishes_already_stored_candles_from_failure(
+        self, mock_deps, candles_returned
+    ):
+        start = datetime(2023, 1, 4, tzinfo=UTC)
+        end = start + timedelta(days=8)
+        mock_deps["mds"].get_candle_timestamps.return_value = [
+            start,
+            start + timedelta(minutes=1),
+        ]
+        mock_deps["vgs"].get_due_rechecks.return_value = [(start, end)]
+        mock_deps["fetch"].side_effect = [
+            [{"time": start.isoformat()}] if candles_returned else [],
+            OandaError("provider unavailable"),
+        ]
+        mock_deps["store"].return_value = 0
+
+        with patch("src.agentfx.api.workers.candle_ingestion.time.sleep"):
+            assert detect_and_heal_gaps("EUR_USD", "M1", mock_deps["db"]) == (0, False)
+        mock_deps["vgs"].mark_gap_verified.assert_not_called()
+        if candles_returned:
+            mock_deps["vgs"].remove_healed_gap.assert_called_once_with(
+                mock_deps["db"], "oanda", "EUR_USD", "M1", start, end
+            )
+        else:
+            mock_deps["vgs"].remove_healed_gap.assert_not_called()
 
     def test_store_returns_zero_does_not_verify_gap_empty(self, mock_deps):
         """A write count of zero does not mean the provider returned no candles."""

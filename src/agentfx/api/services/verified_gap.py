@@ -23,12 +23,10 @@ class VerifiedGapService:
     ) -> set[tuple[datetime, datetime]]:
         """Get verified empty gaps as a set of (gap_start, gap_end) tuples.
 
-        Only returns recent gaps verified by a successful provider response.
-        Legacy records could have been written after a failed request and
-        need to be rechecked regardless of age.
+        A successful provider response remains evidence while a recheck is
+        pending. Legacy records may have been written after failed requests
+        and are not evidence, regardless of age.
         """
-        cutoff = datetime.now(UTC) - timedelta(days=settings.GAP_REVERIFY_DAYS)
-
         rows = (
             db.query(
                 models.VerifiedEmptyGap.gap_start,
@@ -39,7 +37,6 @@ class VerifiedGapService:
                 models.VerifiedEmptyGap.exchange == exchange,
                 models.VerifiedEmptyGap.instrument == instrument.upper(),
                 models.VerifiedEmptyGap.timeframe == timeframe.upper(),
-                models.VerifiedEmptyGap.last_verified_at >= cutoff,
             )
             .all()
         )
@@ -49,6 +46,32 @@ class VerifiedGapService:
             for row in rows
             if row.reason == _PROVIDER_EMPTY
         }
+
+    @staticmethod
+    def get_due_rechecks(
+        db: Session,
+        exchange: str,
+        instrument: str,
+        timeframe: str,
+        limit: int,
+    ) -> list[tuple[datetime, datetime]]:
+        """Select a bounded batch of the oldest provider-confirmed ranges."""
+        gap = models.VerifiedEmptyGap
+        cutoff = datetime.now(UTC) - timedelta(days=settings.GAP_REVERIFY_DAYS)
+        rows = (
+            db.query(gap.gap_start, gap.gap_end)
+            .filter(
+                gap.exchange == exchange,
+                gap.instrument == instrument.upper(),
+                gap.timeframe == timeframe.upper(),
+                gap.reason == _PROVIDER_EMPTY,
+                gap.last_verified_at < cutoff,
+            )
+            .order_by(gap.last_verified_at, gap.id)
+            .limit(limit)
+            .all()
+        )
+        return [(row.gap_start, row.gap_end) for row in rows]
 
     @staticmethod
     def mark_gap_verified(
