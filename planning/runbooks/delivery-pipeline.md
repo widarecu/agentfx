@@ -84,6 +84,20 @@ When all pass on an `agent-authored` PR, `pr-policy` turns on auto-merge (squash
 - A review triggers the "PR review relay" workflow, which re-runs `pr-policy`, so Wilson's approval takes effect without a new push. The `main` ruleset drops an approval on every new push, so he approves again after any later commit.
 - **Merge conflicts.** A PR that conflicts with `main` fails `pr-policy` with "has merge conflicts with main: the PR's author merges main in and fixes them" (plus ", then @widarecu approves the new commit" on Money-path), never with a request for an approval that can't take effect. The PR's author (the session or agent that raised it) merges `main` in, fixes the conflicts, re-runs the checks and pushes; Wilson then approves the new commit if the ticket is Money-path. GitHub starts no review workflow on a conflicted PR, so the relay can't see an approval there; instead `pr-policy` sweeps the open PRs into `main` on every push to `main` and every 5 minutes, and re-checks any whose status no longer matches its conflict state, that was reviewed since its last conflict status, or whose status says an independent review is pending, requested changes, gave up or paused, or that a Money-path PR waits for Wilson, and a newer review has arrived since. If the author's session is gone, the daily drift digest lists PRs that stay in conflict for over a day (section 7).
 
+### How the reviewer decides a finding is fixed
+
+On a new push, the reviewer carries forward open findings saved by its earlier reviews of the same PR. It compares the latest commit with the commit in that saved review and asks the model to mark each open finding **fixed**, **not fixed** or **withdrawn**, with a reason. Older review text without saved findings is context only.
+
+For a **medium, high or critical** finding, the model must judge that the change actually fixes the problem, not just works around it. The reviewer's code also requires the comparison to show one of these:
+
+- The cited file was removed.
+- A line was added or removed within 10 lines of the cited line, accounting for lines that moved. If the finding cites a file but no line, a readable line change anywhere in that file counts.
+- A readable line was added or removed anywhere in a different **fix file** named in the first report (for example, a runbook or test that needs updating when the finding cites code). Later reviews cannot add or change that path. Deleting the fix file does not count on its own.
+
+A qualifying edit is evidence of a change, not proof that it solves the problem. If the comparison is unavailable or does not show any of these changes, the code leaves the finding **not fixed** even if the model called it fixed. High and critical findings also cannot be withdrawn, and a finding that stays open cannot lose its blocking status just because a later review rates it lower. When the code overrules the model, the review shows a **Code check** notice. Read the findings and reasons below it for the actual verdict, even if the summary says the fix was accepted. A separate **Code check** notice means the review requests changes because a ticket's "Done when" item was marked not met.
+
+An open blocker still requires changes. After three rejections on the same PR, a new push will not start another automated review; Wilson can review and approve the latest commit instead. See the limits and fallback below.
+
 ### Set up or recover the independent reviewer (AFX-189, AFX-194)
 
 1. Create the `agentfx-reviewer` GitHub App and install it only on `widarecu/agentfx`. Grant **Pull requests: write**, **Contents: read**, and **Metadata: read**. Do not grant **Commit statuses: write** (so the reviewer cannot write `pr-policy` or any other commit status), and do not give it permission to bypass branch protections. For an already-installed App, remove **Commit statuses** in the App's settings and accept the updated installation.
