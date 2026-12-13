@@ -52,6 +52,9 @@ GAP_DETECTION_MULTIPLIER = 5
 # Adaptive health check: re-run after this many seconds when gaps remain
 CATCH_UP_HEALTH_CHECK_INTERVAL = 300  # 5 minutes
 
+# Number of recent candles fetched on each live polling cycle
+LIVE_POLL_CANDLE_COUNT = 30
+
 # Wilson UAT 2026-08-02: buffer added to the minute-boundary alignment
 # in the polling loop. OANDA marks a closed bar available within ~1s of
 # bar close; the default 3s gives comfortable margin without wasted
@@ -768,8 +771,80 @@ def _missing_ranges(
                 yield start, following
 
 
+def _as_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _live_polling_window(granularity_seconds: int) -> timedelta:
+    """Time span covered by one live polling fetch for this granularity."""
+    return timedelta(
+        seconds=max(
+            LIVE_POLL_CANDLE_COUNT * granularity_seconds,
+            settings.INGESTION_POLL_INTERVAL,
+        )
+    )
+
+
+def _log_gap_healing_summary(
+    instrument: str,
+    granularity: str,
+    *,
+    small_ranges: list[dict],
+    large_ranges: list[dict],
+    small_interval_count: int,
+    granularity_seconds: int,
+    now: datetime,
+) -> None:
+    all_ranges = large_ranges + small_ranges
+    total_ranges = len(all_ranges)
+    total_intervals = len(large_ranges) + small_interval_count
+
+    oldest = min(_as_utc(gap["from"]) for gap in all_ranges)
+    newest = max(_as_utc(gap["to"]) for gap in all_ranges)
+    recent_cutoff = _as_utc(now) - _live_polling_window(granularity_seconds)
+    recent_ranges = sum(1 for gap in all_ranges if _as_utc(gap["to"]) > recent_cutoff)
+
+    range_label = f"{total_ranges} fetch {'range' if total_ranges == 1 else 'ranges'}"
+    interval_label = (
+        f"{total_intervals} missing "
+        f"{'interval' if total_intervals == 1 else 'intervals'}"
+    )
+
+    parts: list[str] = []
+    if large_ranges:
+        if small_ranges:
+            parts.append(f"{len(large_ranges)} large, {len(small_ranges)} small")
+        else:
+            parts.append(f"{len(large_ranges)} large")
+    if 0 < recent_ranges < total_ranges:
+        parts.append(f"{recent_ranges} recent")
+    detail = f" ({'; '.join(parts)})" if parts else ""
+
+    oldest_str = oldest.strftime("%Y-%m-%dT%H:%M:%SZ")
+    newest_str = newest.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    if recent_ranges > 0:
+        prefix = (
+            "Recent candle gaps in"
+            if recent_ranges == total_ranges
+            else "Candle gaps in"
+        )
+        logger.warning(
+            f"{prefix} {instrument}:{granularity}: {range_label}{detail} "
+            f"covering {interval_label}, oldest {oldest_str} newest {newest_str}"
+        )
+    else:
+        logger.info(
+            f"Historical gap catch-up for {instrument}:{granularity}: "
+            f"{range_label}{detail} covering {interval_label}, "
+            f"oldest {oldest_str} newest {newest_str}"
+        )
+
+
 def detect_and_heal_gaps(
-    instrument: str, granularity: str, db=None
+    instrument: str, granularity: str, db=None, *, now: datetime | None = None
 ) -> tuple[int, bool]:
     """
     Scan candle data for gaps and heal them by fetching missing data.
@@ -875,15 +950,15 @@ def detect_and_heal_gaps(
             logger.debug(f"No healable gaps found for {instrument}:{granularity}")
             return 0, False
 
-        if large_gaps:
-            logger.info(
-                f"Found {len(large_gaps)} large gaps and {len(small_gaps)} small gaps "
-                f"in {instrument}:{granularity}"
-            )
-        elif small_gaps:
-            logger.warning(
-                f"Found {len(small_gaps)} gaps in {instrument}:{granularity}, healing..."
-            )
+        _log_gap_healing_summary(
+            instrument,
+            granularity,
+            small_ranges=small_gaps,
+            large_ranges=large_gaps,
+            small_interval_count=len(small_windows),
+            granularity_seconds=granularity_seconds,
+            now=now or datetime.now(UTC),
+        )
 
         total_healed = 0
         gaps_processed = 0
@@ -1309,7 +1384,7 @@ async def _poll_cycle(executor, now: datetime) -> tuple[int, int, int, int]:
             _fetch_and_store_recent_pooled,
             instrument,
             granularity,
-            30,  # Fetch last 30 candles to recover from missed polls
+            LIVE_POLL_CANDLE_COUNT,  # Fetch recent candles to recover from missed polls
         )
         for instrument, granularity in combos
     ]
