@@ -24,6 +24,9 @@ _ACCOUNT = re.compile(
     r"(?i)(?<!\d)(?:\d{3}-\d{3}-\d{6,}-\d{3}|\d{12,})(?!\d)"
     r"|\b(?:oanda[_. -])?account(?:[_. -]?(?:id|number|no))?['\"]?\s*[:=]\s*[^\s,;]+"
 )
+_USER_ID = re.compile(
+    r"""(?i)(\buser(?:[_. -]id)?\b(?:['"]?\s*[:=]\s*|\s+)['"]?)\d+\b"""
+)
 _TOKEN = re.compile(
     r"(?i)\b(?:eyJ[\w-]+\.[\w-]+\.[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+|"
     r"sk-[\w-]+|lin_(?:api|oauth)_[\w-]+|(?:a3t|akia|asia)[a-z0-9]{16}|"
@@ -67,4 +70,5 @@ def redact(text: str) -> str:
         return REDACTED
     for pattern in (_HEADER, _URL, _EMAIL, _ACCOUNT, _TOKEN):
         text = pattern.sub(REDACTED, text)
+    text = _USER_ID.sub(r"\g<1>" + REDACTED, text)
     return _CONTROL.sub(" ", text)[:MAX_LOG_TEXT]

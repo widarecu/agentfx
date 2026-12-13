@@ -24,6 +24,9 @@ from agentfx.services import log_redaction, platform_warnings
         ("verify 001-011-91234567-009", "001-011-91234567-009"),
         ("verify account_number=123456", "123456"),
         ("send to user+tag@example.test", "user+tag@example.test"),
+        ("Rate limit exceeded for user:1482 (minute limit)", "1482"),
+        ("permission denied for user 2948", "2948"),
+        ("portal action {'user_id': '3721'}", "3721"),
     ],
 )
 def test_log_scrubs_credential_shapes_and_personal_details(text, secret):
