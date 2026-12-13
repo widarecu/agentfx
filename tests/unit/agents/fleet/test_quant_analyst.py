@@ -840,6 +840,33 @@ class TestTechHealthPoolFlags:
         assert [a["category"] for a in report["anomalies"]] == ["oanda_pool"]
         assert "OANDA" in report["headline"]
 
+    def test_pool_flags_are_saved_when_log_analysis_does_not_fit_the_budget(
+        self, evidence_db, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("AGENT_MEMORY_ROOT", str(tmp_path))
+        monkeypatch.setattr(
+            qa, "_snapshot_logs", lambda **_: {"window_hours": 24, "record_count": 15}
+        )
+        monkeypatch.setattr(
+            qa, "_pool_health_anomalies", lambda *a, **k: [_pool_anomaly()]
+        )
+        monkeypatch.setattr(qa, "prepare_case_filer", Mock(return_value=(None, "")))
+        llm = Mock()
+        monkeypatch.setattr(qa, "_call_sonnet_tech", llm)
+        now = datetime(2026, 12, 10, tzinfo=UTC)
+
+        assert qa.scan_for_technical_anomalies(
+            db=evidence_db, now=now, can_spend=lambda _: False
+        )
+        llm.assert_not_called()
+        saved = (
+            evidence_db.query(qa.AgentDecision)
+            .filter_by(action="technical_health")
+            .one()
+        )
+        assert saved.outputs_json["report"]["anomalies"][0]["category"] == "oanda_pool"
+        assert "daily fleet budget" in saved.outputs_json["report"]["summary"]
+
 
 class TestMarkdownRender:
     def test_renders_sections_present_in_report(self):

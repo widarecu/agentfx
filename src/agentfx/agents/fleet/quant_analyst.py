@@ -1724,7 +1724,7 @@ def scan_for_technical_anomalies(
             _MIN_LOGS_FOR_TECH_HEALTH,
         )
         return False
-    if (
+    budget_denied = (
         can_spend is not None
         and snapshot["record_count"] >= _MIN_LOGS_FOR_TECH_HEALTH
         and not can_spend(
@@ -1735,7 +1735,8 @@ def scan_for_technical_anomalies(
                 system_chars=len(_TECH_SYSTEM_PROMPT),
             )
         )
-    ):
+    )
+    if budget_denied and not pool_anomalies:
         return False
 
     try:
@@ -1746,6 +1747,7 @@ def scan_for_technical_anomalies(
             pool_anomalies=pool_anomalies,
             now=now,
             can_spend=can_spend,
+            budget_denied=budget_denied,
         )
         return True
     except Exception:
@@ -2096,17 +2098,20 @@ def _write_tech_report(
     pool_anomalies: list[TechnicalAnomaly] | None = None,
     now: datetime | None = None,
     can_spend: Callable[[float], bool] | None = None,
+    budget_denied: bool = False,
 ) -> None:
     pool_anomalies = pool_anomalies or []
     readiness = load_case_readiness(db)
     model_used: str | None = None
     usd = 0.0
     input_tokens = output_tokens = cache_read = 0
-    if snapshot["record_count"] < _MIN_LOGS_FOR_TECH_HEALTH:
+    if budget_denied or snapshot["record_count"] < _MIN_LOGS_FOR_TECH_HEALTH:
         # Only pool flags warranted this report; skip the LLM spend.
         report = TechnicalHealthReport(
             headline="OANDA pool health needs attention",
-            summary=(
+            summary="Log analysis was skipped to stay within the daily fleet budget."
+            if budget_denied
+            else (
                 f"Log window quiet ({snapshot['record_count']} WARNING+ records "
                 "in last 24h, below the LLM threshold); deterministic OANDA "
                 "pool-health checks raised the flags below."
