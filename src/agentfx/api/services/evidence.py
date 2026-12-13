@@ -168,7 +168,7 @@ def _deployment_item(run: dict, result: dict) -> Deployment:
             )
     return Deployment(
         id=f"deploy_{run['id']}_{run['run_attempt']}",
-        started_at=_utc(datetime.fromisoformat(run["run_started_at"])),
+        started_at=deployment_history.run_start_time(run),
         commit=result["sha"],
         status=result["outcome"],
         reason=" ".join(reasons) or None,

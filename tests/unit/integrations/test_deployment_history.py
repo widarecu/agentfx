@@ -50,9 +50,27 @@ def test_only_completed_staging_run_artifacts_are_read_and_token_stays_on_api(
     monkeypatch,
 ):
     runs = [
-        {"id": 1, "status": "completed", "event": "workflow_dispatch"},
-        {"id": 2, "status": "completed", "event": "push"},
+        {
+            "id": 1,
+            "status": "completed",
+            "event": "workflow_dispatch",
+            "created_at": "2026-10-14T12:00:00Z",
+            "run_started_at": "2026-12-02T12:00:00Z",
+        },
+        {
+            "id": 2,
+            "status": "completed",
+            "event": "push",
+            "created_at": "2026-12-02T12:00:00Z",
+        },
         {"id": 3, "status": "in_progress", "event": "push"},
+        {
+            "id": 4,
+            "status": "completed",
+            "event": "push",
+            "created_at": "2026-12-03T12:00:00Z",
+            "run_started_at": "2026-12-05T12:00:00Z",
+        },
     ]
 
     def get(url, *, headers, params=None, stream, allow_redirects, timeout):
@@ -65,7 +83,7 @@ def test_only_completed_staging_run_artifacts_are_read_and_token_stays_on_api(
             assert params == {
                 "branch": "main",
                 "exclude_pull_requests": "true",
-                "created": "2026-12-01T00:00:00Z..2026-12-04T00:00:00Z",
+                "created": "<=2026-12-04T00:00:00Z",
                 "per_page": 5,
                 "page": 1,
             }

@@ -4,7 +4,7 @@ import io
 import json
 import re
 import zipfile
-from datetime import datetime
+from datetime import UTC, datetime
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -18,6 +18,11 @@ PAGE_SIZE = 5
 
 class DeploymentHistoryUnavailable(RuntimeError):
     """The upstream source could not return a trustworthy answer."""
+
+
+def run_start_time(run: dict) -> datetime:
+    started = datetime.fromisoformat(run.get("run_started_at") or run["created_at"])
+    return started.astimezone(UTC) if started.tzinfo else started.replace(tzinfo=UTC)
 
 
 def _timeout(deadline: float) -> tuple[float, float]:
@@ -99,7 +104,8 @@ def read_page(
                 deadline=deadline,
                 params={
                     "branch": "main",
-                    "created": f"{start:%Y-%m-%dT%H:%M:%SZ}..{end:%Y-%m-%dT%H:%M:%SZ}",
+                    # A rerun can start within the window even if created long before it.
+                    "created": f"<={end:%Y-%m-%dT%H:%M:%SZ}",
                     "per_page": PAGE_SIZE,
                     "page": page,
                     "exclude_pull_requests": "true",
@@ -114,6 +120,8 @@ def read_page(
                 "push",
                 "workflow_dispatch",
             ):
+                continue
+            if not start <= run_start_time(run) <= end:
                 continue
             run_id = run["id"]
             if type(run_id) is not int or run_id < 1:
@@ -151,6 +159,7 @@ def read_page(
     except (
         requests.RequestException,
         ValueError,
+        OverflowError,
         TypeError,
         KeyError,
         RuntimeError,

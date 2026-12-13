@@ -198,7 +198,12 @@ def test_deployments_shape_history_page_and_audit(client, evidence_db, monkeypat
         return (
             [
                 (
-                    {"id": 400 + offset, "run_started_at": at, "run_attempt": 2},
+                    {
+                        "id": 400 + offset,
+                        "run_started_at": at if failed else None,
+                        "created_at": at,
+                        "run_attempt": 2,
+                    },
                     {
                         "sha": "f" * 40,
                         "outcome": "failure" if failed else "success",
@@ -235,6 +240,7 @@ def test_deployments_shape_history_page_and_audit(client, evidence_db, monkeypat
         url, headers=headers, params={"limit": 1, "cursor": first["next_cursor"]}
     ).json()
     assert second["items"][0]["status"] == "success"
+    assert second["items"][0]["started_at"] == at.replace("+00:00", "Z")
     assert second["items"][0]["reason"] is None
     assert second["coverage"] == first["coverage"]
     assert second["next_cursor"] is None
