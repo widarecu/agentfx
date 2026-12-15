@@ -61,6 +61,7 @@ from agentfx.integrations import claim_store  # noqa: E402
 from agentfx.integrations import delivery_reconcile as dr  # noqa: E402
 from agentfx.integrations import deploy_sync as ds  # noqa: E402
 from agentfx.integrations import linear_delivery  # noqa: E402
+from agentfx.integrations.revalidation_output import fidelity_error_count  # noqa: E402
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -165,15 +166,24 @@ def _revalidation_id(value: str) -> str:
 
 def _stream_revalidation(response, key: str) -> int:
     complete = False
+    errors = 0
     for raw in response:
         line = raw.decode("utf-8")
         if key in line:
             raise ValueError
         complete = line.startswith("Dry run:") and line.endswith("\n")
+        if complete:
+            errors = fidelity_error_count(line)
         print(line, end="", flush=True)
     if not complete:
         print(
             "afx evidence: incomplete revalidation (missing Dry run: summary)",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if errors:
+        print(
+            f"afx evidence: revalidation reported {errors} strategy error(s)",
             file=sys.stderr,
         )
         return EXIT_ERROR

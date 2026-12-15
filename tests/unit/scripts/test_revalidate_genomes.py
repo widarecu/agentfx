@@ -1,9 +1,10 @@
 import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 
 import pytest
-from scripts import afx
+from scripts import afx, revalidate_genomes
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -59,6 +60,31 @@ def test_evidence_cli_requires_complete_summary(output, expected, capsys):
     captured = capsys.readouterr()
     assert captured.out == output.decode()
     assert ("incomplete" in captured.err) == (expected == afx.EXIT_ERROR)
+
+
+@pytest.mark.parametrize(("errors", "passes"), [(0, 2), (1, 1), (2, 0)])
+def test_fidelity_cli_prints_complete_report_and_fails_on_strategy_errors(
+    errors, passes, monkeypatch, capsys
+):
+    lines = [
+        *(json.dumps({"today_verdict": "error"}) for _ in range(errors)),
+        *(json.dumps({"today_verdict": "pass"}) for _ in range(passes)),
+        f"Dry run: {passes} pass, 0 fail, 0 not checked, {errors} errors. No validation results changed.",
+    ]
+    output = "\n".join(lines) + "\n"
+    assert afx._stream_revalidation(BytesIO(output.encode()), "test-key") == (
+        afx.EXIT_ERROR if errors else afx.EXIT_OK
+    )
+    remote = capsys.readouterr()
+    assert remote.out == output
+    assert ("strategy error(s)" in remote.err) == bool(errors)
+    assert "incomplete" not in remote.err
+
+    monkeypatch.setattr(revalidate_genomes, "SessionLocal", nullcontext)
+    monkeypatch.setattr(revalidate_genomes, "fidelity_lines", lambda *_: iter(lines))
+    monkeypatch.setattr("sys.argv", ["revalidate_genomes.py", "--fidelity"])
+    assert revalidate_genomes.main() == int(errors > 0)
+    assert capsys.readouterr().out == output
 
 
 def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):

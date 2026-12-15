@@ -4,6 +4,7 @@ import argparse
 
 from agentfx.api.core.database import SessionLocal
 from agentfx.api.services.revalidation import fidelity_lines, revalidate
+from agentfx.integrations.revalidation_output import fidelity_error_count
 
 
 def main() -> int:
@@ -24,9 +25,11 @@ def main() -> int:
     with SessionLocal() as db:
         if not args.fidelity:
             return revalidate(db, apply=args.apply, genome_ids=args.genome_ids)
+        errors = 0
         for line in fidelity_lines(db, args.genome_ids):
             print(line, flush=True)
-    return 0
+            errors += fidelity_error_count(line)
+    return int(errors > 0)
 
 
 if __name__ == "__main__":
