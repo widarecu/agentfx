@@ -24,7 +24,7 @@ from agentfx.api.services.evolution import (
 )
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.gates import GATE_B_THRESHOLDS, evaluate_gate_b
-from agentfx.core.position_sizing import configured_leverage
+from agentfx.core.position_sizing import MAX_LEVERAGE, configured_leverage
 from agentfx.core.validation import WalkForwardFold, oos_window
 from agentfx.services.backtest import (
     IncompleteCandleWindow,
@@ -169,7 +169,7 @@ def _today_inputs(run):
     inputs = {
         "instrument": run.instrument,
         "granularity": run.granularity,
-        "leverage": configured_leverage(config),
+        "leverage": MAX_LEVERAGE,
         "spread_pips": spread,
         "gate_b_overrides": (
             {"min_cagr": config["min_cagr_pct"]} if "min_cagr_pct" in config else None
@@ -656,11 +656,12 @@ def _fidelity_strategy(db, genome, run, old_folds, report):
         errors["original"] = str(exc)
 
     trials = _trial_count(db, run, folds)
+    configured = run.config_json.get("leverage")
     report["inputs"]["today"] = _describe_inputs(
         inputs=today_inputs,
         run=run,
         spread_source=spread_source,
-        leverage_source="EvolutionRun.config_json.leverage resolved by core.position_sizing.configured_leverage (same as evolution worker)",
+        leverage_source="core.position_sizing.MAX_LEVERAGE (existing revalidation rules)",
         execution={
             name: {"value": True, "source": "run_backtest_from_db"}
             for name, _, _ in _EXECUTION_CHANGES
@@ -668,6 +669,14 @@ def _fidelity_strategy(db, genome, run, old_folds, report):
         trials=trials,
         trial_source="ValidationAttempt rows sharing the original OOS window for this pair and granularity",
     )
+    report["inputs"]["today"]["configured_leverage"] = {
+        "value": configured,
+        "source": "EvolutionRun.config_json.leverage",
+    }
+    if configured is not None and configured != MAX_LEVERAGE:
+        report["inputs"]["today"]["leverage"]["note"] = (
+            "Configured leverage differs; today's rules replay at MAX_LEVERAGE."
+        )
     try:
         validator, require_successful_backtests = _validator(gaps.add)
         today = _validate_folds(
@@ -751,37 +760,53 @@ def fidelity_lines(db: Session, genome_ids: list[str] | None = None) -> Iterator
     counts: Counter[str] = Counter()
     found = set()
     for genome, run, trading in rows:
-        found.add(genome.id)
-        old_folds = list(genome.validation_folds)
-        imported = run.imported_from_run_id is not None
+        genome_id = genome.id
+        found.add(genome_id)
         report = {
-            "genome_id": genome.id,
+            "genome_id": genome_id,
             "group": "trading on paper" if trading else "queued",
-            "stored": {
-                "passed": genome.validator_passed,
-                "failures": None if imported else genome.validation_failures,
-                "dsr": genome.validation_dsr,
-                "robustness": genome.validation_robustness,
-                "holdout": genome.validation_holdout,
-                "source": "StrategyGenome validation columns; periods from ValidationFold",
-                "net_pnl_dollars": None,
-                "net_pnl_note": "Not stored in ValidationFold; excluded from agreement",
-            },
             "agreement": "not checked",
             "today_verdict": "not checked",
             "first_failing_change": None,
-            "periods": [_fold_comparison(old, None, None) for old in old_folds],
         }
         try:
-            _fidelity_strategy(db, genome, run, old_folds, report)
-        except ReplayUnavailable as exc:
-            report["reason"] = str(exc)
+            with db.begin_nested():
+                old_folds = list(genome.validation_folds)
+                imported = run.imported_from_run_id is not None
+                report["stored"] = {
+                    "passed": genome.validator_passed,
+                    "failures": None if imported else genome.validation_failures,
+                    "dsr": genome.validation_dsr,
+                    "robustness": genome.validation_robustness,
+                    "holdout": genome.validation_holdout,
+                    "source": "StrategyGenome validation columns; periods from ValidationFold",
+                    "net_pnl_dollars": None,
+                    "net_pnl_note": "Not stored in ValidationFold; excluded from agreement",
+                }
+                report["periods"] = [
+                    _fold_comparison(old, None, None) for old in old_folds
+                ]
+                try:
+                    _fidelity_strategy(db, genome, run, old_folds, report)
+                except ReplayUnavailable as exc:
+                    report["reason"] = str(exc)
+                line = json.dumps(report, default=_json_value, allow_nan=False)
+        except Exception as exc:
+            report = {
+                "genome_id": genome_id,
+                "group": report["group"],
+                "agreement": "not checked",
+                "today_verdict": "error",
+                "first_failing_change": None,
+                "reason": f"Unexpected fidelity replay error ({type(exc).__name__})",
+            }
+            line = json.dumps(report)
         counts[report["today_verdict"]] += 1
         yield (
-            f"{genome.id}: stored PASS; original-settings {report['agreement']}; "
+            f"{genome_id}: stored PASS; original-settings {report['agreement']}; "
             f"today {report['today_verdict']}"
         )
-        yield json.dumps(report, default=_json_value, allow_nan=False)
+        yield line
     for genome_id in sorted(set(genome_ids or ()) - found):
         counts["not checked"] += 1
         yield json.dumps(
@@ -794,7 +819,8 @@ def fidelity_lines(db: Session, genome_ids: list[str] | None = None) -> Iterator
         )
     yield (
         f"Dry run: {counts['pass']} pass, {counts['fail']} fail, "
-        f"{counts['not checked']} not checked. No validation results changed."
+        f"{counts['not checked']} not checked, {counts['error']} errors. "
+        "No validation results changed."
     )
 
 

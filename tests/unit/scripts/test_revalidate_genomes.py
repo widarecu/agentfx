@@ -22,6 +22,7 @@ from agentfx.api.services.evolution import (
 from agentfx.api.services.paper import list_approval_queue_for_user
 from agentfx.api.services.verified_gap import VerifiedGapService
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
+from agentfx.core.position_sizing import MAX_LEVERAGE
 from agentfx.services import backtest as bt_module
 
 OLD = datetime(2024, 1, 1, tzinfo=UTC)
@@ -104,7 +105,7 @@ def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):
             "agrees": None,
         }
     assert any(call.get("catastrophic_min_hold") is False for call in original_calls)
-    assert lines[-1].startswith("Dry run: 0 pass, 1 fail, 0 not checked.")
+    assert lines[-1].startswith("Dry run: 0 pass, 1 fail, 0 not checked, 0 errors.")
     assert writes == []
 
 
@@ -137,7 +138,7 @@ def test_fidelity_does_not_disclose_imported_failure_messages(setup):
     assert calls == []
 
 
-def test_fidelity_preserves_leverage_below_current_cap(setup, monkeypatch):
+def test_revalidation_uses_max_leverage_under_today_rules(setup, monkeypatch):
     db, _, _ = setup
     run = db.get(models.EvolutionRun, "evolution")
     run.config_json = {**run.config_json, "leverage": 12}
@@ -152,9 +153,61 @@ def test_fidelity_preserves_leverage_below_current_cap(setup, monkeypatch):
     report = json.loads(
         next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
     )
-    assert report["inputs"]["today"]["leverage"]["value"] == 12
+    assert report["inputs"]["today"]["leverage"]["value"] == MAX_LEVERAGE
+    assert (
+        "Configured leverage differs" in report["inputs"]["today"]["leverage"]["note"]
+    )
+    assert report["inputs"]["today"]["configured_leverage"]["value"] == 12
     assert report["inputs"]["original"]["leverage"]["value"] == 12
-    assert leverages and set(leverages) == {12}
+    assert set(leverages) == {12, MAX_LEVERAGE}
+
+    leverages.clear()
+    assert job.revalidate(db, apply=False, genome_ids=["pass"]) == 0
+    assert set(leverages) == {MAX_LEVERAGE}
+
+
+@pytest.mark.parametrize(
+    "failure", ["today gates", "trial count", "nonfinite evidence"]
+)
+def test_fidelity_continues_after_one_strategy_errors(setup, monkeypatch, failure):
+    db, writes, _ = setup
+    if failure == "nonfinite evidence":
+        db.get(models.StrategyGenome, "pass").validation_robustness = {
+            "score": float("nan")
+        }
+        db.commit()
+    elif failure == "trial count":
+        trial_count = job._trial_count
+        first_call = True
+
+        def broken_trial_count(*args):
+            nonlocal first_call
+            if first_call:
+                first_call = False
+                raise RuntimeError("trial count failed")
+            return trial_count(*args)
+
+        monkeypatch.setattr(job, "_trial_count", broken_trial_count)
+    else:
+        today_gates = job._today_gates
+
+        def broken_today_gates(db, genome, *args, **kwargs):
+            if genome.id == "pass":
+                raise RuntimeError("today's gates failed")
+            return today_gates(db, genome, *args, **kwargs)
+
+        monkeypatch.setattr(job, "_today_gates", broken_today_gates)
+    writes.clear()
+
+    lines = list(job.fidelity_lines(db, ["pass", "queued-fail"]))
+    failed, following = (json.loads(line) for line in lines if line.startswith("{"))
+    assert failed["genome_id"] == "pass"
+    assert failed["today_verdict"] == "error"
+    assert "Unexpected fidelity replay error" in failed["reason"]
+    assert following["genome_id"] == "queued-fail"
+    assert following["today_verdict"] == "fail"
+    assert lines[-1].startswith("Dry run: 0 pass, 1 fail, 0 not checked, 1 errors.")
+    assert writes == []
 
 
 @pytest.mark.parametrize("stored_gate", ["failures", "robustness", "holdout"])

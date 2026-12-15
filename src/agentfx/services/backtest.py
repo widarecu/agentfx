@@ -639,6 +639,8 @@ def _simulate_signals(
     catastrophic_min_hold: bool = True,
     wick_gap_fills: bool = True,
 ) -> tuple[PolicyResult, pd.Series, pd.Series, _MinimumHoldExecution | None]:
+    if not wick_gap_fills and not isinstance(strategy, CompiledDSLStrategy):
+        raise ValueError("wick_gap_fills=False applies only to DSL strategies")
     financing = _lookup_financing_rates(instrument)
     execution = None
     if (
@@ -667,7 +669,7 @@ def _simulate_signals(
     else:
         signals = (
             strategy.generate_signals(df, wick_gap_fills=wick_gap_fills)
-            if isinstance(strategy, CompiledDSLStrategy) and not wick_gap_fills
+            if not wick_gap_fills
             else strategy.generate_signals(df)
         )
         result = apply_policies(signals, df["close"], policy)
