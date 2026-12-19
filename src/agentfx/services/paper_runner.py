@@ -3136,9 +3136,7 @@ def _snapshot_balance_if_needed(*, db, run, client, balance=None) -> None:
         # the reconciler needs a starting point. Best-effort: any
         # OANDA error here means the reconciler stays inert until the
         # health tick sets it via a subsequent get_account_balance.
-        if run.last_transaction_id is None and not (
-            (getattr(run, "parameters", None) or {}).get("stranded_positions")
-        ):
+        if run.last_transaction_id is None:
             try:
                 run.last_transaction_id = _safe_txn_id(client.get_last_transaction_id())
                 db.commit()
