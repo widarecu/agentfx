@@ -8,7 +8,7 @@ from agentfx.adapters.oanda import OandaError
 from agentfx.api import models
 from agentfx.api.routers import paper, user_credentials
 from agentfx.notifications import email
-from agentfx.services.paper_runner import _reconcile_auth_recovery
+from agentfx.services.paper_runner import _execute_loop, _reconcile_auth_recovery
 
 NOW = datetime(2026, 12, 13, 15, tzinfo=UTC)
 
@@ -232,3 +232,70 @@ def test_recovery_keeps_marker_until_open_positions_match(monkeypatch, matched):
     assert _reconcile_auth_recovery(db, run, client) is matched
     reconcile.assert_called_once_with(db=db, run=run, client=client)
     assert ("stranded_positions" not in run.parameters) is matched
+
+
+@pytest.mark.parametrize("broker_error", [False, True])
+def test_recovery_halts_after_five_failed_reconciliations(monkeypatch, broker_error):
+    run = _run(models.RunStatus.RUNNING, None)
+    run.snapshot_balance = 10_000.0
+    run.last_transaction_id = "100"
+    marker = {"halt_reason": "OANDA_AUTH_LOST"}
+    run.parameters = {**run.parameters, "stranded_positions": marker}
+    db = MagicMock()
+    trade = models.Trade(broker_trade_id="123", quantity=400, side="sell")
+    db.query(models.Trade).filter().all.return_value = [trade]
+    client = MagicMock()
+    client.get_account_balance.return_value = {"balance": 10_000.0}
+    client.get_open_trades.return_value = []
+    if broker_error:
+        client.get_open_trades.side_effect = OandaError("503 Service unavailable")
+    reconcile = MagicMock()
+    reconcile.return_value.margin_closeout = False
+    monkeypatch.setattr(
+        "agentfx.services.paper_reconciler.reconcile_broker_transactions", reconcile
+    )
+    alert = MagicMock()
+    monkeypatch.setattr("agentfx.notifications.post_paper_run_alert", alert)
+    sleep = MagicMock()
+
+    _execute_loop(db=db, run=run, client=client, sleep_fn=sleep, max_iterations=6)
+
+    assert reconcile.call_count == client.get_open_trades.call_count == 5
+    assert [call.args for call in sleep.call_args_list] == [(5.0,)] * 4
+    assert run.status == models.RunStatus.ERROR
+    assert run.stop_reason == "RECONCILIATION_MISMATCH"
+    assert run.completed_at is not None
+    assert run.parameters["stranded_positions"] == marker
+    assert trade.exit_timestamp is None
+    client.close_all_positions.assert_not_called()
+    alert.assert_called_once_with(run=run, reason=run.stop_reason, db=db)
+
+
+def test_recovery_exits_immediately_after_margin_closeout(monkeypatch):
+    run = _run(models.RunStatus.RUNNING, None)
+    run.snapshot_balance = 10_000.0
+    run.last_transaction_id = "100"
+    run.parameters = {
+        **run.parameters,
+        "stranded_positions": {"halt_reason": "OANDA_AUTH_LOST"},
+    }
+    db = MagicMock()
+    client = MagicMock()
+    client.get_account_balance.return_value = {"balance": 10_000.0}
+    client.close_all_positions.return_value = {"long_units_closed": 400}
+    reconcile = MagicMock()
+    reconcile.return_value.margin_closeout = True
+    monkeypatch.setattr(
+        "agentfx.services.paper_reconciler.reconcile_broker_transactions", reconcile
+    )
+    alert = MagicMock()
+    monkeypatch.setattr("agentfx.notifications.post_paper_run_alert", alert)
+    sleep = MagicMock()
+
+    _execute_loop(db=db, run=run, client=client, sleep_fn=sleep, max_iterations=6)
+
+    reconcile.assert_called_once()
+    sleep.assert_not_called()
+    assert run.status == models.RunStatus.ERROR
+    assert run.stop_reason == "MARGIN_CLOSEOUT"
+    alert.assert_called_once_with(run=run, reason=run.stop_reason, db=db)

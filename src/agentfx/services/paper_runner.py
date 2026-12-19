@@ -129,6 +129,7 @@ _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS = 300.0
 _CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 5
 _OPEN_MARKET_AUTH_DEFER_MAX_SECONDS = 30.0
 _OPEN_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 3
+_AUTH_RECOVERY_RECONCILE_MAX_ATTEMPTS = 5
 
 
 # AFX-99: cadence of the heartbeat thread's `runs.last_heartbeat_at`
@@ -857,6 +858,7 @@ def _trading_loop(
     consecutive_balance_failures = 0
     consecutive_auth_failures = 0
     first_auth_failure_at: float | None = None
+    auth_recovery_reconcile_attempts = 0
     snapshot_initialized = False
 
     # AFX-99: liveness (`last_heartbeat_at`) comes from `_HeartbeatThread`,
@@ -1042,6 +1044,15 @@ def _trading_loop(
                 )
                 reconciled = False
             if not reconciled:
+                if run.status != RunStatus.RUNNING:
+                    return
+                auth_recovery_reconcile_attempts += 1
+                if (
+                    auth_recovery_reconcile_attempts
+                    >= _AUTH_RECOVERY_RECONCILE_MAX_ATTEMPTS
+                ):
+                    _mark_terminal(db, run, RunStatus.ERROR, "RECONCILIATION_MISMATCH")
+                    return
                 sleep_fn(5.0)
                 continue
 
