@@ -203,6 +203,27 @@ def test_runs_as_standalone_script_without_backend_env():
             "&component=agentfx.api.main&text=failed+%26+risky&limit=1",
         ),
         (["deployments", "--cursor", "a+/="], "/deployments?cursor=a%2B%2F%3D"),
+        (
+            [
+                "searches",
+                "--from",
+                "2026-12-10",
+                "--to",
+                "2026-12-12",
+                "--pair",
+                "EUR_USD",
+                "--status",
+                "completed",
+                "--limit",
+                "3",
+            ],
+            "/searches?status=completed&pair=EUR_USD&from=2026-12-10&to=2026-12-12&limit=3",
+        ),
+        (
+            ["candidates", "search 1", "--cursor", "a+/="],
+            "/searches/search%201/candidates?cursor=a%2B%2F%3D",
+        ),
+        (["search-summary", "--to", "2026-12-12"], "/search-summary?to=2026-12-12"),
     ],
 )
 def test_evidence_gets_the_matching_endpoint(monkeypatch, capsys, args, path):

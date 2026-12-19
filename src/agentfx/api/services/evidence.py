@@ -9,17 +9,23 @@ import re
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from heapq import nsmallest
 from math import isfinite
 from threading import BoundedSemaphore, Event, Lock
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import String, cast, func, select, text
+from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.engine import Engine
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy.orm import Session, load_only, selectinload
 
+from agentfx.agents.fleet.pm_threshold_whatif import (
+    _FAILURE_METRIC_PATTERNS,
+    GATE_B_MEASUREMENTS,
+)
 from agentfx.api.core.config import settings
 from agentfx.api.models import (
     AgentDecision,
@@ -35,8 +41,10 @@ from agentfx.api.models import (
     RunStatus,
     StrategyGenome,
     Trade,
+    ValidationAttempt,
     ValidationFold,
 )
+from agentfx.api.models.evolution import EvolutionRunStatus, GenomeOrigin
 from agentfx.api.services.revalidation import eligible_genome_ids, fidelity_lines
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.stop_attribution import BrokerStopKind, StopApplied, attribute_stop
@@ -66,6 +74,9 @@ Endpoint = Literal[
     "logs",
     "deployments",
     "revalidation",
+    "searches",
+    "candidates",
+    "search_summary",
 ]
 LogLevel = Literal["INFO", "WARNING", "ERROR", "CRITICAL"]
 
@@ -101,6 +112,115 @@ _EXIT_REASONS = (
 
 class EvidenceItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class SearchCounts(EvidenceItem):
+    candidates_generated: int = 0
+    candidates_backtested: int = 0
+    candidates_sent_to_validation: int = 0
+    validation_completed: int = 0
+    candidates_validated: int = 0
+
+
+class StrategySearch(EvidenceItem):
+    id: str
+    pair: str
+    timeframe: str
+    data_window_start: datetime | None
+    data_window_end: datetime | None
+    data_window_source: Literal["effective", "requested"] | None
+    population_size: int | None
+    max_generations: int | None
+    spread_pips: float | None
+    leverage: float | None
+    min_cagr_pct: float | None
+    started_at: datetime | None
+    completed_at: datetime | None
+    created_at: datetime
+    status: EvolutionRunStatus
+    stop_reason: str | None
+    counts: SearchCounts
+
+
+class CandidateBacktest(EvidenceItem):
+    fitness: float | None
+    sharpe: float | None
+    max_drawdown: float | None
+    hit_rate: float | None
+    n_trades: int | None
+    cagr: float | None
+    passes_gate_b: bool | None
+    compiler_rejected: bool
+
+
+class SearchCheck(EvidenceItem):
+    name: Literal[
+        "aggregate_oos_gate_b",
+        "oos_fold_floor",
+        "deflated_sharpe",
+        "parameter_robustness",
+        "sealed_holdout",
+        "legacy_validation_failure",
+    ]
+    metric: str
+    unit: Literal["ratio", "fraction", "trades", "variants"] | None
+    comparison: Literal[">=", ">", "<="] | None
+    threshold: float | None
+    value: float | None
+    passed: bool | None
+    margin: float | None
+    check_status: Literal["passed", "failed", "unavailable", "blocked", "error"]
+    fold_index: int | None = None
+    fold_number: int | None = None
+    parameter_index: int | None = None
+    direction: Literal["up", "down"] | None = None
+
+
+class SearchCandidate(EvidenceItem):
+    id: str
+    generation: int
+    strategy: StrategySpec | None
+    origin: GenomeOrigin
+    parent_ids: list[str]
+    backtest: CandidateBacktest
+    sent_to_validation: bool | None
+    validator_passed: bool | None
+    checks: list[SearchCheck]
+    drop_reason: str | None
+
+
+class SearchFailures(EvidenceItem):
+    discarded_before_backtest: int = 0
+    backtest_rejected: int = 0
+    not_sent_to_validation: int = 0
+    validation_incomplete: int = 0
+    validation_rejected: int = 0
+    validation_dispatch_unknown: int = 0
+
+
+class SearchCheckFailures(EvidenceItem):
+    name: str
+    failed: int = 0
+    unavailable: int = 0
+
+
+class CloseCandidate(EvidenceItem):
+    id: str
+    search_id: str
+    pair: str
+    timeframe: str
+    distance: float
+    checks: list[SearchCheck]
+
+
+class SearchSummary(EvidenceItem):
+    from_at: datetime
+    to_at: datetime
+    searches: int
+    counts: SearchCounts
+    stage_failures: SearchFailures
+    check_failures: list[SearchCheckFailures]
+    closest_candidates: list[CloseCandidate]
 
 
 T = TypeVar("T", bound=EvidenceItem)
@@ -447,6 +567,10 @@ def _paper_run(db: Session, run_id: str) -> Run | None:
 
 class InvalidEvidenceQuery(ValueError):
     """The filters do not describe a bounded approved question."""
+
+
+class SearchNotFound(LookupError):
+    """The requested native search does not exist."""
 
 
 def _encode_cursor(scope: str, when: datetime, row_id: str) -> str:
@@ -848,14 +972,22 @@ def _measurements(value: object, keys: tuple[str, ...]) -> dict[str, float]:
     }
 
 
-_GATE_B_FIELDS = (
-    "sharpe_min",
-    "max_drawdown",
-    "hit_rate_min",
-    "min_trades",
-    "min_cagr",
-)
+_GATE_B_FIELDS = tuple(GATE_B_MEASUREMENTS)
 _OOS_METRICS = ("sharpe", "max_drawdown", "hit_rate", "n_trades", "cagr")
+
+
+def _recorded_walk_forward(genome: StrategyGenome):
+    for item in _list(_mapping(genome.validation_walk_forward).get("checks")):
+        check = _mapping(item)
+        if (
+            check.get("name")
+            in (
+                "aggregate_oos_gate_b",
+                "oos_fold_floor",
+            )
+            and type(check.get("passed")) is bool
+        ):
+            yield check
 
 
 def _validation_record(
@@ -922,14 +1054,8 @@ def _validation_record(
             override=override,
         )
     checks = []
-    for item in _list(record.get("checks")):
-        check = _mapping(item)
-        name, result = check.get("name"), check.get("passed")
-        if (
-            name not in ("aggregate_oos_gate_b", "oos_fold_floor")
-            or type(result) is not bool
-        ):
-            continue
+    for check in _recorded_walk_forward(genome):
+        name, result = check["name"], check["passed"]
         index = check.get("fold_index")
         checks.append(
             ValidationCheck(
@@ -1007,6 +1133,271 @@ def _validation_record(
         checks=checks,
         override=override,
     )
+
+
+def _compare_search_metric(
+    name, metric, unit, comparison, threshold, value, status, **context
+) -> SearchCheck:
+    threshold, value = _number(threshold), _number(value)
+    margin = passed = None
+    if threshold is not None and value is not None:
+        difference = threshold - value if comparison == "<=" else value - threshold
+        margin = _number(difference)
+        passed = difference > 0 if comparison == ">" else difference >= 0
+    return SearchCheck(
+        name=name,
+        metric=metric,
+        unit=unit,
+        comparison=comparison,
+        threshold=threshold,
+        value=value,
+        passed=passed,
+        margin=margin,
+        check_status=status,
+        **context,
+    )
+
+
+def _drawdown(value: object) -> float | None:
+    number = _number(value)
+    return abs(number) if number is not None else None
+
+
+def _search_gate_checks(name, thresholds, metrics, status):
+    for key, (metric, _, direction, unit) in GATE_B_MEASUREMENTS.items():
+        value = metrics.get(metric)
+        yield _compare_search_metric(
+            name,
+            metric,
+            "fraction" if unit == "pct" else unit,
+            "<=" if direction == "max" else ">=",
+            thresholds.get(key),
+            _drawdown(value) if direction == "max" else value,
+            status,
+        )
+
+
+def _robustness_checks(robustness: dict):
+    name = "parameter_robustness"
+    status = robustness.get("status")
+    if status not in ("passed", "failed", "error"):
+        return
+    retention = _number(robustness.get("min_retention"))
+    baseline = _mapping(robustness.get("baseline"))
+    cap = robustness.get("max_drawdown_cap")
+    base_sharpe, base_cagr = (
+        _number(baseline.get("sharpe")),
+        _number(baseline.get("cagr")),
+    )
+    variants = 0
+    for index, entry in enumerate(_list(robustness.get("parameters"))):
+        for item in _list(_mapping(entry).get("variants")):
+            variant = _mapping(item)
+            verdict = variant.get("status")
+            if verdict not in ("passed", "failed", "error"):
+                continue
+            variants += 1
+            direction = variant.get("direction")
+            context = {
+                "parameter_index": index,
+                "direction": direction if direction in ("up", "down") else None,
+            }
+            metrics = _mapping(variant.get("metrics"))
+            yield _compare_search_metric(
+                name,
+                "cagr",
+                "fraction",
+                ">",
+                0,
+                metrics.get("cagr"),
+                verdict,
+                **context,
+            )
+            yield _compare_search_metric(
+                name,
+                "worst_fold_drawdown",
+                "fraction",
+                "<=",
+                cap,
+                _drawdown(metrics.get("worst_fold_drawdown")),
+                verdict,
+                **context,
+            )
+            for metric, unit, base in (
+                ("sharpe", "ratio", base_sharpe),
+                ("cagr", "fraction", base_cagr),
+            ):
+                threshold = (
+                    base * retention
+                    if base is not None and retention is not None
+                    else None
+                )
+                yield _compare_search_metric(
+                    name,
+                    metric,
+                    unit,
+                    ">=",
+                    threshold,
+                    metrics.get(metric),
+                    verdict,
+                    **context,
+                )
+    if not variants:
+        yield _compare_search_metric(
+            name,
+            "failed_variants",
+            "variants",
+            "<=",
+            0,
+            0 if status == "passed" else None,
+            status,
+        )
+
+
+_LEGACY_FOLD_FAILURE = re.compile(r"^OOS fold ([0-9]{1,9})/[0-9]{1,9}:\s*", re.I)
+_LEGACY_FOLD_CAGR = re.compile(r"^CAGR ([+-]?\d+(?:\.\d+)?)% is not profitable$", re.I)
+
+
+def _legacy_search_checks(
+    failures: object, structured_names: set[str]
+) -> Iterator[SearchCheck]:
+    for reason in _messages(failures):
+        reason = reason.strip()
+        if not reason:
+            continue
+        fold = _LEGACY_FOLD_FAILURE.match(reason)
+        name = "oos_fold_floor" if fold else "aggregate_oos_gate_b"
+        fold_number = int(fold[1]) if fold else None
+        if fold:
+            reason = reason[fold.end() :]
+            cagr = _LEGACY_FOLD_CAGR.match(reason)
+            if cagr:
+                yield _compare_search_metric(
+                    name,
+                    "cagr",
+                    "fraction",
+                    ">",
+                    0,
+                    float(cagr[1]) * 0.01,
+                    "failed",
+                    fold_number=fold_number,
+                ).model_copy(update={"passed": False})
+                continue
+        for key, pattern, scale in _FAILURE_METRIC_PATTERNS:
+            match = pattern.match(reason)
+            if match:
+                metric, _, direction, unit = GATE_B_MEASUREMENTS[key]
+                value = float(match[1]) * scale
+                yield _compare_search_metric(
+                    name,
+                    metric,
+                    "fraction" if unit == "pct" else unit,
+                    "<=" if direction == "max" else ">=",
+                    float(match[2]) * scale,
+                    abs(value) if direction == "max" else value,
+                    "failed",
+                    fold_number=fold_number,
+                ).model_copy(update={"passed": False})
+                break
+        else:
+            if not fold:
+                name = "legacy_validation_failure"
+                for prefix, check in (
+                    ("deflated sharpe", "deflated_sharpe"),
+                    ("parameter robustness", "parameter_robustness"),
+                    ("sealed holdout", "sealed_holdout"),
+                ):
+                    if reason.casefold().startswith(prefix):
+                        name = check
+                        break
+            if name not in structured_names:
+                yield SearchCheck(
+                    name=name,
+                    metric="unparsed",
+                    unit=None,
+                    comparison=None,
+                    threshold=None,
+                    value=None,
+                    passed=None,
+                    margin=None,
+                    check_status="failed",
+                    fold_number=fold_number,
+                )
+
+
+def _search_checks(genome: StrategyGenome) -> Iterator[SearchCheck]:
+    folds = {fold.fold_index: fold for fold in genome.validation_folds if fold.is_oos}
+    walk_forward = list(_recorded_walk_forward(genome))
+    for check in walk_forward:
+        name = check["name"]
+        status = "passed" if check["passed"] else "failed"
+        thresholds = _mapping(check.get("thresholds"))
+        metrics = _mapping(check.get("metrics"))
+        if name == "aggregate_oos_gate_b":
+            yield from _search_gate_checks(name, thresholds, metrics, status)
+            continue
+        index = check.get("fold_index")
+        index = index if type(index) is int else None
+        fold = folds.get(index) if index is not None else None
+        yield _compare_search_metric(
+            name,
+            "cagr",
+            "fraction",
+            ">",
+            thresholds.get("cagr_strictly_above"),
+            metrics.get("cagr", fold.cagr if fold else None),
+            status,
+            fold_index=index,
+        )
+        yield _compare_search_metric(
+            name,
+            "max_drawdown",
+            "fraction",
+            "<=",
+            thresholds.get("max_drawdown"),
+            _drawdown(metrics.get("max_drawdown", fold.max_drawdown if fold else None)),
+            status,
+            fold_index=index,
+        )
+
+    dsr = _mapping(genome.validation_dsr)
+    structured_names = set()
+    if type(dsr.get("passed")) is bool:
+        structured_names.add("deflated_sharpe")
+        probability = _number(dsr.get("probability"))
+        status = (
+            "unavailable"
+            if probability is None
+            else "passed"
+            if dsr["passed"]
+            else "failed"
+        )
+        yield _compare_search_metric(
+            "deflated_sharpe",
+            "probability",
+            "fraction",
+            ">=",
+            dsr.get("threshold"),
+            probability,
+            status,
+        )
+    robustness = _mapping(genome.validation_robustness)
+    if robustness.get("status") in ("passed", "failed", "error"):
+        structured_names.add("parameter_robustness")
+    yield from _robustness_checks(robustness)
+
+    holdout = _mapping(genome.validation_holdout)
+    status = holdout.get("status")
+    if status in ("passed", "failed", "blocked", "error", "unavailable"):
+        structured_names.add("sealed_holdout")
+        thresholds = _mapping(holdout.get("thresholds")) or {
+            "min_trades": holdout.get("min_trades")
+        }
+        yield from _search_gate_checks(
+            "sealed_holdout", thresholds, _mapping(holdout.get("metrics")), status
+        )
+    if not walk_forward:
+        yield from _legacy_search_checks(genome.validation_failures, structured_names)
 
 
 def _fold_evidence(fold: ValidationFold) -> FoldEvidence:
@@ -1182,9 +1573,349 @@ def _ids(item: EvidenceItem) -> list[str]:
         return [item.run_id]
     if isinstance(item, OrderEvidence):
         return [item.order_id]
+    if isinstance(item, SearchSummary):
+        return list(
+            dict.fromkeys(
+                id_
+                for candidate in item.closest_candidates
+                for id_ in (candidate.search_id, candidate.id)
+            )
+        )
     if isinstance(item, Identity):
         return []
     return [item.id]
+
+
+def _search_window(date_from, date_to):
+    if date_from is None and date_to is None:
+        date_to = datetime.now(UTC)
+    return _window(date_from, date_to)
+
+
+def _native_searches():
+    return select(EvolutionRun).where(EvolutionRun.imported_from_run_id.is_(None))
+
+
+def _search_date(data: dict, key: str) -> datetime | None:
+    value = data.get(key)
+    if isinstance(value, str):
+        try:
+            return _utc(datetime.fromisoformat(value))
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _int(value: object) -> int | None:
+    return value if type(value) is int else None
+
+
+def _search_item(run: EvolutionRun, counts: SearchCounts) -> StrategySearch:
+    config = _mapping(run.config_json)
+    start = _search_date(config, "effective_data_window_start")
+    end = _search_date(config, "effective_data_window_end")
+    source = "effective"
+    if start is None or end is None:
+        start = _search_date(config, "data_window_start")
+        end = _search_date(config, "data_window_end")
+        source = "requested"
+    spread = _number(config.get("effective_spread_pips"))
+    return StrategySearch(
+        id=run.id,
+        pair=run.instrument,
+        timeframe=run.granularity,
+        data_window_start=start,
+        data_window_end=end,
+        data_window_source=source if start or end else None,
+        population_size=_int(config.get("population_size")),
+        max_generations=_int(_mapping(run.stop_conditions_json).get("max_generations")),
+        spread_pips=spread
+        if spread is not None
+        else _number(config.get("spread_pips")),
+        leverage=_number(config.get("leverage")),
+        min_cagr_pct=_number(config.get("min_cagr_pct")),
+        started_at=_utc(run.started_at),
+        completed_at=_utc(run.completed_at),
+        created_at=_utc(run.created_at),
+        status=run.status,
+        stop_reason=run.stop_reason,
+        counts=counts,
+    )
+
+
+@dataclass
+class _SearchDecisions:
+    dispatch_recorded: bool = False
+    selected: set[str] | None = None
+    sent: set[str] = field(default_factory=set)
+    errors: set[str] = field(default_factory=set)
+    discarded: int = 0
+    original_verdicts: dict[str, bool | None] = field(default_factory=dict)
+
+
+def _search_decisions(db, search_ids):
+    decisions = {}
+    rows = db.execute(
+        select(DecisionLog.run_id, DecisionLog.action, DecisionLog.outputs_json)
+        .where(
+            DecisionLog.run_id.in_(search_ids),
+            or_(
+                (DecisionLog.agent_type == "validator")
+                & DecisionLog.action.in_(
+                    (
+                        "validation_selection",
+                        "validation_started",
+                        "validation_error",
+                        "validate",
+                    )
+                ),
+                (DecisionLog.agent_type == "ga")
+                & (DecisionLog.action == "discard_before_backtest"),
+                (DecisionLog.agent_type == "USER")
+                & (DecisionLog.action == "USER_VALIDATOR_OVERRIDE"),
+                (DecisionLog.agent_type == "orchestrator")
+                & (DecisionLog.action == "run_started"),
+            ),
+        )
+        .order_by(DecisionLog.created_at, DecisionLog.id)
+    )
+    for run_id, action, payload in rows:
+        data = _mapping(payload)
+        decision = decisions.setdefault(run_id, _SearchDecisions())
+        genome_id = data.get("genome_id")
+        if action == "discard_before_backtest":
+            decision.discarded += max(_int(data.get("count")) or 0, 0)
+        elif action == "run_started":
+            decision.dispatch_recorded |= bool(
+                _int(data.get("search_evidence_version"))
+            )
+        elif action == "validation_selection" and isinstance(
+            data.get("genome_ids"), list
+        ):
+            decision.dispatch_recorded = True
+            if decision.selected is None:
+                decision.selected = set()
+            decision.selected.update(_messages(data["genome_ids"]))
+            decision.errors.update(_messages(data.get("error_ids")))
+            decision.sent.update(_messages(data.get("attempted_ids")))
+            decision.sent.update(decision.errors)
+        elif isinstance(genome_id, str):
+            if action in ("validation_started", "validate"):
+                decision.sent.add(genome_id)
+            elif action == "validation_error":
+                decision.errors.add(genome_id)
+                decision.sent.add(genome_id)
+            elif action == "USER_VALIDATOR_OVERRIDE":
+                previous = data.get("previous_value")
+                decision.original_verdicts.setdefault(
+                    genome_id, previous if type(previous) is bool else None
+                )
+    return decisions
+
+
+def _backtest_reached():
+    return or_(
+        StrategyGenome.fitness.is_not(None),
+        cast(StrategyGenome.metrics_json, String).not_in(("null", "{}")),
+    )
+
+
+def _compiler_rejected():
+    return StrategyGenome.metrics_json["compiler_error"].as_string().is_not(None)
+
+
+def _validation_attempted():
+    return (
+        select(ValidationAttempt.id)
+        .where(ValidationAttempt.genome_id == StrategyGenome.id)
+        .exists()
+    )
+
+
+def _search_counts(db, search_ids, decisions):
+    runs = {}
+    rows = db.execute(
+        select(
+            Generation.run_id,
+            func.count().label("generated"),
+            func.count().filter(_backtest_reached()).label("backtested"),
+            func.count().filter(_compiler_rejected()).label("compiler_rejected"),
+        )
+        .join(StrategyGenome, StrategyGenome.generation_id == Generation.id)
+        .where(Generation.run_id.in_(search_ids))
+        .group_by(Generation.run_id)
+    )
+    for run_id, generated, backtested, rejected in rows:
+        runs[run_id] = (
+            SearchCounts(
+                candidates_generated=generated,
+                candidates_backtested=backtested,
+            ),
+            SearchFailures(backtest_rejected=rejected),
+        )
+    for run_id, decision in decisions.items():
+        counts, failures = runs.setdefault(run_id, (SearchCounts(), SearchFailures()))
+        counts.candidates_generated += decision.discarded
+        failures.discarded_before_backtest += decision.discarded
+    return runs
+
+
+def _validation_verdict(
+    row: StrategyGenome, decisions: _SearchDecisions
+) -> bool | None:
+    recorded = _mapping(row.validation_walk_forward).get("passed")
+    if type(recorded) is bool:
+        return recorded
+    if str(row.id) in decisions.original_verdicts:
+        return decisions.original_verdicts[str(row.id)]
+    current = row.validator_passed
+    return current if type(current) is bool else None
+
+
+def _search_validation_rows(search_ids, decisions):
+    sent_ids = {
+        genome_id for decision in decisions.values() for genome_id in decision.sent
+    }
+    # Per candidate, infer legacy dispatch only from actual recorded validation
+    # evidence, not training fitness or a human override alone.
+    return (
+        select(StrategyGenome, Generation.run_id, _validation_attempted())
+        .join(Generation, Generation.id == StrategyGenome.generation_id)
+        .where(
+            Generation.run_id.in_(search_ids),
+            or_(
+                StrategyGenome.validator_passed.is_not(None),
+                _validation_attempted(),
+                StrategyGenome.id.in_(sent_ids),
+            ),
+        )
+    )
+
+
+def _count_validation(row, attempted, decision, counts, failures):
+    verdict = _validation_verdict(row, decision)
+    sent = verdict is not None or attempted or row.id in decision.sent
+    if sent:
+        counts.candidates_sent_to_validation += 1
+    if verdict is not None:
+        counts.validation_completed += 1
+        if verdict:
+            counts.candidates_validated += 1
+        else:
+            failures.validation_rejected += 1
+    return verdict, sent
+
+
+def _candidate_backtest(row: StrategyGenome) -> CandidateBacktest:
+    metrics = _mapping(row.metrics_json)
+    passes = metrics.get("passes_gate_b")
+    return CandidateBacktest(
+        fitness=_number(row.fitness),
+        sharpe=_number(metrics.get("sharpe")),
+        max_drawdown=_number(metrics.get("max_drawdown")),
+        hit_rate=_number(metrics.get("hit_rate")),
+        n_trades=_int(metrics.get("n_trades")),
+        cagr=_number(metrics.get("cagr")),
+        passes_gate_b=passes if type(passes) is bool else None,
+        compiler_rejected=metrics.get("compiler_error") is not None,
+    )
+
+
+def _search_candidate(row, index, attempted, decisions, status) -> SearchCandidate:
+    try:
+        strategy = StrategySpec.from_stored_genome(row.dsl_json)
+        json.dumps(strategy.model_dump(), allow_nan=False)
+    except (ValidationError, ValueError, RecursionError):
+        strategy = None
+    backtest = _candidate_backtest(row)
+    verdict = _validation_verdict(row, decisions)
+    sent = (
+        True if verdict is not None or attempted or row.id in decisions.sent else None
+    )
+    drop_reason = None
+    if verdict is None:
+        if row.id in decisions.errors:
+            drop_reason = "validator_error"
+        elif sent:
+            drop_reason = (
+                "validation_in_progress"
+                if status == EvolutionRunStatus.RUNNING
+                else "no_validation_verdict"
+            )
+        elif decisions.selected is not None:
+            sent = False
+            drop_reason = (
+                "selected_not_dispatched"
+                if row.id in decisions.selected
+                else "compiler_rejected"
+                if backtest.compiler_rejected
+                else "not_selected_among_top_unique_training_strategies"
+            )
+        elif status in (EvolutionRunStatus.QUEUED, EvolutionRunStatus.RUNNING):
+            drop_reason = "search_not_finished"
+        elif decisions.dispatch_recorded:
+            sent = False
+            drop_reason = "search_ended_before_validation_selection"
+        else:
+            drop_reason = "validation_dispatch_not_recorded"
+    return SearchCandidate(
+        id=row.id,
+        generation=index,
+        strategy=strategy,
+        origin=row.origin,
+        parent_ids=[
+            id_
+            for id_ in _messages(row.parent_ids)
+            if re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", id_)
+        ],
+        backtest=backtest,
+        sent_to_validation=sent,
+        validator_passed=verdict,
+        checks=list(_search_checks(row)),
+        drop_reason=drop_reason,
+    )
+
+
+def _passing_distance(checks: list[SearchCheck]) -> float | None:
+    failed_checks = {check.name for check in checks if check.check_status == "failed"}
+    if not failed_checks or any(
+        check.check_status not in ("passed", "failed") or check.metric == "unparsed"
+        for check in checks
+    ):
+        return None
+    deficits: dict[tuple[str, str, str], float] = {}
+    measured = set()
+    for check in checks:
+        if (
+            check.check_status != "failed"
+            or check.passed is not False
+            or check.margin is None
+            or check.threshold is None
+            or check.comparison is None
+        ):
+            continue
+        scale = abs(check.threshold) or 1.0
+        deficit = _number(-check.margin / scale)
+        if deficit is None:
+            return None
+        key = (check.name, check.metric, check.comparison)
+        deficits[key] = max(deficits.get(key, 0.0), deficit)
+        measured.add(check.name)
+    return _number(sum(deficits.values())) if measured == failed_checks else None
+
+
+def _requested_dates(date_from, date_to):
+    return {
+        "from": date_from.isoformat() if date_from is not None else None,
+        "to": date_to.isoformat() if date_to is not None else None,
+    }
+
+
+def _add_counts(model, values):
+    counts = Counter()
+    for value in values:
+        counts.update(value.model_dump())
+    return model(**counts)
 
 
 class EvidenceQueries:
@@ -1295,6 +2026,7 @@ class EvidenceQueries:
         cursor: str | None = None,
         paged: bool = False,
         database: bool = True,
+        missing_is_error: bool = False,
     ) -> EvidenceAnswer[T]:
         filters = filters or {}
         scope = json.dumps([endpoint, run_id, filters], sort_keys=True)
@@ -1335,6 +2067,8 @@ class EvidenceQueries:
             evidence_ids=ids,
             result="not_found" if result is None else "ok",
         )
+        if result is None and missing_is_error:
+            raise SearchNotFound
         return EvidenceAnswer[shape](
             agent=self._agent,
             as_of=as_of,
@@ -1599,6 +2333,250 @@ class EvidenceQueries:
             return ([_run_detail(db, *row)], None) if row is not None else None
 
         return self._answer(RunDetail, "run", query, run_id=run_id)
+
+    def searches(
+        self,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+        pair: str | None = None,
+        status: EvolutionRunStatus | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> EvidenceAnswer[StrategySearch]:
+        def query(db, **page):
+            start, end = _search_window(date_from, date_to)
+            stmt = _within(_native_searches(), EvolutionRun.created_at, start, end)
+            if pair is not None:
+                if not re.fullmatch(r"[A-Za-z]{3}_?[A-Za-z]{3}", pair):
+                    raise InvalidEvidenceQuery("Invalid currency pair.")
+                normalize = func.replace(func.upper(EvolutionRun.instrument), "_", "")
+                stmt = stmt.where(normalize == pair.upper().replace("_", ""))
+            if status is not None:
+                if status not in tuple(EvolutionRunStatus):
+                    raise InvalidEvidenceQuery("Unknown search status.")
+                stmt = stmt.where(EvolutionRun.status == status)
+            rows, next_cursor = _page(
+                db, stmt, EvolutionRun.created_at, EvolutionRun.id, **page
+            )
+            search_ids = [row.id for (row,) in rows]
+            if not search_ids:
+                return [], next_cursor
+            decisions = _search_decisions(db, search_ids)
+            counts = _search_counts(db, search_ids, decisions)
+            validations = _search_validation_rows(search_ids, decisions).options(
+                load_only(
+                    StrategyGenome.validator_passed,
+                    StrategyGenome.validation_walk_forward,
+                )
+            )
+            for genome, search_id, attempted in db.execute(validations):
+                run_counts, failures = counts[search_id]
+                _count_validation(
+                    genome,
+                    attempted,
+                    decisions.get(search_id, _SearchDecisions()),
+                    run_counts,
+                    failures,
+                )
+            return [
+                _search_item(
+                    row, counts[row.id][0] if row.id in counts else SearchCounts()
+                )
+                for (row,) in rows
+            ], next_cursor
+
+        return self._answer(
+            StrategySearch,
+            "searches",
+            query,
+            filters=_requested_dates(date_from, date_to)
+            | {"pair": pair, "status": status},
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+        )
+
+    def candidates(
+        self, search_id: str, *, limit: int = 50, cursor: str | None = None
+    ) -> EvidenceAnswer[SearchCandidate]:
+        def query(db, **page):
+            status = db.scalar(
+                _native_searches()
+                .with_only_columns(EvolutionRun.status)
+                .where(EvolutionRun.id == search_id)
+            )
+            if status is None:
+                return None
+            stmt = (
+                select(StrategyGenome, Generation.index, _validation_attempted())
+                .join(Generation, Generation.id == StrategyGenome.generation_id)
+                .where(Generation.run_id == search_id, _backtest_reached())
+                .options(selectinload(StrategyGenome.validation_folds))
+            )
+            rows, next_cursor = _page(
+                db, stmt, StrategyGenome.created_at, StrategyGenome.id, **page
+            )
+            decisions = _search_decisions(db, [search_id]).get(
+                search_id, _SearchDecisions()
+            )
+            return [
+                _search_candidate(row, index, attempted, decisions, status)
+                for row, index, attempted in rows
+            ], next_cursor
+
+        return self._answer(
+            SearchCandidate,
+            "candidates",
+            query,
+            run_id=search_id,
+            limit=limit,
+            cursor=cursor,
+            paged=True,
+            missing_is_error=True,
+        )
+
+    def search_summary(
+        self,
+        *,
+        date_from: datetime | None = None,
+        date_to: datetime | None = None,
+    ) -> EvidenceAnswer[SearchSummary]:
+        def query(db):
+            start, end = _search_window(date_from, date_to)
+            scope = _within(_native_searches(), EvolutionRun.created_at, start, end)
+            search_ids = scope.with_only_columns(EvolutionRun.id)
+            searches = {
+                row.id: row
+                for row in db.execute(
+                    scope.with_only_columns(
+                        EvolutionRun.id,
+                        EvolutionRun.status,
+                        EvolutionRun.instrument,
+                        EvolutionRun.granularity,
+                    )
+                )
+            }
+            decisions = _search_decisions(db, search_ids)
+            totals = _search_counts(db, search_ids, decisions)
+            check_counts: dict[str, SearchCheckFailures] = {}
+            sent_after_backtest: Counter[str] = Counter()
+            validations = (
+                _search_validation_rows(search_ids, decisions)
+                .add_columns(_backtest_reached(), _compiler_rejected())
+                .options(
+                    load_only(
+                        StrategyGenome.validator_passed,
+                        StrategyGenome.validation_walk_forward,
+                        StrategyGenome.validation_dsr,
+                        StrategyGenome.validation_robustness,
+                        StrategyGenome.validation_holdout,
+                    ),
+                    selectinload(StrategyGenome.validation_folds),
+                )
+                .execution_options(yield_per=200)
+            )
+
+            def ranked():
+                empty_decision = _SearchDecisions()
+                for (
+                    genome,
+                    search_id,
+                    attempted,
+                    backtested,
+                    compiler_rejected,
+                ) in db.execute(validations):
+                    decision = decisions.get(search_id, empty_decision)
+                    counts, failures = totals[search_id]
+                    verdict, sent = _count_validation(
+                        genome, attempted, decision, counts, failures
+                    )
+                    if sent and backtested and not compiler_rejected:
+                        sent_after_backtest[search_id] += 1
+                    search = searches[search_id]
+                    if (
+                        sent
+                        and verdict is None
+                        and (
+                            genome.id in decision.errors
+                            or search.status
+                            not in (
+                                EvolutionRunStatus.QUEUED,
+                                EvolutionRunStatus.RUNNING,
+                            )
+                        )
+                    ):
+                        failures.validation_incomplete += 1
+
+                    checks = list(_search_checks(genome))
+                    failed, unavailable = set(), set()
+                    for check in checks:
+                        if check.check_status == "failed":
+                            failed.add(check.name)
+                        elif check.check_status in ("blocked", "unavailable", "error"):
+                            unavailable.add(check.name)
+                    if verdict is False and not failed and not unavailable:
+                        failed.add("not_recorded")
+                    for name in failed:
+                        check_counts.setdefault(
+                            name, SearchCheckFailures(name=name)
+                        ).failed += 1
+                    for name in unavailable - failed:
+                        check_counts.setdefault(
+                            name, SearchCheckFailures(name=name)
+                        ).unavailable += 1
+                    distance = _passing_distance(checks) if verdict is False else None
+                    if distance is not None:
+                        yield CloseCandidate(
+                            id=genome.id,
+                            search_id=search_id,
+                            pair=search.instrument,
+                            timeframe=search.granularity,
+                            distance=distance,
+                            checks=checks,
+                        )
+
+            closest = nsmallest(10, ranked(), key=lambda item: (item.distance, item.id))
+            for search_id, (counts, failures) in totals.items():
+                if searches[search_id].status in (
+                    EvolutionRunStatus.QUEUED,
+                    EvolutionRunStatus.RUNNING,
+                ):
+                    continue
+                missing = (
+                    counts.candidates_backtested
+                    - failures.backtest_rejected
+                    - sent_after_backtest[search_id]
+                )
+                if search_id in decisions and decisions[search_id].dispatch_recorded:
+                    failures.not_sent_to_validation = missing
+                else:
+                    failures.validation_dispatch_unknown = missing
+            items = [
+                SearchSummary(
+                    from_at=start,
+                    to_at=end,
+                    searches=len(searches),
+                    counts=_add_counts(
+                        SearchCounts, (counts for counts, _ in totals.values())
+                    ),
+                    stage_failures=_add_counts(
+                        SearchFailures, (failures for _, failures in totals.values())
+                    ),
+                    check_failures=[
+                        check_counts[name] for name in sorted(check_counts)
+                    ],
+                    closest_candidates=closest,
+                )
+            ]
+            return items, None
+
+        return self._answer(
+            SearchSummary,
+            "search_summary",
+            query,
+            filters=_requested_dates(date_from, date_to),
+        )
 
     def trades(
         self,
