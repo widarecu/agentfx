@@ -769,6 +769,12 @@ class TestLLMInjection:
         # Gen 3 and gen 6 should trigger; gen 0 doesn't (the modulus
         # check excludes index 0).
         assert injector.inject.call_count == 2
+        [discard] = [
+            d for d in persister.decisions if d.action == "discard_before_backtest"
+        ]
+        assert discard.outputs_json == {
+            "count": 2 * len(injector.inject.return_value.proposals)
+        }
 
     def test_injection_replaces_bottom_genomes(self) -> None:
         # Population of 10, inject 5 proposals → 5 lowest-fitness genomes
@@ -813,16 +819,14 @@ class TestLLMInjection:
         # LLM-origin genomes carry reasoning + call_id
         assert all(g.llm_reasoning for g in llm_origin_gens)
         assert all(g.llm_call_id == "llm_call_abc" for g in llm_origin_gens)
-        assert [
-            d.outputs_json
-            for d in persister.decisions
-            if d.action == "discard_before_backtest"
-        ] == [
-            {
-                "generation_index": 3,
-                "count": len(injector.inject.return_value.proposals),
-            }
+        [discard] = [
+            d for d in persister.decisions if d.action == "discard_before_backtest"
         ]
+        assert discard.outputs_json == {
+            "count": len(injector.inject.return_value.proposals)
+        }
+        actions = [d.action for d in persister.decisions]
+        assert actions.index("validate") < actions.index("discard_before_backtest")
 
     def test_injection_skipped_does_not_replace(self) -> None:
         injector = _build_mock_llm_injector(skipped_reason="budget_exhausted")
@@ -913,16 +917,16 @@ class TestValidation:
         assert batch == [record["genome_id"]]
         assert record["validation_dsr"]["trial_count"] == 101
         [selection] = [
-            d.outputs_json["genome_ids"]
+            d.outputs_json
             for d in persister.decisions
             if d.action == "validation_selection"
         ]
-        assert len(selection) == 2
-        assert [
-            d.outputs_json["genome_id"]
-            for d in persister.decisions
-            if d.action == "validation_started"
-        ] == batch
+        assert len(selection["genome_ids"]) == 2
+        assert selection["attempted_ids"] == batch
+        assert selection["error_ids"] == []
+        actions = [d.action for d in persister.decisions]
+        assert actions.index("validate") < actions.index("validation_selection")
+        assert "validation_started" not in actions
 
     def test_failed_validation_dispatch_is_recorded_without_a_verdict(self):
         validator = _make_validator_returning()
@@ -931,19 +935,16 @@ class TestValidation:
         assert orchestrator.run_loop().validated_count == 0
         assert persister.validations == []
         [selected] = [
-            d.outputs_json["genome_ids"]
+            d.outputs_json
             for d in persister.decisions
             if d.action == "validation_selection"
         ]
-        assert len(selected) == 1
-        assert [
-            (d.action, d.outputs_json["genome_id"])
-            for d in persister.decisions
-            if d.action in ("validation_started", "validation_error")
-        ] == [
-            (action, selected[0])
-            for action in ("validation_started", "validation_error")
-        ]
+        assert len(selected["genome_ids"]) == 1
+        assert selected["attempted_ids"] == selected["genome_ids"]
+        assert selected["error_ids"] == selected["genome_ids"]
+        assert not {"validation_started", "validation_error"}.intersection(
+            d.action for d in persister.decisions
+        )
 
     def test_validator_called_on_run_completion(self) -> None:
         validator = _make_validator_returning(validator_passed=True)

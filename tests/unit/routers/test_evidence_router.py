@@ -87,8 +87,8 @@ def test_all_evidence_routes_are_get_only():
     }
 
 
-@pytest.fixture
-def search_evidence(evidence_db):
+@pytest.fixture(params=["legacy_decisions", "batched_decisions"])
+def search_evidence(evidence_db, request):
     strategy = MA_CROSSOVER_SEED.model_dump(mode="json")
     strategy["entry"]["hidden"] = "PRIVATE_STRATEGY"
     metrics = {
@@ -265,14 +265,15 @@ def search_evidence(evidence_db):
                 run_id="search",
                 agent_type="validator",
                 action="validation_selection",
-                outputs_json={"genome_ids": ["near", "holdout", "crashed"]},
-            ),
-            DecisionLog(
-                id="crash",
-                run_id="search",
-                agent_type="validator",
-                action="validation_error",
-                outputs_json={"genome_id": "crashed"},
+                outputs_json={"genome_ids": ["near", "holdout", "crashed"]}
+                | (
+                    {
+                        "attempted_ids": ["near", "holdout", "crashed"],
+                        "error_ids": ["crashed"],
+                    }
+                    if request.param == "batched_decisions"
+                    else {}
+                ),
             ),
             DecisionLog(
                 id="before-backtest",
@@ -283,6 +284,16 @@ def search_evidence(evidence_db):
             ),
         ]
     )
+    if request.param == "legacy_decisions":
+        evidence_db.add(
+            DecisionLog(
+                id="crash",
+                run_id="search",
+                agent_type="validator",
+                action="validation_error",
+                outputs_json={"genome_id": "crashed"},
+            )
+        )
     evidence_db.commit()
 
 

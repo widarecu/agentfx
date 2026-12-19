@@ -1696,6 +1696,9 @@ def _search_decisions(db, search_ids):
             if decision.selected is None:
                 decision.selected = set()
             decision.selected.update(_messages(data["genome_ids"]))
+            decision.errors.update(_messages(data.get("error_ids")))
+            decision.sent.update(_messages(data.get("attempted_ids")))
+            decision.sent.update(decision.errors)
         elif isinstance(genome_id, str):
             if action in ("validation_started", "validate"):
                 decision.sent.add(genome_id)
@@ -1769,12 +1772,10 @@ def _validation_verdict(
     return current if type(current) is bool else None
 
 
-def _search_validation_rows(search_ids):
-    sent_ids = select(DecisionLog.outputs_json["genome_id"].as_string()).where(
-        DecisionLog.run_id.in_(search_ids),
-        DecisionLog.agent_type == "validator",
-        DecisionLog.action.in_(("validation_started", "validation_error", "validate")),
-    )
+def _search_validation_rows(search_ids, decisions):
+    sent_ids = {
+        genome_id for decision in decisions.values() for genome_id in decision.sent
+    }
     # Per candidate, infer legacy dispatch only from actual recorded validation
     # evidence, not training fitness or a human override alone.
     return (
@@ -2363,7 +2364,7 @@ class EvidenceQueries:
                 return [], next_cursor
             decisions = _search_decisions(db, search_ids)
             counts = _search_counts(db, search_ids, decisions)
-            validations = _search_validation_rows(search_ids).options(
+            validations = _search_validation_rows(search_ids, decisions).options(
                 load_only(
                     StrategyGenome.validator_passed,
                     StrategyGenome.validation_walk_forward,
@@ -2461,7 +2462,7 @@ class EvidenceQueries:
             check_counts: dict[str, SearchCheckFailures] = {}
             sent_after_backtest: Counter[str] = Counter()
             validations = (
-                _search_validation_rows(search_ids)
+                _search_validation_rows(search_ids, decisions)
                 .add_columns(_backtest_reached(), _compiler_rejected())
                 .options(
                     load_only(

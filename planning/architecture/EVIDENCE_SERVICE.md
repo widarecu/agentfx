@@ -121,8 +121,11 @@ python3 scripts/afx.py evidence search-summary --from 2026-12-14 --to 2026-12-20
   thresholds, not a forecast of passing checks that did not run.
 - Older runs did not record candidates displaced before evaluation or
   dispatches that never produced evidence. New runs record these events
-  as search decisions. Results lost before a generation's normal save
-  boundary are not recovered or reconstructed.
+  once per discard summary and validation batch, after any validator
+  verdicts. The batch records which candidates were selected, attempted,
+  or hit a validator error; in-progress attempts may not yet appear.
+  Results lost before a generation's normal save boundary are not
+  recovered or reconstructed.
 
 ### Staging diagnostics
 
