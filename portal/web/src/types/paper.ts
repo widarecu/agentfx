@@ -87,6 +87,17 @@ export interface PaperRunPublic {
   pnl: number | null;
   risk_config: RiskConfig | null;
   stop_reason: string | null;
+  credentials_rejected?: boolean;
+  credentials_rejected_at?: string | null;
+  credentials_rejected_reason?: string | null;
+  credentials_reconciling?: boolean;
+  stranded_positions?: {
+    trade_id: string;
+    side: string;
+    units: number;
+    entry_price: number;
+    entry_timestamp: string | null;
+  }[] | null;
   kill_requested_at: string | null;
   approved_at: string | null;
   approved_by_user_id: number | null;

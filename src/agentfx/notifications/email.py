@@ -31,6 +31,7 @@ import smtplib
 import time
 from datetime import UTC, datetime
 from email.message import EmailMessage
+from html import escape
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -441,8 +442,145 @@ def post_paper_run_alert(
         )
 
 
+def post_oanda_credentials_rejected_alert(*, db, credentials, reason: str) -> None:
+    """Send one consolidated alert for the active credential incident."""
+    try:
+        from sqlalchemy import and_, or_
+
+        from agentfx.api.core.config import settings
+        from agentfx.api.models import Run, RunEnvironment, RunStatus, Trade
+
+        if not (
+            settings.NOTIFICATIONS_ENABLED and settings.SMTP_HOST and settings.EMAIL_TO
+        ):
+            _log_once(
+                "email.oanda_auth_not_configured",
+                "notifications: OANDA credential alerts are disabled or email is not configured",
+            )
+            return
+        incident = credentials.auth_rejected_at
+        if incident is None or credentials.auth_rejected_notified_at is not None:
+            return
+
+        # Each paper run has its own process. Only one can send for this row.
+        with db.begin_nested():
+            db.refresh(credentials, with_for_update=True)
+            if (
+                credentials.auth_rejected_at != incident
+                or credentials.auth_rejected_notified_at is not None
+            ):
+                return
+            runs = (
+                db.query(Run)
+                .filter(
+                    Run.user_id == credentials.user_id,
+                    Run.environment == RunEnvironment.PAPER,
+                    or_(
+                        Run.status.in_((RunStatus.RUNNING, RunStatus.APPROVED)),
+                        and_(
+                            Run.status == RunStatus.ERROR,
+                            Run.stop_reason == "OANDA_AUTH_LOST",
+                        ),
+                    ),
+                )
+                .order_by(Run.id)
+                .all()
+            )
+            positions = (
+                db.query(Trade)
+                .filter(
+                    Trade.run_id.in_([run.id for run in runs]),
+                    Trade.exit_timestamp.is_(None),
+                )
+                .order_by(Trade.run_id, Trade.id)
+                .all()
+                if runs
+                else []
+            )
+            base = _infer_portal_base_url()
+            settings_url = portal_url("/settings", portal_base_url=base)
+            run_pairs = {run.id: run.pair for run in runs}
+            run_lines = [
+                (
+                    f"{run.id} — {run.pair} ({(run.parameters or {}).get('granularity', 'unknown timeframe')})",
+                    paper_run_url(run.id, portal_base_url=base),
+                )
+                for run in runs
+            ]
+            position_lines = [
+                f"{run_pairs[t.run_id]} {t.side} {t.quantity:g} units @ "
+                f"{t.entry_price:g} — run {t.run_id}"
+                for t in positions
+            ]
+            code = reason.split(maxsplit=1)[0] if reason.strip() else ""
+            rejection = "OANDA rejected the stored API token"
+            if code in {"401", "403"}:
+                rejection += f" (HTTP {code})"
+            action = "Update and verify a new OANDA API token in Settings"
+            position_heading = "Positions believed open at OANDA and unmanaged"
+            msg = EmailMessage()
+            env_tag = _ENV_TAG.get((settings.ENVIRONMENT or "").lower())
+            msg["Subject"] = (
+                f"[AgentFX{' ' + env_tag if env_tag else ''}] OANDA API token rejected"
+            )
+            msg["From"] = settings.EMAIL_FROM or settings.SMTP_USER
+            msg["To"] = settings.EMAIL_TO
+            msg.set_content(
+                "\n".join(
+                    [
+                        f"{rejection}.",
+                        "",
+                        "Affected paper runs:",
+                        *([f"- {line}: {url}" for line, url in run_lines] or ["None"]),
+                        "",
+                        f"{position_heading}:",
+                        *([f"- {line}" for line in position_lines] or ["None"]),
+                        "",
+                        f"{action}: {settings_url}",
+                    ]
+                )
+            )
+            run_html = "".join(
+                f'<li><a href="{escape(url)}">{escape(line)}</a></li>'
+                for line, url in run_lines
+            )
+            position_html = "".join(
+                f"<li>{escape(line)}</li>" for line in position_lines
+            )
+            msg.add_alternative(
+                f"<p>{escape(rejection)}.</p><h2>Affected paper runs</h2>"
+                f"<ul>{run_html or '<li>None</li>'}</ul>"
+                f"<h2>{escape(position_heading)}</h2>"
+                f"<ul>{position_html or '<li>None</li>'}</ul>"
+                f'<p><a href="{escape(settings_url)}">{escape(action)}</a></p>',
+                subtype="html",
+            )
+            ok, detail = _send_with_one_retry(
+                smtp_host=settings.SMTP_HOST,
+                smtp_port=settings.SMTP_PORT,
+                smtp_user=settings.SMTP_USER,
+                smtp_password=settings.SMTP_PASSWORD,
+                email_from=settings.EMAIL_FROM or settings.SMTP_USER,
+                email_to=settings.EMAIL_TO,
+                msg=msg,
+            )
+            if ok:
+                credentials.auth_rejected_notified_at = datetime.now(UTC)
+                logger.info("notifications: sent OANDA credential rejection alert")
+            else:
+                logger.warning(
+                    "notifications: OANDA credential alert failed: %s", detail
+                )
+        db.commit()
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "notifications: could not post OANDA credential rejection alert"
+        )
+
+
 __all__ = [
     "approval_row_url",
+    "post_oanda_credentials_rejected_alert",
     "post_paper_run_alert",
     "send_agent_message",
     "render_pm_brief_html",

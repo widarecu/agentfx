@@ -604,6 +604,7 @@ def resume_paper_run(
     run: models.Run,
     *,
     current_user: models.User,
+    commit: bool = True,
 ) -> models.Run:
     """Reverse a halted or crashed run so the runner picks it up again.
 
@@ -626,6 +627,18 @@ def resume_paper_run(
     Refuses (raises ValueError) if the run isn't in a resumable
     status — the router translates that into 409.
     """
+    rejected_at = (
+        db.query(models.UserOandaCredentials.auth_rejected_at)
+        .filter(models.UserOandaCredentials.user_id == run.user_id)
+        .with_for_update()
+        .scalar()
+    )
+    if rejected_at is not None:
+        raise ValueError(
+            "OANDA API token is rejected. Update and verify a new token in "
+            "Settings → OANDA Credentials before resuming."
+        )
+    db.refresh(run, with_for_update=True)
     if run.status not in _RESUMABLE_STATUSES:
         raise ValueError(
             f"Run is {run.status.value if hasattr(run.status, 'value') else run.status}; "
@@ -633,6 +646,7 @@ def resume_paper_run(
         )
 
     was_error = run.status == models.RunStatus.ERROR
+    auth_recovery = run.stop_reason == "OANDA_AUTH_LOST"
     run.status = models.RunStatus.APPROVED
     run.kill_requested_at = None
     run.stop_reason = None
@@ -650,11 +664,17 @@ def resume_paper_run(
     # instability) would be silently swallowed. Clearing on resume
     # makes each halt-lifecycle its own notification budget: one
     # ping per reason per halt, with resume opening a fresh window.
-    if run.parameters:
+    if run.parameters or auth_recovery:
         from sqlalchemy.orm.attributes import flag_modified
 
-        params = dict(run.parameters)
+        params = dict(run.parameters or {})
         changed = params.pop("notified", None) is not None
+        if auth_recovery and "stranded_positions" not in params:
+            params["stranded_positions"] = {
+                "halt_reason": "OANDA_AUTH_LOST",
+                "trades": [],
+            }
+            changed = True
         if was_error:
             prior_detail = params.pop("crash_detail", None)
             if prior_detail is not None:
@@ -686,8 +706,9 @@ def resume_paper_run(
             },
         )
     )
-    db.commit()
-    db.refresh(run)
+    if commit:
+        db.commit()
+        db.refresh(run)
     return run
 
 

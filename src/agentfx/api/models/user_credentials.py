@@ -111,6 +111,9 @@ class UserOandaCredentials(Base):
     # for the UI to disambiguate.
     verified_at = Column(DateTime(timezone=True), nullable=True)
     verify_failure_reason = Column(String(500), nullable=True)
+    auth_rejected_at = Column(DateTime(timezone=True), nullable=True)
+    auth_rejected_reason = Column(String(500), nullable=True)
+    auth_rejected_notified_at = Column(DateTime(timezone=True), nullable=True)
 
     # Version tag for a future key-rotation flow (v0.7.0). All rows
     # written in v0.6.0 use version 1; rotation will re-encrypt in place

@@ -27,7 +27,9 @@ import {
 import { useToast } from '../contexts/ToastContext';
 import { useIsMobile } from '../hooks/useIsMobile';
 import MobilePaperRunDetail from './MobilePaperRunDetail';
+import { selectPaperRunStatus, selectResumeActionView } from './paperRunAuthView';
 import { KillSwitchButton } from '../components/KillSwitchButton';
+import { PaperRunAuthNotice } from '../components/PaperRunAuthNotice';
 import {
   LivePnLChart,
   toEquityPoints,
@@ -147,12 +149,12 @@ function PaperRunDetailDesktop() {
   useEffect(() => {
     void load();
     const interval = setInterval(() => {
-      if (run && isTerminal(run.status)) return;
+      if (run && isTerminal(run.status) && run.stop_reason !== 'OANDA_AUTH_LOST') return;
       void load();
     }, POLL_INTERVAL_MS);
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load, run?.status]);
+  }, [load, run?.status, run?.stop_reason]);
 
   async function handleKill() {
     if (!runId) return;
@@ -622,11 +624,12 @@ function PaperRunDetailDesktop() {
         onDelete={handleDelete}
       />
 
-      {run.status === 'ERROR' && (
+      <PaperRunAuthNotice run={run} />
+      {run.status === 'ERROR' && run.stop_reason !== 'OANDA_AUTH_LOST' && (
         <CrashDetailPanel
           stopReason={run.stop_reason}
           crashDetail={run.crash_detail}
-          canResume
+          canResume={!run.credentials_rejected}
         />
       )}
 
@@ -655,7 +658,7 @@ function PaperRunDetailDesktop() {
         <MetricCard
           label="Status"
           value={run.status}
-          statusPill={run.status}
+          statusPill={selectPaperRunStatus(run)}
         />
       </div>
 
@@ -820,7 +823,7 @@ function StickyHeader({
   // next launch the same way, at which point the fresh `crash_detail`
   // guides the next decision. COMPLETED runs aren't resumable — the
   // user would redeploy.
-  const canResume = run.status === 'HALTED_MANUAL' || run.status === 'ERROR';
+  const resume = selectResumeActionView(run);
 
   const pnlColor =
     pnl >= 0
@@ -831,7 +834,7 @@ function StickyHeader({
     <div className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg p-5 flex items-center justify-between sticky top-4 z-10 shadow-sm flex-wrap gap-4">
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 flex-wrap">
-          <StatusPill status={run.status} />
+          <StatusPill status={selectPaperRunStatus(run)} />
           <div className="text-lg font-semibold truncate">
             {run.name || `${run.instrument} ${run.granularity}`}
           </div>
@@ -885,8 +888,8 @@ function StickyHeader({
           </div>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
-          {canResume ? (
-            <ResumeButton onResume={onResume} />
+          {resume ? (
+            <ResumeButton onResume={onResume} disabledReason={resume.disabledReason} />
           ) : (
             <KillSwitchButton onKill={onKill} disabledReason={disabledReason} />
           )}
@@ -926,10 +929,13 @@ function DeleteButton({ onDelete }: { onDelete: () => Promise<void> }) {
   );
 }
 
-function ResumeButton({ onResume }: { onResume: () => Promise<void> }) {
+function ResumeButton({
+  onResume,
+  disabledReason,
+}: { onResume: () => Promise<void>; disabledReason: string | null }) {
   const [submitting, setSubmitting] = useState(false);
   async function handleClick() {
-    if (submitting) return;
+    if (submitting || disabledReason) return;
     setSubmitting(true);
     try {
       await onResume();
@@ -941,9 +947,9 @@ function ResumeButton({ onResume }: { onResume: () => Promise<void> }) {
     <button
       type="button"
       onClick={handleClick}
-      disabled={submitting}
+      disabled={submitting || !!disabledReason}
       className="inline-flex items-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold shadow-md disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
-      title="Un-halt this run — clears the kill flag and re-schedules the runner subprocess"
+      title={disabledReason ?? "Un-halt this run — clears the kill flag and re-schedules the runner subprocess"}
     >
       {submitting ? (
         <Loader2 className="w-4 h-4 animate-spin" />
@@ -1020,26 +1026,6 @@ function CrashDetailPanel({
           </div>
         )}
       </div>
-
-      {stopReason === 'OANDA_AUTH_LOST' && (
-        <div className="mt-3 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 rounded p-3">
-          <div className="text-sm font-semibold text-amber-900 dark:text-amber-200">
-            OANDA authorization was lost
-          </div>
-          <div className="text-xs text-amber-800 dark:text-amber-300 mt-1">
-            The runner tried a fresh session with the stored token and
-            still got 401. Head to{' '}
-            <Link
-              to="/settings"
-              className="underline font-medium"
-            >
-              Settings → OANDA Credentials
-            </Link>{' '}
-            and re-verify. Once verified, the Resume button will
-            re-schedule this run with the fresh credentials.
-          </div>
-        </div>
-      )}
 
       {crashDetail?.exception_type && crashDetail?.message && (
         <div className="mt-3 text-sm text-rose-900 dark:text-rose-100 font-mono">

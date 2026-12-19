@@ -233,6 +233,24 @@ class TestSnapshotBalance:
         assert run.last_transaction_id == "2500"
         db.commit.assert_called()
 
+    def test_seeds_missing_checkpoint_during_auth_recovery(self):
+        run = SimpleNamespace(
+            snapshot_balance=8_500.0,
+            last_transaction_id=None,
+            parameters={"stranded_positions": {"halt_reason": "OANDA_AUTH_LOST"}},
+        )
+        client = MagicMock()
+        client.get_last_transaction_id.return_value = "2500"
+        db = MagicMock()
+
+        _snapshot_balance_if_needed(db=db, run=run, client=client)
+
+        assert run.snapshot_balance == 8_500.0
+        assert run.last_transaction_id == "2500"
+        assert run.parameters["stranded_positions"]["halt_reason"] == "OANDA_AUTH_LOST"
+        client.get_account_balance.assert_not_called()
+        db.commit.assert_called_once()
+
     def test_zero_snapshot_is_treated_as_missing(self):
         run = SimpleNamespace(
             snapshot_balance=0.0,

@@ -107,9 +107,11 @@ def _run():
 
 def _drive(run, client, clock, sessions, *, db=None, max_iterations=3):
     db = db if db is not None else MagicMock(name="loop_session")
+    db.query.return_value.filter.return_value.populate_existing.return_value.one_or_none.return_value = None
     with (
         patch("agentfx.services.paper_runner.datetime", _make_fake_datetime(clock)),
         patch.object(runner, "_HEARTBEAT_INTERVAL_SECONDS", 0.002),
+        patch("sqlalchemy.orm.attributes.flag_modified"),
     ):
         _execute_loop(
             db=db,
@@ -173,10 +175,8 @@ class TestHeartbeatThread:
             "zombie window while the loop was blocked"
         )
 
-    def test_weekend_persistent_401_keeps_heartbeat_fresh_without_forced_beats(self):
-        """The AFX-93 worst case: every balance call walks the full 401
-        ladder and every refresh fails, all weekend. Nothing in the
-        auth path beats any more; the thread alone keeps it fresh."""
+    def test_weekend_persistent_401_keeps_heartbeat_fresh_until_it_halts(self):
+        """If a probe blocks, the heartbeat stays fresh until the halt."""
         clock = _FakeClock(_START)  # Friday 22:16Z, market closed
         sessions = _HeartbeatSessions()
         run = _run()
@@ -200,7 +200,8 @@ class TestHeartbeatThread:
         ):
             _drive(run, client, clock, sessions, max_iterations=10)
 
-        assert run.status == RunStatus.RUNNING
+        assert run.status == RunStatus.ERROR
+        assert run.stop_reason == "OANDA_AUTH_LOST"
         client.close_all_positions.assert_not_called()
         assert _max_gap([_START, *sessions.beats, clock.now]) < _HEARTBEAT_STALE_SECONDS
 
