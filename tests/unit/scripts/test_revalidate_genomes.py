@@ -13,6 +13,7 @@ from agentfx.agents import validator as validator_module
 from agentfx.agents.validator import _default_backtest_fn
 from agentfx.api import models
 from agentfx.api.core import database
+from agentfx.api.core.config import settings
 from agentfx.api.core.database import Base
 from agentfx.api.services import revalidation as job
 from agentfx.api.services.evolution import (
@@ -527,6 +528,7 @@ def test_dry_run_reports_failures_and_respects_id_filter_without_writing(setup, 
     "case",
     [
         "contained",
+        "overdue",
         "partial start",
         "partial end",
         "adjacent partials",
@@ -581,12 +583,40 @@ def test_replay_verified_empty_gap_coverage(setup, monkeypatch, capsys, case):
         "M30" if case == "other timeframe" else "H1",
     )
     lookups = []
+    real_get_verified_gaps = VerifiedGapService.get_verified_gaps
+    if case == "overdue":
+        last_verified_at = datetime.now(UTC) - timedelta(
+            days=settings.GAP_REVERIFY_DAYS + 1
+        )
+        db.add(
+            models.VerifiedEmptyGap(
+                exchange="oanda",
+                instrument="EUR_USD",
+                timeframe="H1",
+                gap_start=bar_start,
+                gap_end=bar_end,
+                gap_duration_seconds=3600,
+                first_verified_at=last_verified_at,
+                last_verified_at=last_verified_at,
+                reason="provider_empty",
+            )
+        )
+        db.commit()
+        writes.clear()
 
     def recorded_gaps(session, exchange, instrument, timeframe):
         lookup = (exchange, instrument, timeframe)
         lookups.append(lookup)
         if case == "read failure":
             raise SQLAlchemyError("verified gap read failed")
+        if case == "overdue":
+            # SQLite drops timezone information from the stored UTC bounds.
+            return {
+                (left.replace(tzinfo=UTC), right.replace(tzinfo=UTC))
+                for left, right in real_get_verified_gaps(
+                    session, exchange, instrument, timeframe
+                )
+            }
         return ranges if lookup == recorded_key else set()
 
     monkeypatch.setattr(VerifiedGapService, "get_verified_gaps", recorded_gaps)
@@ -601,7 +631,7 @@ def test_replay_verified_empty_gap_coverage(setup, monkeypatch, capsys, case):
         return run_metrics_fixture(**kwargs)
 
     monkeypatch.setattr(job, "run_backtest_from_db", checked_backtest)
-    if case == "contained":
+    if case in ("contained", "overdue"):
         assert job.revalidate(db, genome_ids=["pass", "queued-fail"]) == 0
         output = capsys.readouterr().out
         gap_text = f"EUR_USD H1 {bar_start.isoformat()} to {bar_end.isoformat()}"
