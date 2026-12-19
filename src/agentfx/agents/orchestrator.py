@@ -483,6 +483,7 @@ class OrchestratorAgent(BaseAgent):
             self.run_id,
             agent_type="orchestrator",
             action="run_started",
+            outputs_json={"search_evidence_version": 1},
             inputs_json={
                 "instrument": self.config.instrument,
                 "granularity": self.config.granularity,
@@ -1298,6 +1299,7 @@ class OrchestratorAgent(BaseAgent):
             for p in result.proposals[:n_replace]
         ]
         # Drop the bottom-K, append the new proposals.
+        self._record_pre_backtest_discards(population.genomes[:n_replace], gen_index)
         population.genomes = population.genomes[n_replace:] + new_proposals
         # Track for future LLM calls so the model sees its own history.
         self._all_llm_origin_genomes.extend(new_proposals)
@@ -1341,6 +1343,18 @@ class OrchestratorAgent(BaseAgent):
             gen_index=gen_index,
             best_fitness_history=best_fitness_history,
         )
+
+    def _record_pre_backtest_discards(
+        self, replaced: list[Genome], generation_index: int
+    ) -> None:
+        count = sum(g.id is None and not g.has_fitness() for g in replaced)
+        if count:
+            self.persister.log_decision(
+                self.run_id,
+                agent_type="ga",
+                action="discard_before_backtest",
+                outputs_json={"generation_index": generation_index, "count": count},
+            )
 
     def _inject_warm_start_picks(
         self,
@@ -1404,6 +1418,7 @@ class OrchestratorAgent(BaseAgent):
         population.genomes.sort(
             key=lambda g: (g.fitness_value if g.has_fitness() else float("-inf"))
         )
+        self._record_pre_backtest_discards(population.genomes[:n_replace], gen_index)
         population.genomes = population.genomes[n_replace:] + new_genomes
 
         current_best = max(best_fitness_history) if best_fitness_history else None
@@ -1535,6 +1550,12 @@ class OrchestratorAgent(BaseAgent):
                 )
                 continue
 
+            self.persister.log_decision(
+                self.run_id,
+                agent_type="validator",
+                action="validation_started",
+                outputs_json={"genome_id": genome.id},
+            )
             try:
                 # The runner pins spread at run-start so validation pays
                 # the same cost as the GA's training backtests.
@@ -1561,6 +1582,12 @@ class OrchestratorAgent(BaseAgent):
                     genome.id,
                     rank,
                     len(top_k),
+                )
+                self.persister.log_decision(
+                    self.run_id,
+                    agent_type="validator",
+                    action="validation_error",
+                    outputs_json={"genome_id": genome.id},
                 )
                 continue
             yield rank, genome, result
@@ -1604,6 +1631,12 @@ class OrchestratorAgent(BaseAgent):
             # at least validate the run-best so the old contract holds.
             top_k = [best_genome_overall]
 
+        self.persister.log_decision(
+            self.run_id,
+            agent_type="validator",
+            action="validation_selection",
+            outputs_json={"genome_ids": [g.id for g in top_k if g.id is not None]},
+        )
         evaluated: list[tuple[int, Genome, ValidationResult]] = []
         try:
             evaluated.extend(self._evaluate_validation_batch(top_k))

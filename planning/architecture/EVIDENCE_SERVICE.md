@@ -74,6 +74,50 @@ One module, the **query layer** (`src/agentfx/api/services/evidence.py`), holds 
 | What did the runner and the agents decide? | `/runs/{run_id}/decisions?source=runner` or `source=agents` | The paper runner's log for the run (`decision_logs`: orders placed, stops set, exits) and the fleet agents' own decisions about it (`agent_decisions`: QA reports and findings). |
 | What did the staging backend log? | `/logs?from=&to=&level=&component=&text=` | Time, severity, logger name and sanitized message from the backend process. |
 | What happened to recent staging deployments? | `/deployments?from=&to=` | Workflow start, target commit, outcome and a safe explanation of the failed phase. |
+| What strategy searches ran? | `/searches?from=&to=&pair=&status=` | Native search IDs, settings, data windows, outcomes and candidate counts. |
+| What did a particular search try? | `/searches/{search_id}/candidates` | Paged strategies and lineage, training backtest results, validation checks and reasons candidates did not advance. |
+| Where did candidates stop across searches? | `/search-summary?from=&to=` | Stage totals, failures per check and up to ten measurable near misses. |
+
+### Strategy search
+
+```sh
+python3 scripts/afx.py evidence searches --from 2026-12-14 --to 2026-12-20
+python3 scripts/afx.py evidence candidates <search_id> --limit 50
+python3 scripts/afx.py evidence search-summary --from 2026-12-14 --to 2026-12-20
+```
+
+- The range selects searches by creation time (UTC, inclusive). A missing
+  bound is filled with a 90-day span; with neither bound, the last 90 days
+  are read. Imported copies are excluded. Searches and candidates accept
+  `--limit` and `--cursor`; follow the cursor with the same filters. A missing
+  or imported search ID returns 404, whereas a native search can have no
+  candidates.
+- Counts are for candidate rows, not unique strategy definitions. Generated
+  includes candidates replaced before backtesting when that discard was
+  recorded. Backtested means there is evidence of training evaluation,
+  including compiler rejections (counted separately). Sent means dispatch
+  was recorded or actual validation evidence exists; completed means a
+  validator verdict was saved; validated counts only passes. Historical
+  missing dispatches are reported as unknown, not automatically treated as
+  rejections.
+- Each comparison describes its metric, unit and operator. A fraction of
+  `0.10` is 10%; drawdown checks use the magnitude. Positive margins are
+  favorable; zero is at the threshold and fails a strict `>` check.
+  `check_status` is the recorded verdict for the whole check (or robustness
+  variant); `passed` is the individual comparison, if measurable.
+  Missing, non-finite or legacy unrecorded values are null. A check with no
+  saved record is not replayed or evaluated using today's thresholds.
+- The summary counts each failed check once per candidate, even if several
+  folds or parameters failed. Non-measurements such as blocked holdouts are
+  separate from measured failures. Near misses are rejected candidates with
+  measurable deficits for their failed checks: the score sums the worst
+  shortfall per check, metric and operator, divided by the absolute
+  threshold (or one when it is zero). Smaller is closer to the recorded
+  thresholds, not a forecast of passing checks that did not run.
+- Older runs did not record candidates displaced before evaluation or
+  dispatches that never produced evidence. New runs record these events
+  as search decisions. Results lost before a generation's normal save
+  boundary are not recovered or reconstructed.
 
 ### Staging diagnostics
 
