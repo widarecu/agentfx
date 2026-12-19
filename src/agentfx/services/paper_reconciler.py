@@ -571,11 +571,16 @@ def _adopt_stranded_position(*, db, run, client, pos: dict) -> None:
 
     entry_price = broker_trade.get("open_price")
     entry_timestamp = _parse_oanda_time(broker_trade.get("open_time"))
+    run_start = run.started_at
     if (
         not entry_price
         or not isfinite(entry_price)
         or entry_price <= 0
-        or not entry_timestamp
+        or entry_timestamp is None
+        or entry_timestamp.tzinfo is None
+        or run_start is None
+        or run_start.tzinfo is None
+        or entry_timestamp < run_start
     ):
         return
 

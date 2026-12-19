@@ -689,6 +689,7 @@ class TestPositionMismatchWilsonAug31:
         return SimpleNamespace(
             id="run_test",
             pair="EUR_USD",
+            started_at=datetime(2026, 8, 28, 19, tzinfo=UTC),
             last_transaction_id=last_txn_id,
             parameters=parameters or {},
             user_id=42,
@@ -825,6 +826,27 @@ class TestPositionMismatchWilsonAug31:
 
         assert tracked.exit_timestamp == exit_time
         db.add.assert_called_once()
+
+    @pytest.mark.parametrize("run_start", [datetime(2026, 8, 28, 21, tzinfo=UTC), None])
+    def test_adoption_leaves_positions_without_a_start_time_match_unclaimed(
+        self, run_start
+    ):
+        from agentfx.api.models import DecisionLog
+
+        run = self._run()
+        run.started_at = run_start
+        client = self._client_with_short()
+        db = MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = []
+        db.query.return_value.filter.return_value.one_or_none.return_value = None
+
+        with patch("sqlalchemy.orm.attributes.flag_modified"):
+            reconcile_broker_transactions(db=db, run=run, client=client)
+
+        db.add.assert_called_once()
+        (decision,) = db.add.call_args.args
+        assert isinstance(decision, DecisionLog)
+        assert decision.action == "USER_POSITION_MISMATCH"
 
     def test_short_position_mismatch_uses_correct_signed_math(self):
         """Bug 2 fix: `oanda_signed = long + short` (short is
