@@ -78,7 +78,9 @@ def test_verify_recovers_only_after_success(monkeypatch, verify_ok, has_runs):
     creds.auth_rejected_notified_at = NOW
     run = _run()
     db = MagicMock()
-    db.query(models.Run).filter().all.return_value = [run] if has_runs else []
+    db.query(models.Run).filter().order_by().all.return_value = (
+        [run] if has_runs else []
+    )
     db.autoflush = False
     persisted = {"auth_rejected_at": creds.auth_rejected_at}
     db.flush.side_effect = lambda: persisted.update(
@@ -122,6 +124,43 @@ def test_verify_recovers_only_after_success(monkeypatch, verify_ok, has_runs):
         assert run.status == models.RunStatus.APPROVED
         assert run.stop_reason is None
         assert run.parameters["stranded_positions"]["halt_reason"] == "OANDA_AUTH_LOST"
+
+
+def test_verify_skips_accounts_used_by_active_and_newly_resumed_runs(
+    monkeypatch, caplog
+):
+    creds = _credentials()
+    occupied, recoverable, duplicate = (_run() for _ in range(3))
+    occupied.oanda_account_id = "active-account"
+    recoverable.id, duplicate.id = "run-2", "run-3"
+    recoverable.oanda_account_id = duplicate.oanda_account_id = "available-account"
+    db = MagicMock()
+    db.query(models.Run).filter().order_by().all.return_value = [
+        occupied,
+        recoverable,
+        duplicate,
+    ]
+    db.query(models.Run.oanda_account_id).filter().all.return_value = [
+        ("active-account",)
+    ]
+    resume = MagicMock(side_effect=lambda db, run, **kwargs: run)
+    monkeypatch.setattr(user_credentials.paper_service, "resume_paper_run", resume)
+    monkeypatch.setattr(user_credentials, "_load_credentials", lambda *_: creds)
+    monkeypatch.setattr(
+        user_credentials, "decrypt_secret", lambda *_: "synthetic-token"
+    )
+    client = MagicMock()
+    client.list_accounts.return_value = []
+    monkeypatch.setattr("agentfx.adapters.oanda.OandaClient", lambda **_: client)
+
+    tasks = BackgroundTasks()
+    response = user_credentials.verify_my_credentials(tasks, db, _user())
+
+    assert response.resumed_run_ids == [recoverable.id]
+    assert [task.args for task in tasks.tasks] == [(recoverable.id,)]
+    assert resume.call_args.args == (db, recoverable)
+    resume.assert_called_once()
+    assert occupied.id in caplog.text and duplicate.id in caplog.text
 
 
 @pytest.mark.parametrize(

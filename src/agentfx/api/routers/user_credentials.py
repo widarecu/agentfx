@@ -334,14 +334,41 @@ def verify_my_credentials(
             models.Run.status == models.RunStatus.ERROR,
             models.Run.stop_reason == "OANDA_AUTH_LOST",
         )
+        .order_by(models.Run.created_at, models.Run.id)
         .all()
     )
-    resumed_ids = [
-        paper_service.resume_paper_run(
+    occupied_accounts = (
+        {
+            account_id
+            for (account_id,) in db.query(models.Run.oanda_account_id)
+            .filter(
+                models.Run.user_id == current_user.id,
+                models.Run.environment == models.RunEnvironment.PAPER,
+                models.Run.status.in_(
+                    (models.RunStatus.RUNNING, models.RunStatus.APPROVED)
+                ),
+                models.Run.oanda_account_id.is_not(None),
+            )
+            .all()
+        }
+        if recoverable
+        else set()
+    )
+    resumed_ids = []
+    for run in recoverable:
+        account_id = run.oanda_account_id
+        if account_id in occupied_accounts:
+            logger.warning(
+                "Skipping OANDA auth recovery for paper run %s: account already in use",
+                run.id,
+            )
+            continue
+        resumed = paper_service.resume_paper_run(
             db, run, current_user=current_user, commit=False
-        ).id
-        for run in recoverable
-    ]
+        )
+        resumed_ids.append(resumed.id)
+        if account_id is not None:
+            occupied_accounts.add(account_id)
     db.commit()
     db.refresh(row)
 
