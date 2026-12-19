@@ -288,7 +288,7 @@ class TestAuthErrorWhileMarketOpen:
             UserOandaCredentials
         ).filter().populate_existing().one_or_none.return_value = None
         client = MagicMock()
-        client.close_all_positions.return_value = {}
+        client.close_all_positions.return_value = {"long_units_closed": 500}
 
         _execute_loop(
             db=db,
@@ -352,7 +352,6 @@ class TestAuthErrorWhileMarketOpen:
                 client=client,
                 sleep_fn=MagicMock(),
                 now_fn=_clock(
-                    THURSDAY_MARKET_HOURS,
                     THURSDAY_MARKET_HOURS,
                     THURSDAY_MARKET_HOURS + timedelta(seconds=seconds),
                 ),
@@ -454,7 +453,7 @@ class TestAuthErrorWhileMarketOpen:
                 client=client,
                 sleep_fn=MagicMock(),
                 now_fn=_clock(THURSDAY_MARKET_HOURS),
-                max_iterations=1,
+                max_iterations=3,
             )
             assert creds.auth_rejected_at == THURSDAY_MARKET_HOURS
             _flatten_and_halt(
