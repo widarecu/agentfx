@@ -3,9 +3,8 @@ halt the paper run with OANDA_AUTH_LOST.
 
 OANDA's weekend maintenance returns transient 401s on the account
 summary. Off-hours the runner logs a decision and keeps retrying with
-backoff (no flatten). In market hours the
-existing refresh-once-then-halt behaviour is unchanged, and a 401 that
-outlives the reopen halts on the first market-open tick.
+backoff (no flatten). In market hours the retry window is shorter, and
+a 401 streak that outlives the reopen counts toward that shorter window.
 """
 
 from __future__ import annotations
@@ -303,7 +302,42 @@ class TestAuthErrorWhileMarketOpen:
         assert run.status == RunStatus.ERROR
         assert run.stop_reason == "CREDENTIALS_REVOKED"
 
-    def test_persistent_401_in_market_hours_halts_oanda_auth_lost(self):
+    def test_brief_401_in_market_hours_keeps_run_running(self):
+        run = _run()
+        client = _auth_client()
+        client.get_account_balance.side_effect = [
+            OandaError("401 Unauthorized"),
+            {"balance": 10_000.0},
+        ]
+        db = _db()
+        sleep_fn = MagicMock()
+
+        with patch(_RECOVER, return_value=None):
+            _execute_loop(
+                db=db,
+                run=run,
+                client=client,
+                sleep_fn=sleep_fn,
+                now_fn=_clock(THURSDAY_MARKET_HOURS),
+                max_iterations=2,
+            )
+
+        assert run.status == RunStatus.RUNNING
+        assert (
+            db.query(UserOandaCredentials)
+            .filter()
+            .populate_existing()
+            .one_or_none()
+            .auth_rejected_at
+            is None
+        )
+        client.close_all_positions.assert_not_called()
+        assert sleep_fn.call_args_list[0].args == (15.0,)
+
+    @pytest.mark.parametrize("seconds, attempts", [(30, 2), (0, 3)])
+    def test_persistent_401_in_market_hours_halts_oanda_auth_lost(
+        self, seconds, attempts
+    ):
         run = _run()
         client = _auth_client()
         db = _db()
@@ -317,13 +351,17 @@ class TestAuthErrorWhileMarketOpen:
                 run=run,
                 client=client,
                 sleep_fn=MagicMock(),
-                now_fn=_clock(THURSDAY_MARKET_HOURS),
-                max_iterations=3,
+                now_fn=_clock(
+                    THURSDAY_MARKET_HOURS,
+                    THURSDAY_MARKET_HOURS,
+                    THURSDAY_MARKET_HOURS + timedelta(seconds=seconds),
+                ),
+                max_iterations=attempts,
             )
 
         assert run.status == RunStatus.ERROR
         assert run.stop_reason == "OANDA_AUTH_LOST"
-        assert client.get_account_balance.call_count == 1
+        assert client.get_account_balance.call_count == attempts
         client.close_all_positions.assert_not_called()
         assert _decisions(db, _AUTH_DEFERRED_ACTION) == []
 

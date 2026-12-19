@@ -127,6 +127,8 @@ _BALANCE_RETRY_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 120.0, 240.0)
 _AUTH_DEFERRED_ACTION = "USER_AUTH_DEFERRED_MARKET_CLOSED"
 _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS = 300.0
 _CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 5
+_OPEN_MARKET_AUTH_DEFER_MAX_SECONDS = 30.0
+_OPEN_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 3
 
 
 # AFX-99: cadence of the heartbeat thread's `runs.last_heartbeat_at`
@@ -853,9 +855,8 @@ def _trading_loop(
     # and only after `_BALANCE_RETRY_LIMIT` failures in a row do we halt
     # cleanly with `BROKER_NETWORK`. Reset to 0 on any successful call.
     consecutive_balance_failures = 0
-    # AFX-93: consecutive auth failures while the market is closed.
-    closed_market_auth_failures = 0
-    first_closed_auth_failure_at: float | None = None
+    consecutive_auth_failures = 0
+    first_auth_failure_at: float | None = None
     snapshot_initialized = False
 
     # AFX-99: liveness (`last_heartbeat_at`) comes from `_HeartbeatThread`,
@@ -952,15 +953,16 @@ def _trading_loop(
             balance_exc = exc
         if balance_exc is not None and _is_auth_error(balance_exc):
             auth_failure_at = now_fn()
-            if first_closed_auth_failure_at is None:
-                first_closed_auth_failure_at = auth_failure_at
+            if first_auth_failure_at is None:
+                first_auth_failure_at = auth_failure_at
+            auth_failure_seconds = auth_failure_at - first_auth_failure_at
             outcome = _resolve_auth_failure(
                 db,
                 run,
                 balance_exc,
                 now=datetime.fromtimestamp(auth_failure_at, tz=UTC),
-                prior_closed_failures=closed_market_auth_failures,
-                closed_failure_seconds=auth_failure_at - first_closed_auth_failure_at,
+                prior_auth_failures=consecutive_auth_failures,
+                auth_failure_seconds=auth_failure_seconds,
             )
             if outcome.kind == "halt":
                 logger.error(
@@ -971,15 +973,11 @@ def _trading_loop(
                     return
                 continue
             if outcome.kind == "deferred":
-                closed_market_auth_failures += 1
+                consecutive_auth_failures += 1
                 sleep_fn(
                     min(
-                        _balance_retry_sleep_seconds(closed_market_auth_failures),
-                        max(
-                            1.0,
-                            _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS
-                            - (auth_failure_at - first_closed_auth_failure_at),
-                        ),
+                        _balance_retry_sleep_seconds(consecutive_auth_failures),
+                        outcome.retry_delay_cap,
                     )
                 )
                 continue
@@ -990,8 +988,8 @@ def _trading_loop(
             else:
                 balance_exc = outcome.error
         if balance_exc is not None:
-            closed_market_auth_failures = 0
-            first_closed_auth_failure_at = None
+            consecutive_auth_failures = 0
+            first_auth_failure_at = None
             # Non-auth OANDA failure — most commonly a read timeout
             # after the adapter's own 5-retry chain gave up
             # (`connection_error:` prefix). Wilson 2026-08-14: this
@@ -1023,8 +1021,8 @@ def _trading_loop(
             sleep_fn(sleep_seconds)
             continue
         consecutive_balance_failures = 0
-        closed_market_auth_failures = 0
-        first_closed_auth_failure_at = None
+        consecutive_auth_failures = 0
+        first_auth_failure_at = None
         if not snapshot_initialized:
             _snapshot_balance_if_needed(db=db, run=run, client=client, balance=balance)
             snapshot_initialized = True
@@ -3229,6 +3227,7 @@ class _AuthOutcome:
     balance: dict | None = None
     error: Exception | None = None
     credentials: object | None = None
+    retry_delay_cap: float = 1.0
 
 
 def _resolve_auth_failure(
@@ -3237,13 +3236,13 @@ def _resolve_auth_failure(
     exc: Exception,
     *,
     now: datetime,
-    prior_closed_failures: int,
-    closed_failure_seconds: float = 0.0,
+    prior_auth_failures: int,
+    auth_failure_seconds: float,
 ) -> _AuthOutcome:
     """Classify a 401/403 on the health-tick balance call.
 
-    Market open: refresh creds once and re-read the balance on the
-    fresh client; an auth error on either step halts (OANDA_AUTH_LOST).
+    Market open: refresh credentials and confirm auth rejection across
+    a bounded streak of three failed probes or 30 seconds.
 
     Market closed (AFX-93): tolerate brief rejections for up to five
     minutes or five failed probes, whichever comes first.
@@ -3260,22 +3259,28 @@ def _resolve_auth_failure(
     token = creds.oanda_api_key_encrypted if creds is not None else None
     verified_at = creds.verified_at if creds is not None else None
     market_closed, closure = market_closure_at(now)
-    can_defer = (
-        market_closed
-        and prior_closed_failures + 1 < _CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS
-        and closed_failure_seconds < _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS
+    max_attempts, max_seconds = (
+        (_CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS, _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS)
+        if market_closed
+        else (_OPEN_MARKET_AUTH_DEFER_MAX_ATTEMPTS, _OPEN_MARKET_AUTH_DEFER_MAX_SECONDS)
     )
-    if can_defer:
+    can_defer = (
+        prior_auth_failures + 1 < max_attempts and auth_failure_seconds < max_seconds
+    )
+    deferred = _AuthOutcome(
+        "deferred", retry_delay_cap=max(1.0, max_seconds - auth_failure_seconds)
+    )
+    if market_closed and can_defer:
         logger.warning(
             "paper runner: %s got auth error on balance while market closed "
             "(%s, attempt %d): %s; deferring, not halting",
             run.id,
             closure,
-            prior_closed_failures + 1,
+            prior_auth_failures + 1,
             exc,
         )
-        if prior_closed_failures > 0:
-            return _AuthOutcome("deferred")
+        if prior_auth_failures > 0:
+            return deferred
         _record_auth_deferred(db, run, exc, closure)
     else:
         logger.warning(
@@ -3295,8 +3300,8 @@ def _resolve_auth_failure(
                 run.id,
                 refresh_exc,
             )
-            if can_defer:
-                return _AuthOutcome("deferred")
+            if market_closed and can_defer:
+                return deferred
             return _AuthOutcome("broker_error", error=refresh_exc)
         logger.warning(
             "paper runner: %s refreshed client still gets auth error: %s",
@@ -3304,7 +3309,7 @@ def _resolve_auth_failure(
             refresh_exc,
         )
     if can_defer:
-        return _AuthOutcome("deferred")
+        return deferred
     if creds is None:
         return _AuthOutcome("halt")
     db.refresh(creds, with_for_update=True)
