@@ -79,10 +79,16 @@ def test_verify_recovers_only_after_success(monkeypatch, verify_ok, has_runs):
     run = _run()
     db = MagicMock()
     db.query(models.Run).filter().all.return_value = [run] if has_runs else []
-    # A real ORM query autoflushes the cleared incident before reading it.
+    db.autoflush = False
+    persisted = {"auth_rejected_at": creds.auth_rejected_at}
+    db.flush.side_effect = lambda: persisted.update(
+        auth_rejected_at=creds.auth_rejected_at
+    )
     db.query(
         models.UserOandaCredentials.auth_rejected_at
-    ).filter().with_for_update().scalar.side_effect = lambda: creds.auth_rejected_at
+    ).filter().with_for_update().scalar.side_effect = lambda: persisted[
+        "auth_rejected_at"
+    ]
     monkeypatch.setattr(user_credentials, "_load_credentials", lambda *_: creds)
     monkeypatch.setattr(
         user_credentials, "decrypt_secret", lambda *_: "synthetic-token"

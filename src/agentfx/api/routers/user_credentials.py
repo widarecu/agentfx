@@ -325,6 +325,7 @@ def verify_my_credentials(
     row.auth_rejected_at = None
     row.auth_rejected_reason = None
     row.auth_rejected_notified_at = None
+    db.flush()
     recoverable = (
         db.query(models.Run)
         .filter(
