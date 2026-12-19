@@ -909,7 +909,7 @@ def _trading_loop(
         if credentials is not None:
             credentials = _load_run_credentials(db, run)
             if credentials is None:
-                _flatten_and_halt(db, run, None, reason="CREDENTIALS_REVOKED")
+                _flatten_and_halt(db, run, client, reason="CREDENTIALS_REVOKED")
                 return
             if (
                 credentials.auth_rejected_at is not None
@@ -3495,8 +3495,7 @@ def _flatten_and_halt(
 
     close_ok = False
     close_result: dict | None = None
-    auth_halt = reason in ("OANDA_AUTH_LOST", "CREDENTIALS_REVOKED")
-    close_attempts = 0 if auth_halt else _FLATTEN_RETRY_LIMIT
+    close_attempts = 0 if reason == "OANDA_AUTH_LOST" else _FLATTEN_RETRY_LIMIT
     for attempt in range(1, close_attempts + 1):
         try:
             close_result = client.close_all_positions(run.pair)

@@ -279,6 +279,30 @@ class TestAuthErrorWhileMarketClosed:
 
 
 class TestAuthErrorWhileMarketOpen:
+    def test_deleted_credentials_allow_flatten_with_the_existing_client(self):
+        run = _run()
+        db = _db()
+        credentials = (
+            db.query(UserOandaCredentials).filter().populate_existing().one_or_none()
+        )
+        db.query(
+            UserOandaCredentials
+        ).filter().populate_existing().one_or_none.return_value = None
+        client = MagicMock()
+        client.close_all_positions.return_value = {}
+
+        _execute_loop(
+            db=db,
+            run=run,
+            client=client,
+            credentials=credentials,
+            max_iterations=1,
+        )
+
+        client.close_all_positions.assert_called_once_with(run.pair)
+        assert run.status == RunStatus.ERROR
+        assert run.stop_reason == "CREDENTIALS_REVOKED"
+
     def test_persistent_401_in_market_hours_halts_oanda_auth_lost(self):
         run = _run()
         client = _auth_client()
