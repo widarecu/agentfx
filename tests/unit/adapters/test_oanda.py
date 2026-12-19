@@ -467,6 +467,27 @@ class TestOandaIntermittent401Recovery:
         ):
             return OandaClient()
 
+    def test_paper_balance_probe_leaves_auth_retries_to_runner(self):
+        client = OandaClient(
+            api_key="synthetic-token",
+            account_id="test-account",
+            environment="practice",
+            balance_auth_retry=False,
+        )
+        client.session.request = MagicMock(
+            return_value=MagicMock(
+                status_code=401, text="synthetic-token", content=b"..."
+            )
+        )
+        with (
+            patch("src.agentfx.adapters.oanda.time.sleep") as sleep,
+            pytest.raises(OandaError, match="^401 Unauthorized$"),
+        ):
+            client.get_account_balance()
+        client.session.request.assert_called_once()
+        sleep.assert_not_called()
+        assert not client.circuit_breaker.should_reject()
+
     def test_401_recovers_after_session_reset(self, oanda_client):
         """A 401 followed by a 200 on retry must succeed, AND the
         session must have been reset between attempts (otherwise

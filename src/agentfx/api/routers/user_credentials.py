@@ -20,12 +20,13 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from .. import models, schemas
 from ..core.database import get_db
 from ..core.secrets import SecretEncryptionError, decrypt_secret, encrypt_secret
+from ..services import paper as paper_service
 from ..services import user as user_service
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,8 @@ def _public_view(
         verified=row.verified_at is not None,
         verified_at=row.verified_at,
         verify_failure_reason=row.verify_failure_reason,
+        auth_rejected_at=row.auth_rejected_at,
+        auth_rejected_reason=row.auth_rejected_reason,
         key_version=row.key_version,
         allow_fleet_pool_use=bool(row.allow_fleet_pool_use),
         updated_at=row.updated_at,
@@ -216,6 +219,7 @@ def delete_my_credentials(
     response_model=schemas.VerifyCredentialsResponse,
 )
 def verify_my_credentials(
+    background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(user_service.get_current_active_user),
 ) -> schemas.VerifyCredentialsResponse:
@@ -245,8 +249,9 @@ def verify_my_credentials(
     # OANDA (e.g. isolated unit test collection).
     from agentfx.adapters.oanda import OandaClient, OandaError
 
+    encrypted = row.oanda_api_key_encrypted
     try:
-        plaintext = decrypt_secret(row.oanda_api_key_encrypted)
+        plaintext = decrypt_secret(encrypted)
     except SecretEncryptionError as e:
         logger.error("credentials verify: decrypt failed (%s)", e)
         raise HTTPException(
@@ -267,7 +272,13 @@ def verify_my_credentials(
         # We deliberately store the error string — but only the class
         # and status-line portion, never a raw response body which
         # could echo back a stray part of the key.
-        sanitised = str(e)[:400]
+        db.refresh(row, with_for_update=True)
+        if row.oanda_api_key_encrypted != encrypted:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="OANDA credentials changed during verification. Verify again.",
+            ) from e
+        sanitised = str(e).replace(plaintext, "[redacted]")[:400]
         row.verified_at = None
         row.verify_failure_reason = sanitised
         db.commit()
@@ -275,6 +286,13 @@ def verify_my_credentials(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=sanitised,
         ) from e
+
+    db.refresh(row, with_for_update=True)
+    if row.oanda_api_key_encrypted != encrypted:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="OANDA credentials changed during verification. Verify again.",
+        )
 
     # Success — refresh the cache table.
     now = datetime.now(UTC)
@@ -304,14 +322,40 @@ def verify_my_credentials(
 
     row.verified_at = now
     row.verify_failure_reason = None
+    row.auth_rejected_at = None
+    row.auth_rejected_reason = None
+    row.auth_rejected_notified_at = None
+    recoverable = (
+        db.query(models.Run)
+        .filter(
+            models.Run.user_id == current_user.id,
+            models.Run.environment == models.RunEnvironment.PAPER,
+            models.Run.status == models.RunStatus.ERROR,
+            models.Run.stop_reason == "OANDA_AUTH_LOST",
+        )
+        .all()
+    )
+    resumed_ids = [
+        paper_service.resume_paper_run(
+            db, run, current_user=current_user, commit=False
+        ).id
+        for run in recoverable
+    ]
     db.commit()
     db.refresh(row)
+
+    if resumed_ids:
+        from ..workers.paper_runner import schedule_paper_run
+
+        for run_id in resumed_ids:
+            background_tasks.add_task(schedule_paper_run, run_id)
 
     return schemas.VerifyCredentialsResponse(
         verified=True,
         verified_at=row.verified_at,
         verify_failure_reason=None,
         accounts=[_account_view(a) for a in row.accounts],
+        resumed_run_ids=resumed_ids,
     )
 
 

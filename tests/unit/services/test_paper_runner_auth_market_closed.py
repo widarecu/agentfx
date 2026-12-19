@@ -10,19 +10,20 @@ outlives the reopen halts on the first market-open tick.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from agentfx.adapters.oanda import OandaError
-from agentfx.api.models import RunStatus
+from agentfx.api.models import RunStatus, Trade, UserOandaCredentials
 from agentfx.api.workers.market_calendar import market_closure_at, reset_calendar
 from agentfx.services.paper_runner import (
     _AUTH_DEFERRED_ACTION,
     _balance_retry_sleep_seconds,
     _execute_loop,
+    _flatten_and_halt,
 )
 
 pytestmark = pytest.mark.unit
@@ -73,6 +74,14 @@ def _auth_client():
     return client
 
 
+def _db():
+    db = MagicMock()
+    db.query.return_value.filter.return_value.populate_existing.return_value.one_or_none.return_value = UserOandaCredentials(
+        user_id=7, oanda_api_key_encrypted=b"cipher", verified_at=SATURDAY
+    )
+    return db
+
+
 def _clock(*instants: datetime):
     """now_fn returning each instant in turn, then repeating the last."""
     stamps = [t.timestamp() for t in instants]
@@ -95,10 +104,10 @@ def _decisions(db, action):
 
 
 class TestAuthErrorWhileMarketClosed:
-    def test_persistent_401_on_weekend_keeps_run_running(self):
+    def test_brief_401_on_weekend_keeps_run_running(self):
         run = _run()
         client = _auth_client()
-        db = MagicMock()
+        db = _db()
         sleep_fn = MagicMock()
 
         with patch(_RECOVER, return_value=None) as recover:
@@ -113,6 +122,14 @@ class TestAuthErrorWhileMarketClosed:
 
         assert run.status == RunStatus.RUNNING
         assert run.stop_reason is None
+        assert (
+            db.query(UserOandaCredentials)
+            .filter()
+            .populate_existing()
+            .one_or_none()
+            .auth_rejected_at
+            is None
+        )
         client.close_all_positions.assert_not_called()
         # Kept retrying instead of halting; creds are refreshed once per
         # closed-market streak, not on every retry.
@@ -132,12 +149,48 @@ class TestAuthErrorWhileMarketClosed:
         # Liveness during these retries comes from the AFX-99 heartbeat
         # thread: see test_paper_runner_heartbeat.py.
 
+    @pytest.mark.parametrize("minutes, attempts", [(5, 2), (0, 5)])
+    def test_persistent_weekend_rejection_marks_credentials_and_halts(
+        self, minutes, attempts
+    ):
+        run = _run()
+        client = _auth_client()
+        db = _db()
+        creds = (
+            db.query(UserOandaCredentials).filter().populate_existing().one_or_none()
+        )
+        with (
+            patch(_RECOVER, return_value=None),
+            patch("sqlalchemy.orm.attributes.flag_modified"),
+            patch(
+                "agentfx.notifications.post_oanda_credentials_rejected_alert"
+            ) as alert,
+            patch("agentfx.notifications.post_paper_run_alert") as run_alert,
+        ):
+            _execute_loop(
+                db=db,
+                run=run,
+                client=client,
+                sleep_fn=MagicMock(),
+                now_fn=_clock(SATURDAY, SATURDAY + timedelta(minutes=minutes)),
+                max_iterations=attempts,
+            )
+        assert creds.auth_rejected_at == SATURDAY + timedelta(minutes=minutes)
+        assert creds.verified_at is None
+        assert run.status == RunStatus.ERROR
+        assert run.stop_reason == "OANDA_AUTH_LOST"
+        client.close_all_positions.assert_not_called()
+        alert.assert_called_once_with(
+            db=db, credentials=creds, reason=creds.auth_rejected_reason
+        )
+        run_alert.assert_not_called()
+
     def test_weekend_refresh_success_resumes_with_fresh_client(self):
         run = _run()
         client = _auth_client()
         fresh = MagicMock()
         fresh.get_account_balance.return_value = {"balance": 10_000.0}
-        db = MagicMock()
+        db = _db()
 
         with patch(_RECOVER, return_value=fresh):
             _execute_loop(
@@ -158,7 +211,7 @@ class TestAuthErrorWhileMarketClosed:
     def test_weekend_refresh_non_auth_error_keeps_retrying(self):
         run = _run()
         client = _auth_client()
-        db = MagicMock()
+        db = _db()
 
         with patch(_RECOVER, side_effect=OandaError("503 Service unavailable")):
             _execute_loop(
@@ -180,7 +233,7 @@ class TestAuthErrorWhileMarketClosed:
         run = _run()
         client = _auth_client()
         fresh = _auth_client()
-        db = MagicMock()
+        db = _db()
 
         with patch(_RECOVER, return_value=fresh) as recover:
             _execute_loop(
@@ -208,7 +261,7 @@ class TestAuthErrorWhileMarketClosed:
             {"balance": 10_000.0},
             OandaError("401 Insufficient authorization (attempt 4/4)"),
         ]
-        db = MagicMock()
+        db = _db()
 
         with patch(_RECOVER, return_value=None) as recover:
             _execute_loop(
@@ -229,9 +282,12 @@ class TestAuthErrorWhileMarketOpen:
     def test_persistent_401_in_market_hours_halts_oanda_auth_lost(self):
         run = _run()
         client = _auth_client()
-        db = MagicMock()
+        db = _db()
 
-        with patch(_RECOVER, return_value=None):
+        with (
+            patch(_RECOVER, return_value=None),
+            patch("sqlalchemy.orm.attributes.flag_modified"),
+        ):
             _execute_loop(
                 db=db,
                 run=run,
@@ -244,16 +300,19 @@ class TestAuthErrorWhileMarketOpen:
         assert run.status == RunStatus.ERROR
         assert run.stop_reason == "OANDA_AUTH_LOST"
         assert client.get_account_balance.call_count == 1
-        client.close_all_positions.assert_called_once_with("AUD_USD")
+        client.close_all_positions.assert_not_called()
         assert _decisions(db, _AUTH_DEFERRED_ACTION) == []
 
     def test_flapping_auth_on_recheck_in_market_hours_halts_not_crashes(self):
         run = _run()
         client = _auth_client()
         fresh = _auth_client()
-        db = MagicMock()
+        db = _db()
 
-        with patch(_RECOVER, return_value=fresh):
+        with (
+            patch(_RECOVER, return_value=fresh),
+            patch("sqlalchemy.orm.attributes.flag_modified"),
+        ):
             _execute_loop(
                 db=db,
                 run=run,
@@ -265,14 +324,14 @@ class TestAuthErrorWhileMarketOpen:
 
         assert run.status == RunStatus.ERROR
         assert run.stop_reason == "OANDA_AUTH_LOST"
-        client.close_all_positions.assert_called_once_with("AUD_USD")
+        client.close_all_positions.assert_not_called()
 
     def test_refresh_broker_error_in_market_hours_uses_retry_budget(self):
         """A non-auth error during the refresh is a broker problem: it
         counts toward BROKER_NETWORK instead of crashing the process."""
         run = _run()
         client = _auth_client()
-        db = MagicMock()
+        db = _db()
 
         with patch(_RECOVER, side_effect=OandaError("503 Service unavailable")):
             _execute_loop(
@@ -290,9 +349,12 @@ class TestAuthErrorWhileMarketOpen:
     def test_401_persisting_past_reopen_halts_on_first_open_tick(self):
         run = _run()
         client = _auth_client()
-        db = MagicMock()
+        db = _db()
 
-        with patch(_RECOVER, return_value=None):
+        with (
+            patch(_RECOVER, return_value=None),
+            patch("sqlalchemy.orm.attributes.flag_modified"),
+        ):
             _execute_loop(
                 db=db,
                 run=run,
@@ -306,8 +368,46 @@ class TestAuthErrorWhileMarketOpen:
         assert run.stop_reason == "OANDA_AUTH_LOST"
         # Two weekend ticks deferred, the first open tick halted.
         assert client.get_account_balance.call_count == 3
-        client.close_all_positions.assert_called_once_with("AUD_USD")
+        client.close_all_positions.assert_not_called()
         assert len(_decisions(db, _AUTH_DEFERRED_ACTION)) == 1
+
+    def test_stranded_decisions_are_written_once_per_trade_and_incident(self):
+        run = _run()
+        client = _auth_client()
+        db = _db()
+        db.query(Trade).filter().all.return_value = [
+            Trade(id=trade_id, side="buy", quantity=500.0, entry_price=0.66)
+            for trade_id in ("trade-a", "trade-b")
+        ]
+        creds = (
+            db.query(UserOandaCredentials).filter().populate_existing().one_or_none()
+        )
+        with (
+            patch(_RECOVER, return_value=None),
+            patch("sqlalchemy.orm.attributes.flag_modified"),
+        ):
+            _execute_loop(
+                db=db,
+                run=run,
+                client=client,
+                sleep_fn=MagicMock(),
+                now_fn=_clock(THURSDAY_MARKET_HOURS),
+                max_iterations=1,
+            )
+            assert creds.auth_rejected_at == THURSDAY_MARKET_HOURS
+            _flatten_and_halt(
+                db,
+                run,
+                client,
+                reason="OANDA_AUTH_LOST",
+                auth_rejected_at=creds.auth_rejected_at,
+            )
+        assert {
+            d.outputs_json["trade_id"] for d in _decisions(db, "USER_POSITION_STRANDED")
+        } == {"trade-a", "trade-b"}
+        assert len(_decisions(db, "USER_POSITION_STRANDED")) == 2
+        assert run.status == RunStatus.ERROR
+        client.close_all_positions.assert_not_called()
 
 
 class TestMarketClosureAt:
