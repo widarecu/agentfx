@@ -528,6 +528,69 @@ def test_search_legacy_verdicts_and_recorded_preselection_stop(client, evidence_
     assert summary["closest_candidates"] == []
 
 
+@pytest.mark.parametrize("unparsed", [False, True])
+def test_search_evidence_recovers_legacy_failures(
+    client, evidence_db, search_evidence, unparsed
+):
+    genome = evidence_db.get(StrategyGenome, "near")
+    genome.validation_walk_forward = None
+    genome.validation_failures = [
+        "Sharpe 1.19 < 1.2",
+        "OOS fold 2/4: CAGR -0.5% is not profitable",
+        "OOS fold 3/4: Max DD 10.1% > cap 10%",
+    ]
+    if unparsed:
+        genome.validation_failures += ["Unknown historical rejection PRIVATE_LEGACY"]
+    evidence_db.commit()
+    headers = {HEADER: PE_KEY}
+    response = client.get(f"{PREFIX}/searches/search/candidates", headers=headers)
+    assert response.status_code == 200
+    [candidate] = [item for item in response.json()["items"] if item["id"] == "near"]
+    failures = [c for c in candidate["checks"] if c["check_status"] == "failed"]
+    assert [c["name"] for c in failures[:3]] == [
+        "aggregate_oos_gate_b",
+        "oos_fold_floor",
+        "oos_fold_floor",
+    ]
+    for check, metric, unit, comparison, threshold, value, margin, fold in zip(
+        failures,
+        ("sharpe", "cagr", "max_drawdown"),
+        ("ratio", "fraction", "fraction"),
+        (">=", ">", "<="),
+        (1.2, 0, 0.10),
+        (1.19, -0.005, 0.101),
+        (-0.01, -0.005, -0.001),
+        (None, 2, 3),
+    ):
+        assert (check["metric"], check["unit"], check["comparison"]) == (
+            metric,
+            unit,
+            comparison,
+        )
+        assert (check["threshold"], check["value"], check["margin"]) == pytest.approx(
+            (threshold, value, margin)
+        )
+        assert check["passed"] is False
+        assert check["fold_number"] == fold
+    assert "PRIVATE_LEGACY" not in response.text
+    summary_response = client.get(
+        f"{PREFIX}/search-summary?from=2026-12-04&to=2026-12-05", headers=headers
+    )
+    [summary] = summary_response.json()["items"]
+    counts = {item["name"]: item["failed"] for item in summary["check_failures"]}
+    assert counts["aggregate_oos_gate_b"] == counts["oos_fold_floor"] == 1
+    assert "not_recorded" not in counts
+    ranked_ids = {item["id"] for item in summary["closest_candidates"]}
+    if unparsed:
+        assert failures[-1]["name"] == "legacy_validation_failure"
+        assert failures[-1]["value"] is None
+        assert counts["legacy_validation_failure"] == 1
+        assert "near" not in ranked_ids
+    else:
+        assert len(failures) == 3
+        assert "near" in ranked_ids
+
+
 @pytest.mark.parametrize(
     "query", ["apply=true", "genome_ids=--apply", "genome_ids=x&apply=false"]
 )

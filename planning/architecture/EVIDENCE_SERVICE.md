@@ -107,6 +107,11 @@ python3 scripts/afx.py evidence search-summary --from 2026-12-14 --to 2026-12-20
   variant); `passed` is the individual comparison, if measurable.
   Missing, non-finite or legacy unrecorded values are null. A check with no
   saved record is not replayed or evaluated using today's thresholds.
+  For older searches without structured walk-forward checks, recognized
+  rejection messages supply the original (possibly rounded) measurements
+  and thresholds. For these records, `fold_number` is the one-based OOS
+  fold ordinal from the rejection message. Unrecognized messages count as
+  failures without exposing their raw text or guessing a measurement.
 - The summary counts each failed check once per candidate, even if several
   folds or parameters failed. Non-measurements such as blocked holdouts are
   separate from measured failures. Near misses are rejected candidates with

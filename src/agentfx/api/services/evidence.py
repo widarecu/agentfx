@@ -22,7 +22,10 @@ from sqlalchemy import String, cast, func, or_, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, load_only, selectinload
 
-from agentfx.agents.fleet.pm_threshold_whatif import GATE_B_MEASUREMENTS
+from agentfx.agents.fleet.pm_threshold_whatif import (
+    _FAILURE_METRIC_PATTERNS,
+    GATE_B_MEASUREMENTS,
+)
 from agentfx.api.core.config import settings
 from agentfx.api.models import (
     AgentDecision,
@@ -157,16 +160,18 @@ class SearchCheck(EvidenceItem):
         "deflated_sharpe",
         "parameter_robustness",
         "sealed_holdout",
+        "legacy_validation_failure",
     ]
     metric: str
-    unit: Literal["ratio", "fraction", "trades", "variants"]
-    comparison: Literal[">=", ">", "<="]
+    unit: Literal["ratio", "fraction", "trades", "variants"] | None
+    comparison: Literal[">=", ">", "<="] | None
     threshold: float | None
     value: float | None
     passed: bool | None
     margin: float | None
     check_status: Literal["passed", "failed", "unavailable", "blocked", "error"]
     fold_index: int | None = None
+    fold_number: int | None = None
     parameter_index: int | None = None
     direction: Literal["up", "down"] | None = None
 
@@ -1249,9 +1254,81 @@ def _robustness_checks(robustness: dict):
         )
 
 
+_LEGACY_FOLD_FAILURE = re.compile(r"^OOS fold ([0-9]{1,9})/[0-9]{1,9}:\s*", re.I)
+_LEGACY_FOLD_CAGR = re.compile(r"^CAGR ([+-]?\d+(?:\.\d+)?)% is not profitable$", re.I)
+
+
+def _legacy_search_checks(
+    failures: object, structured_names: set[str]
+) -> Iterator[SearchCheck]:
+    for reason in _messages(failures):
+        reason = reason.strip()
+        if not reason:
+            continue
+        fold = _LEGACY_FOLD_FAILURE.match(reason)
+        name = "oos_fold_floor" if fold else "aggregate_oos_gate_b"
+        fold_number = int(fold[1]) if fold else None
+        if fold:
+            reason = reason[fold.end() :]
+            cagr = _LEGACY_FOLD_CAGR.match(reason)
+            if cagr:
+                yield _compare_search_metric(
+                    name,
+                    "cagr",
+                    "fraction",
+                    ">",
+                    0,
+                    float(cagr[1]) * 0.01,
+                    "failed",
+                    fold_number=fold_number,
+                ).model_copy(update={"passed": False})
+                continue
+        for key, pattern, scale in _FAILURE_METRIC_PATTERNS:
+            match = pattern.match(reason)
+            if match:
+                metric, _, direction, unit = GATE_B_MEASUREMENTS[key]
+                value = float(match[1]) * scale
+                yield _compare_search_metric(
+                    name,
+                    metric,
+                    "fraction" if unit == "pct" else unit,
+                    "<=" if direction == "max" else ">=",
+                    float(match[2]) * scale,
+                    abs(value) if direction == "max" else value,
+                    "failed",
+                    fold_number=fold_number,
+                ).model_copy(update={"passed": False})
+                break
+        else:
+            if not fold:
+                name = "legacy_validation_failure"
+                for prefix, check in (
+                    ("deflated sharpe", "deflated_sharpe"),
+                    ("parameter robustness", "parameter_robustness"),
+                    ("sealed holdout", "sealed_holdout"),
+                ):
+                    if reason.casefold().startswith(prefix):
+                        name = check
+                        break
+            if name not in structured_names:
+                yield SearchCheck(
+                    name=name,
+                    metric="unparsed",
+                    unit=None,
+                    comparison=None,
+                    threshold=None,
+                    value=None,
+                    passed=None,
+                    margin=None,
+                    check_status="failed",
+                    fold_number=fold_number,
+                )
+
+
 def _search_checks(genome: StrategyGenome) -> Iterator[SearchCheck]:
     folds = {fold.fold_index: fold for fold in genome.validation_folds if fold.is_oos}
-    for check in _recorded_walk_forward(genome):
+    walk_forward = list(_recorded_walk_forward(genome))
+    for check in walk_forward:
         name = check["name"]
         status = "passed" if check["passed"] else "failed"
         thresholds = _mapping(check.get("thresholds"))
@@ -1284,7 +1361,9 @@ def _search_checks(genome: StrategyGenome) -> Iterator[SearchCheck]:
         )
 
     dsr = _mapping(genome.validation_dsr)
+    structured_names = set()
     if type(dsr.get("passed")) is bool:
+        structured_names.add("deflated_sharpe")
         probability = _number(dsr.get("probability"))
         status = (
             "unavailable"
@@ -1302,17 +1381,23 @@ def _search_checks(genome: StrategyGenome) -> Iterator[SearchCheck]:
             probability,
             status,
         )
-    yield from _robustness_checks(_mapping(genome.validation_robustness))
+    robustness = _mapping(genome.validation_robustness)
+    if robustness.get("status") in ("passed", "failed", "error"):
+        structured_names.add("parameter_robustness")
+    yield from _robustness_checks(robustness)
 
     holdout = _mapping(genome.validation_holdout)
     status = holdout.get("status")
     if status in ("passed", "failed", "blocked", "error", "unavailable"):
+        structured_names.add("sealed_holdout")
         thresholds = _mapping(holdout.get("thresholds")) or {
             "min_trades": holdout.get("min_trades")
         }
         yield from _search_gate_checks(
             "sealed_holdout", thresholds, _mapping(holdout.get("metrics")), status
         )
+    if not walk_forward:
+        yield from _legacy_search_checks(genome.validation_failures, structured_names)
 
 
 def _fold_evidence(fold: ValidationFold) -> FoldEvidence:
@@ -1793,7 +1878,8 @@ def _search_candidate(row, index, attempted, decisions, status) -> SearchCandida
 def _passing_distance(checks: list[SearchCheck]) -> float | None:
     failed_checks = {check.name for check in checks if check.check_status == "failed"}
     if not failed_checks or any(
-        check.check_status not in ("passed", "failed") for check in checks
+        check.check_status not in ("passed", "failed") or check.metric == "unparsed"
+        for check in checks
     ):
         return None
     deficits: dict[tuple[str, str, str], float] = {}
@@ -1804,6 +1890,7 @@ def _passing_distance(checks: list[SearchCheck]) -> float | None:
             or check.passed is not False
             or check.margin is None
             or check.threshold is None
+            or check.comparison is None
         ):
             continue
         scale = abs(check.threshold) or 1.0
