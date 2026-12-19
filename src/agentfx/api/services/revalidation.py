@@ -26,6 +26,7 @@ from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.gates import GATE_B_THRESHOLDS, evaluate_gate_b
 from agentfx.core.position_sizing import MAX_LEVERAGE, configured_leverage
 from agentfx.core.validation import WalkForwardFold, oos_window
+from agentfx.integrations.revalidation_output import FIDELITY_REPORT_NOTE
 from agentfx.services.backtest import (
     IncompleteCandleWindow,
     VerifiedGap,
@@ -67,6 +68,15 @@ def _candidates(genome_ids: list[str] | None):
         )
     )
     return query if genome_ids is None else query.where(genome.id.in_(genome_ids))
+
+
+def eligible_genome_ids(db: Session, genome_ids: list[str] | None = None) -> list[str]:
+    genome_id = models.StrategyGenome.id
+    return list(
+        db.scalars(
+            _candidates(genome_ids).with_only_columns(genome_id).order_by(genome_id)
+        )
+    )
 
 
 def _original_folds(rows: list[models.ValidationFold]) -> list[WalkForwardFold]:
@@ -755,9 +765,16 @@ def _fidelity_strategy(db, genome, run, old_folds, report):
                 report["attribution_unavailable"] = str(exc)
 
 
-def fidelity_lines(db: Session, genome_ids: list[str] | None = None) -> Iterator[str]:
+def fidelity_lines(
+    db: Session,
+    genome_ids: list[str] | None = None,
+    *,
+    counts: Counter[str] | None = None,
+) -> Iterator[str]:
+    yield FIDELITY_REPORT_NOTE
     rows = db.execute(_candidates(genome_ids).order_by(models.StrategyGenome.id)).all()
-    counts: Counter[str] = Counter()
+    if counts is None:
+        counts = Counter()
     found = set()
     for genome, run, trading in rows:
         genome_id = genome.id
@@ -802,6 +819,7 @@ def fidelity_lines(db: Session, genome_ids: list[str] | None = None) -> Iterator
             }
             line = json.dumps(report)
         counts[report["today_verdict"]] += 1
+        counts["processed"] += 1
         yield (
             f"{genome_id}: stored PASS; original-settings {report['agreement']}; "
             f"today {report['today_verdict']}"
@@ -834,11 +852,7 @@ def revalidate(
     db: Session, *, apply: bool = False, genome_ids: list[str] | None = None
 ) -> int:
     candidate = _candidates(genome_ids)
-    ids = db.scalars(
-        candidate.with_only_columns(models.StrategyGenome.id).order_by(
-            models.StrategyGenome.id
-        )
-    ).all()
+    ids = eligible_genome_ids(db, genome_ids)
     db.rollback()
     counts: Counter[str] = Counter()
     trading_failures = []

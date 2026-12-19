@@ -1,16 +1,18 @@
 """Bounded paper-run reads shared by QA and future evidence endpoints."""
 
+import asyncio
 import base64
 import binascii
 import json
 import logging
 import re
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from math import isfinite
-from threading import BoundedSemaphore, Lock
+from threading import BoundedSemaphore, Event, Lock
 from typing import Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -35,10 +37,14 @@ from agentfx.api.models import (
     Trade,
     ValidationFold,
 )
-from agentfx.api.services.revalidation import fidelity_lines
+from agentfx.api.services.revalidation import eligible_genome_ids, fidelity_lines
 from agentfx.core.dsl.grammar import StrategySpec
 from agentfx.core.stop_attribution import BrokerStopKind, StopApplied, attribute_stop
 from agentfx.integrations import deployment_history
+from agentfx.integrations.revalidation_output import (
+    REVALIDATION_BATCH_SIZE,
+    REVALIDATION_HEARTBEAT,
+)
 from agentfx.services.log_redaction import redact
 from agentfx.services.paper_runner import _count_bars_since, pip_size_for_pair
 from agentfx.services.platform_warnings import LOG_RETENTION
@@ -82,6 +88,7 @@ _BACKEND_DEPLOY_FAILURES = {
 _CLOSE_LOG_WINDOW = timedelta(minutes=1)
 _FOLD_FLOOR_FLAG_START = datetime(2026, 12, 6, tzinfo=UTC)
 _REVALIDATION_LOCK = Lock()
+_REVALIDATION_HEARTBEAT_SECONDS = 10
 _EXIT_REASONS = (
     "stop",
     "target",
@@ -520,13 +527,19 @@ def _time_bounds(
 
 
 @contextmanager
-def _read_session(engine: Engine) -> Iterator[Session]:
+def _read_session(engine: Engine, *, replay: bool = False) -> Iterator[Session]:
     if engine.dialect.name == "postgresql":
         with Session(engine) as db, db.begin():
-            db.execute(
-                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-            )
-            db.execute(text("SET LOCAL statement_timeout = '3s'"))
+            if replay:
+                db.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED, READ ONLY")
+                )
+                db.execute(text("SET LOCAL statement_timeout = '60s'"))
+            else:
+                db.execute(
+                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                )
+                db.execute(text("SET LOCAL statement_timeout = '3s'"))
             yield db
     elif engine.dialect.name == "sqlite":
         with engine.connect() as connection:
@@ -553,12 +566,16 @@ def _audit(
     count: int,
     evidence_ids: list[str],
     result: Outcome,
+    outcome: dict | None = None,
 ) -> None:
+    question = {"endpoint": endpoint, "filters": filters}
+    if outcome is not None:
+        question["outcome"] = outcome
     with Session(engine) as db, db.begin():
         db.add(
             EvidenceCall(
                 agent=agent,
-                question={"endpoint": endpoint, "filters": filters},
+                question=question,
                 run_id=run_id,
                 item_count=count,
                 evidence_ids=evidence_ids[:10],
@@ -1175,27 +1192,96 @@ class EvidenceQueries:
         self._engine = engine
         self._agent = agent
 
-    def revalidation(self, genome_ids: list[str] | None) -> Iterator[str]:
+    def revalidation_ids(self) -> list[str]:
+        with _read_session(self._engine, replay=True) as db:
+            ids = eligible_genome_ids(db)
+        _audit(
+            self._engine,
+            agent=self._agent,
+            endpoint="revalidation",
+            filters={},
+            run_id=None,
+            count=len(ids),
+            evidence_ids=ids,
+            result="ok",
+            outcome={"result": "listed"},
+        )
+        return ids
+
+    def _audit_replay(self, genome_ids: list[str], counts: Counter[str], status: str):
+        _audit(
+            self._engine,
+            agent=self._agent,
+            endpoint="revalidation",
+            filters={"genome_ids": genome_ids},
+            run_id=None,
+            count=counts["processed"],
+            evidence_ids=[],
+            result="ok" if status == "ok" else "refused",
+            outcome={"result": status, "errors": counts["error"]},
+        )
+
+    async def revalidation(self, genome_ids: list[str]) -> AsyncIterator[str]:
+        if not 1 <= len(genome_ids) <= REVALIDATION_BATCH_SIZE:
+            raise ValueError("Expected a bounded batch of revalidation IDs")
         if not _REVALIDATION_LOCK.acquire(blocking=False):
+            await asyncio.to_thread(self._audit_replay, genome_ids, Counter(), "busy")
             yield "Replay not started: another fidelity run is in progress.\n"
             return
+
+        loop = asyncio.get_running_loop()
+        lines: asyncio.Queue[str | None] = asyncio.Queue()
+        disconnected = Event()
+
+        def send(line: str | None):
+            if not disconnected.is_set():
+                loop.call_soon_threadsafe(lines.put_nowait, line)
+
+        def replay():
+            counts: Counter[str] = Counter()
+            status = "incomplete"
+            summary = None
+            try:
+                with _read_session(self._engine, replay=True) as db:
+                    for line in fidelity_lines(db, genome_ids, counts=counts):
+                        if disconnected.is_set():
+                            break
+                        if line.startswith("Dry run:"):
+                            summary = line
+                        else:
+                            send(line)
+                if summary and not disconnected.is_set():
+                    status = "error" if counts["error"] else "ok"
+            except Exception as exc:
+                send(f"Replay interrupted ({type(exc).__name__}).")
+            finally:
+                try:
+                    self._audit_replay(genome_ids, counts, status)
+                    if status in ("ok", "error"):
+                        send(summary)
+                except Exception as exc:
+                    send(f"Replay audit failed ({type(exc).__name__}).")
+                finally:
+                    _REVALIDATION_LOCK.release()
+                    send(None)
+
+        worker = asyncio.create_task(asyncio.to_thread(replay))
         try:
-            _audit(
-                self._engine,
-                agent=self._agent,
-                endpoint="revalidation",
-                filters={"genome_ids": genome_ids},
-                run_id=None,
-                count=0,
-                evidence_ids=[],
-                result="ok",
-            )
             yield "Read-only validation fidelity replay started.\n"
-            with _read_session(self._engine) as db:
-                for line in fidelity_lines(db, genome_ids):
-                    yield line + "\n"
+            while True:
+                try:
+                    line = await asyncio.wait_for(
+                        lines.get(), timeout=_REVALIDATION_HEARTBEAT_SECONDS
+                    )
+                except TimeoutError:
+                    yield REVALIDATION_HEARTBEAT + "\n"
+                    continue
+                if line is None:
+                    await worker
+                    break
+                yield line + "\n"
         finally:
-            _REVALIDATION_LOCK.release()
+            disconnected.set()
 
     def _answer(
         self,

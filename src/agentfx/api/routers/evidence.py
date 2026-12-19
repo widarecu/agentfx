@@ -8,7 +8,7 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 from pydantic import StringConstraints
 
@@ -17,6 +17,7 @@ from agentfx.api.core.database import engine
 from agentfx.api.models import RunStatus
 from agentfx.api.services import evidence
 from agentfx.integrations.deployment_history import DeploymentHistoryUnavailable
+from agentfx.integrations.revalidation_output import REVALIDATION_BATCH_SIZE
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -80,14 +81,20 @@ def revalidation(
     request: Request,
     queries: Queries,
     genome_ids: Annotated[
-        list[GenomeID] | None, Query(min_length=1, max_length=100)
+        list[GenomeID] | None, Query(min_length=1, max_length=REVALIDATION_BATCH_SIZE)
     ] = None,
-) -> StreamingResponse:
+) -> Response:
     if set(request.query_params) - {"genome_ids"}:
         raise evidence.InvalidEvidenceQuery(
             "Only genome_ids can be supplied to revalidation."
         )
-    return StreamingResponse(queries.revalidation(genome_ids), media_type="text/plain")
+    if genome_ids is None:
+        return JSONResponse({"genome_ids": queries.revalidation_ids()})
+    return StreamingResponse(
+        queries.revalidation(genome_ids),
+        media_type="text/plain",
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @dataclass

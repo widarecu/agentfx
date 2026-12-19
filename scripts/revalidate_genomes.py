@@ -1,4 +1,9 @@
-"""Replay validation on passing genomes trading on paper or in the queue."""
+"""Replay validation on passing genomes trading on paper or in the queue.
+
+For staging, run the read-only evidence command and post its dry-run report
+before requesting any changes. See planning/runbooks/revalidation.md for the
+operator workflow, including Wilson's approval required before any apply.
+"""
 
 import argparse
 

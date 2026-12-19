@@ -2,6 +2,7 @@ import json
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from scripts import afx, revalidate_genomes
@@ -25,6 +26,7 @@ from agentfx.api.services.paper import list_approval_queue_for_user
 from agentfx.api.services.verified_gap import VerifiedGapService
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 from agentfx.core.position_sizing import MAX_LEVERAGE
+from agentfx.integrations.revalidation_output import REVALIDATION_HEARTBEAT
 from agentfx.services import backtest as bt_module
 
 OLD = datetime(2024, 1, 1, tzinfo=UTC)
@@ -88,6 +90,69 @@ def test_fidelity_cli_prints_complete_report_and_fails_on_strategy_errors(
     assert capsys.readouterr().out == output
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [None, "strategy error", "no summary", "missing record", "duplicate record"],
+)
+def test_evidence_cli_discovers_and_batches_all_strategies(
+    monkeypatch, capsys, failure
+):
+    all_ids = [f"id-{i}" for i in range(73)]
+    calls = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            batch = parse_qs(urlsplit(request.full_url).query).get("genome_ids", [])
+            calls.append(batch)
+            if not batch:
+                return BytesIO(json.dumps({"genome_ids": all_ids}).encode())
+            first_batch = batch[0] == all_ids[0]
+            error = first_batch and failure == "strategy error"
+            records = [
+                {
+                    "genome_id": gid,
+                    "today_verdict": "error" if error and not i else "pass",
+                }
+                for i, gid in enumerate(batch)
+            ]
+            if first_batch and failure == "missing record":
+                records.pop()
+            if first_batch and failure == "duplicate record":
+                records.append(records[-1])
+            lines = [
+                REVALIDATION_HEARTBEAT,
+                *(json.dumps(record) for record in records),
+            ]
+            if not (first_batch and failure == "no summary"):
+                lines.extend(
+                    [
+                        f"Dry run: {len(batch) - error} pass, 0 fail, 0 not checked, {int(error)} errors.",
+                        REVALIDATION_HEARTBEAT,
+                    ]
+                )
+            return BytesIO(("\n".join(lines) + "\n").encode())
+
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "test-key")
+    monkeypatch.delenv("AFX_EVIDENCE_URL", raising=False)
+    monkeypatch.setattr(afx, "build_opener", lambda *args: Opener())
+    assert afx.main(["evidence", "revalidation"]) == (
+        afx.EXIT_ERROR if failure else afx.EXIT_OK
+    )
+    assert calls == [[], *(all_ids[i : i + 5] for i in range(0, 73, 5))]
+    captured = capsys.readouterr()
+    assert all_ids[-1] in captured.out
+    assert REVALIDATION_HEARTBEAT not in captured.out
+    assert ("incomplete" in captured.err) == (
+        failure in {"no summary", "missing record", "duplicate record"}
+    )
+
+
+def test_fidelity_discovery_uses_the_replay_candidate_set(setup):
+    db, _, calls = setup
+    assert job.eligible_genome_ids(db) == ["pass", "queued-fail", "trading-fail"]
+    assert calls == []
+
+
 def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):
     db, writes, _ = setup
     genome = db.get(models.StrategyGenome, "pass")
@@ -111,6 +176,8 @@ def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):
 
     monkeypatch.setattr(job, "run_backtest_from_db", backtest)
     lines = list(job.fidelity_lines(db, ["pass"]))
+    assert "merge dates" in lines[0] and "not from a recorded build" in lines[0]
+    assert "agreement" in lines[0] and "not the largest cause" in lines[0]
     report = json.loads(next(line for line in lines if line.startswith("{")))
     assert report["agreement"] == "match"
     assert report["today_verdict"] == "fail"

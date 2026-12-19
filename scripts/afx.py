@@ -61,7 +61,12 @@ from agentfx.integrations import claim_store  # noqa: E402
 from agentfx.integrations import delivery_reconcile as dr  # noqa: E402
 from agentfx.integrations import deploy_sync as ds  # noqa: E402
 from agentfx.integrations import linear_delivery  # noqa: E402
-from agentfx.integrations.revalidation_output import fidelity_error_count  # noqa: E402
+from agentfx.integrations.revalidation_output import (  # noqa: E402
+    FIDELITY_REPORT_NOTE,
+    REVALIDATION_BATCH_SIZE,
+    REVALIDATION_HEARTBEAT,
+    fidelity_error_count,
+)
 
 EXIT_OK = 0
 EXIT_REFUSED = 1
@@ -69,6 +74,7 @@ EXIT_ERROR = 2
 
 OUTCOMES = ("success", "failure", "skipped", "cancelled", "")
 _STAGING_EVIDENCE_URL = "https://agentfx-staging.up.railway.app"
+_REVALIDATION_ID_PATTERN = r"[A-Za-z0-9_][A-Za-z0-9_-]{0,119}"
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -159,35 +165,94 @@ def _add_evidence_pagination(parser: argparse.ArgumentParser) -> None:
 
 
 def _revalidation_id(value: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,119}", value):
+    if not re.fullmatch(_REVALIDATION_ID_PATTERN, value):
         raise argparse.ArgumentTypeError("expected a strategy genome ID")
     return value
 
 
-def _stream_revalidation(response, key: str) -> int:
+def _stream_revalidation(
+    response, key: str, expected_ids: list[str] | None = None
+) -> int:
     complete = False
     errors = 0
+    record_errors = 0
+    seen = set()
+    invalid_records = False
     for raw in response:
         line = raw.decode("utf-8")
         if key in line:
             raise ValueError
+        if line == REVALIDATION_HEARTBEAT + "\n":
+            continue
         complete = line.startswith("Dry run:") and line.endswith("\n")
         if complete:
             errors = fidelity_error_count(line)
         print(line, end="", flush=True)
+        if expected_ids is not None and line.startswith("{"):
+            try:
+                record = json.loads(line)
+            except ValueError:
+                invalid_records = True
+                continue
+            genome_id = record.get("genome_id")
+            if not isinstance(genome_id, str) or genome_id in seen:
+                invalid_records = True
+            else:
+                seen.add(genome_id)
+            if record.get("today_verdict") == "error":
+                record_errors += 1
     if not complete:
         print(
             "afx evidence: incomplete revalidation (missing Dry run: summary)",
             file=sys.stderr,
         )
         return EXIT_ERROR
-    if errors:
+    if expected_ids is not None and (invalid_records or seen != set(expected_ids)):
+        print(
+            "afx evidence: incomplete revalidation (unexpected strategy records)",
+            file=sys.stderr,
+        )
+        return EXIT_ERROR
+    if errors := max(errors, record_errors):
         print(
             f"afx evidence: revalidation reported {errors} strategy error(s)",
             file=sys.stderr,
         )
         return EXIT_ERROR
     return EXIT_OK
+
+
+def _read_revalidation(opener, url: str, key: str, genome_ids: list[str] | None) -> int:
+    headers = {"X-AFX-Evidence-Key": key}
+    if genome_ids is None:
+        with opener.open(Request(url, headers=headers), timeout=60) as response:
+            payload = json.load(response)
+        if not isinstance(payload, dict) or key in json.dumps(payload):
+            raise ValueError
+        genome_ids = payload.get("genome_ids")
+        if not isinstance(genome_ids, list) or any(
+            not isinstance(genome_id, str)
+            or not re.fullmatch(_REVALIDATION_ID_PATTERN, genome_id)
+            for genome_id in genome_ids
+        ):
+            raise ValueError
+    genome_ids = list(dict.fromkeys(genome_ids))
+    if not genome_ids:
+        print(FIDELITY_REPORT_NOTE)
+        print(
+            "Dry run: 0 pass, 0 fail, 0 not checked, 0 errors. No validation results changed."
+        )
+        return EXIT_OK
+    result = EXIT_OK
+    for start in range(0, len(genome_ids), REVALIDATION_BATCH_SIZE):
+        batch = genome_ids[start : start + REVALIDATION_BATCH_SIZE]
+        query = urlencode({"genome_ids": batch}, doseq=True)
+        with opener.open(
+            Request(f"{url}?{query}", headers=headers), timeout=600
+        ) as response:
+            if _stream_revalidation(response, key, batch) != EXIT_OK:
+                result = EXIT_ERROR
+    return result
 
 
 class _NoEvidenceRedirects(HTTPRedirectHandler):
@@ -223,8 +288,6 @@ def _read_evidence(args: argparse.Namespace) -> int:
     }
     url = f"{base_url.rstrip('/')}/api/v1/evidence{path}"
     replay = args.action == "revalidation"
-    if replay and args.genome_ids:
-        filters["genome_ids"] = args.genome_ids
     if filters:
         url += "?" + urlencode(filters, doseq=True)
     try:
@@ -248,15 +311,15 @@ def _read_evidence(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return EXIT_ERROR
-        request = Request(url, headers={"X-AFX-Evidence-Key": key}, method="GET")
         opener = (
             build_opener(_NoEvidenceRedirects(), ProxyHandler({}))
             if local_http
             else build_opener(_NoEvidenceRedirects())
         )
-        with opener.open(request, timeout=600 if replay else 15) as response:
-            if replay:
-                return _stream_revalidation(response, key)
+        if replay:
+            return _read_revalidation(opener, url, key, args.genome_ids)
+        request = Request(url, headers={"X-AFX-Evidence-Key": key}, method="GET")
+        with opener.open(request, timeout=15) as response:
             answer = json.dumps(json.load(response), ensure_ascii=False)
         if key in answer:
             raise ValueError

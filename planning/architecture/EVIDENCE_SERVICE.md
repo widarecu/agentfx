@@ -108,9 +108,22 @@ One module, the **query layer** (`src/agentfx/api/services/evidence.py`), holds 
 
 ### Validation fidelity dry run
 
-Run `python3 scripts/afx.py evidence revalidation --genome-ids ID1 ID2` with the existing evidence key. Omit the list to replay all eligible strategies. The backend streams one JSON record per strategy from the read-only `GET /revalidation` route, plus progress and a final `Dry run:` summary. An unexpected per-strategy error is reported and counted separately from pass, fail, and not checked. The CLI prints the full report and exits nonzero if any strategy errored. Redirect stdout to a file to keep the full output. If a deploy or disconnect interrupts the run, the command reports incomplete and exits nonzero; rerun, or request smaller lists. A second simultaneous request does not start another run in the same process; this guard is not shared across workers or replicas.
+Run `python3 scripts/afx.py evidence revalidation --genome-ids ID1 ID2` with
+the existing evidence key. With no IDs, `GET /revalidation` lists eligible IDs
+without replaying them. The CLI submits the IDs in sequential batches of at most
+five. Each batch streams progress, one JSON record per ID, and a final
+`Dry run:` summary. After ten seconds without output it emits a heartbeat to
+keep the connection active; the CLI omits heartbeats from its report. Missing
+records or summaries, transport failures and strategy errors make the command
+exit nonzero. See the [operator runbook](../runbooks/revalidation.md).
 
-This uses the existing evidence identity, not a deploy token, shell, or database credential. The endpoint accepts only a list of strategy IDs and does not expose apply. It records the same request audit as other evidence reads; it does not change strategies or validation results.
+This uses the existing evidence identity, not a deploy token, shell, or database
+credential. It exposes no apply operation. Replay uses a separate read-only
+transaction policy with a 60-second statement timeout and no fixed batch
+snapshot. A second simultaneous batch in the same process is refused; this
+guard is not shared across workers or replicas. The audit records the batch
+outcome, strategies processed and strategy errors, or the busy refusal. It does
+not change strategies or validation results.
 
 The report compares all five stored fold metrics to the replay using the original settings: exactly for trade count, within an absolute `0.000001` for the other metrics (floating-point noise, not a trading tolerance). Stored net profit is blank because the original fold rows did not save it. The replay uses the current candle and financing data, not a historical snapshot. For a matching replay, the report isolates the first failure in a declared sequence: drawdown interpretation, execution changes, leverage, growth override, then the fold floor and today's Deflated Sharpe, robustness and holdout checks. It does not attribute a failure to a rule if the original metrics do not match.
 
