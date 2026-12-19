@@ -372,7 +372,11 @@ class CompiledDSLStrategy(Strategy):
         self.exit_prices_by_ts: dict[pd.Timestamp, float] = {}
 
     def generate_signals(
-        self, df: pd.DataFrame, *, execute_bar: BarExecution | None = None
+        self,
+        df: pd.DataFrame,
+        *,
+        execute_bar: BarExecution | None = None,
+        wick_gap_fills: bool = True,
     ) -> pd.Series:
         raw_pos = self.raw_entry_signals(df).to_numpy()
         close = df["close"].to_numpy()
@@ -380,7 +384,9 @@ class CompiledDSLStrategy(Strategy):
         # available on OHLC DataFrames — pass them unconditionally.
         high = df["high"].to_numpy() if "high" in df.columns else None
         low = df["low"].to_numpy() if "low" in df.columns else None
-        open_ = df["open"].to_numpy() if "open" in df.columns else None
+        open_ = (
+            df["open"].to_numpy() if wick_gap_fills and "open" in df.columns else None
+        )
         final, exit_reasons_by_idx, exit_prices_by_idx = _apply_exits(
             raw_pos,
             close,

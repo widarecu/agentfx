@@ -1,31 +1,33 @@
-import importlib.util
+import json
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from io import BytesIO
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from scripts import afx, revalidate_genomes
 from sqlalchemy import create_engine, event, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from agentfx.agents import validator as validator_module
 from agentfx.agents.validator import _default_backtest_fn
 from agentfx.api import models
 from agentfx.api.core import database
 from agentfx.api.core.config import settings
 from agentfx.api.core.database import Base
+from agentfx.api.services import revalidation as job
 from agentfx.api.services.evolution import (
     generate_validation_fold_id,
     holdout_spec_key,
+    override_validator_verdict,
 )
 from agentfx.api.services.paper import list_approval_queue_for_user
 from agentfx.api.services.verified_gap import VerifiedGapService
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
+from agentfx.core.position_sizing import MAX_LEVERAGE
+from agentfx.integrations.revalidation_output import REVALIDATION_HEARTBEAT
 from agentfx.services import backtest as bt_module
-
-_SCRIPT = Path(__file__).resolve().parents[3] / "scripts" / "revalidate_genomes.py"
-_spec = importlib.util.spec_from_file_location("revalidate_genomes", _SCRIPT)
-assert _spec is not None and _spec.loader is not None
-job = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(job)
 
 OLD = datetime(2024, 1, 1, tzinfo=UTC)
 START = datetime(2022, 1, 1, tzinfo=UTC)
@@ -40,6 +42,340 @@ METRICS = {
     "n_trades": 310,
     "cagr": 0.4,
 }
+
+
+@pytest.mark.parametrize("args", [["--apply"], ["--genome-ids", "--apply"]])
+def test_evidence_cli_rejects_apply(args):
+    with pytest.raises(SystemExit, match="2"):
+        afx.main(["evidence", "revalidation", *args])
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        (b'{"genome_id":"g"}\nDry run: 1 pass\n', afx.EXIT_OK),
+        (b'{"genome_id":"g"}\n', afx.EXIT_ERROR),
+        (b"Dry run: truncated", afx.EXIT_ERROR),
+    ],
+)
+def test_evidence_cli_requires_complete_summary(output, expected, capsys):
+    assert afx._stream_revalidation(BytesIO(output), "test-key") == expected
+    captured = capsys.readouterr()
+    assert captured.out == output.decode()
+    assert ("incomplete" in captured.err) == (expected == afx.EXIT_ERROR)
+
+
+@pytest.mark.parametrize(("errors", "passes"), [(0, 2), (1, 1), (2, 0)])
+def test_fidelity_cli_prints_complete_report_and_fails_on_strategy_errors(
+    errors, passes, monkeypatch, capsys
+):
+    lines = [
+        *(json.dumps({"today_verdict": "error"}) for _ in range(errors)),
+        *(json.dumps({"today_verdict": "pass"}) for _ in range(passes)),
+        f"Dry run: {passes} pass, 0 fail, 0 not checked, {errors} errors. No validation results changed.",
+    ]
+    output = "\n".join(lines) + "\n"
+    assert afx._stream_revalidation(BytesIO(output.encode()), "test-key") == (
+        afx.EXIT_ERROR if errors else afx.EXIT_OK
+    )
+    remote = capsys.readouterr()
+    assert remote.out == output
+    assert ("strategy error(s)" in remote.err) == bool(errors)
+    assert "incomplete" not in remote.err
+
+    monkeypatch.setattr(revalidate_genomes, "SessionLocal", nullcontext)
+    monkeypatch.setattr(revalidate_genomes, "fidelity_lines", lambda *_: iter(lines))
+    monkeypatch.setattr("sys.argv", ["revalidate_genomes.py", "--fidelity"])
+    assert revalidate_genomes.main() == int(errors > 0)
+    assert capsys.readouterr().out == output
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [None, "strategy error", "no summary", "missing record", "duplicate record"],
+)
+def test_evidence_cli_discovers_and_batches_all_strategies(
+    monkeypatch, capsys, failure
+):
+    all_ids = [f"id-{i}" for i in range(73)]
+    calls = []
+
+    class Opener:
+        def open(self, request, *, timeout):
+            batch = parse_qs(urlsplit(request.full_url).query).get("genome_ids", [])
+            calls.append(batch)
+            if not batch:
+                return BytesIO(json.dumps({"genome_ids": all_ids}).encode())
+            first_batch = batch[0] == all_ids[0]
+            error = first_batch and failure == "strategy error"
+            records = [
+                {
+                    "genome_id": gid,
+                    "today_verdict": "error" if error and not i else "pass",
+                }
+                for i, gid in enumerate(batch)
+            ]
+            if first_batch and failure == "missing record":
+                records.pop()
+            if first_batch and failure == "duplicate record":
+                records.append(records[-1])
+            lines = [
+                REVALIDATION_HEARTBEAT,
+                *(json.dumps(record) for record in records),
+            ]
+            if not (first_batch and failure == "no summary"):
+                lines.extend(
+                    [
+                        f"Dry run: {len(batch) - error} pass, 0 fail, 0 not checked, {int(error)} errors.",
+                        REVALIDATION_HEARTBEAT,
+                    ]
+                )
+            return BytesIO(("\n".join(lines) + "\n").encode())
+
+    monkeypatch.setenv("AFX_EVIDENCE_KEY", "test-key")
+    monkeypatch.delenv("AFX_EVIDENCE_URL", raising=False)
+    monkeypatch.setattr(afx, "build_opener", lambda *args: Opener())
+    assert afx.main(["evidence", "revalidation"]) == (
+        afx.EXIT_ERROR if failure else afx.EXIT_OK
+    )
+    assert calls == [[], *(all_ids[i : i + 5] for i in range(0, 73, 5))]
+    captured = capsys.readouterr()
+    assert all_ids[-1] in captured.out
+    assert REVALIDATION_HEARTBEAT not in captured.out
+    assert ("incomplete" in captured.err) == (
+        failure in {"no summary", "missing record", "duplicate record"}
+    )
+
+
+def test_fidelity_discovery_uses_the_replay_candidate_set(setup):
+    db, _, calls = setup
+    assert job.eligible_genome_ids(db) == ["pass", "queued-fail", "trading-fail"]
+    assert calls == []
+
+
+def test_fidelity_reports_all_periods_and_isolates_leverage(setup, monkeypatch):
+    db, writes, _ = setup
+    genome = db.get(models.StrategyGenome, "pass")
+    genome.validation_failures = []
+    genome.validation_robustness = None
+    for fold in db.scalars(
+        select(models.ValidationFold).where(models.ValidationFold.genome_id == "pass")
+    ):
+        for name, value in METRICS.items():
+            setattr(fold, name, value)
+    db.commit()
+    writes.clear()
+    original_calls = []
+
+    def backtest(**kwargs):
+        original_calls.append(kwargs)
+        metrics = {**METRICS, "net_pnl_dollars": 42}
+        if kwargs["leverage"] == 30:
+            metrics["sharpe"] = 0.5
+        return {"metrics": metrics}
+
+    monkeypatch.setattr(job, "run_backtest_from_db", backtest)
+    lines = list(job.fidelity_lines(db, ["pass"]))
+    assert "merge dates" in lines[0] and "not from a recorded build" in lines[0]
+    assert "agreement" in lines[0] and "not the largest cause" in lines[0]
+    report = json.loads(next(line for line in lines if line.startswith("{")))
+    assert report["agreement"] == "match"
+    assert report["today_verdict"] == "fail"
+    assert report["first_failing_change"] == "leverage"
+    assert report["inputs"]["original"]["leverage"]["value"] == 50
+    assert report["inputs"]["today"]["leverage"]["value"] == 30
+    assert len(report["periods"]) == 2
+    for period in report["periods"]:
+        assert period["metrics"]["sharpe"] == {
+            "stored": 2.0,
+            "original": 2.0,
+            "today": 0.5,
+            "agrees": True,
+        }
+        assert period["metrics"]["net_pnl_dollars"] == {
+            "stored": None,
+            "original": 42,
+            "today": 42,
+            "agrees": None,
+        }
+    assert any(call.get("catastrophic_min_hold") is False for call in original_calls)
+    assert lines[-1].startswith("Dry run: 0 pass, 1 fail, 0 not checked, 0 errors.")
+    assert writes == []
+
+
+def test_fidelity_does_not_call_mismatched_replay_an_explained_failure(
+    setup, monkeypatch
+):
+    db, _, _ = setup
+    monkeypatch.setattr(
+        job, "run_backtest_from_db", lambda **kwargs: {"metrics": METRICS}
+    )
+    lines = list(job.fidelity_lines(db, ["pass", "not-found"]))
+    mismatch, missing = (json.loads(line) for line in lines if line.startswith("{"))
+    assert mismatch["agreement"] == "mismatch"
+    assert mismatch["first_failing_change"] is None
+    assert mismatch["periods"][0]["metrics"]["sharpe"]["agrees"] is False
+    assert missing["today_verdict"] == "not checked"
+
+
+def test_fidelity_does_not_disclose_imported_failure_messages(setup):
+    db, _, calls = setup
+    db.get(models.EvolutionRun, "evolution").imported_from_run_id = "other-run"
+    db.get(models.StrategyGenome, "pass").validation_failures = ["private import text"]
+    db.commit()
+
+    lines = list(job.fidelity_lines(db, ["pass"]))
+    report = json.loads(next(line for line in lines if line.startswith("{")))
+    assert report["today_verdict"] == "not checked"
+    assert report["stored"]["failures"] is None
+    assert all("private import text" not in line for line in lines)
+    assert calls == []
+
+
+def test_revalidation_uses_max_leverage_under_today_rules(setup, monkeypatch):
+    db, _, _ = setup
+    run = db.get(models.EvolutionRun, "evolution")
+    run.config_json = {**run.config_json, "leverage": 12}
+    db.commit()
+    leverages = []
+
+    def backtest(**kwargs):
+        leverages.append(kwargs["leverage"])
+        return {"metrics": METRICS}
+
+    monkeypatch.setattr(job, "run_backtest_from_db", backtest)
+    report = json.loads(
+        next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
+    )
+    assert report["inputs"]["today"]["leverage"]["value"] == MAX_LEVERAGE
+    assert (
+        "Configured leverage differs" in report["inputs"]["today"]["leverage"]["note"]
+    )
+    assert report["inputs"]["today"]["configured_leverage"]["value"] == 12
+    assert report["inputs"]["original"]["leverage"]["value"] == 12
+    assert set(leverages) == {12, MAX_LEVERAGE}
+
+    leverages.clear()
+    assert job.revalidate(db, apply=False, genome_ids=["pass"]) == 0
+    assert set(leverages) == {MAX_LEVERAGE}
+
+
+@pytest.mark.parametrize(
+    "failure", ["today gates", "trial count", "nonfinite evidence"]
+)
+def test_fidelity_continues_after_one_strategy_errors(setup, monkeypatch, failure):
+    db, writes, _ = setup
+    if failure == "nonfinite evidence":
+        db.get(models.StrategyGenome, "pass").validation_robustness = {
+            "score": float("nan")
+        }
+        db.commit()
+    elif failure == "trial count":
+        trial_count = job._trial_count
+        first_call = True
+
+        def broken_trial_count(*args):
+            nonlocal first_call
+            if first_call:
+                first_call = False
+                raise RuntimeError("trial count failed")
+            return trial_count(*args)
+
+        monkeypatch.setattr(job, "_trial_count", broken_trial_count)
+    else:
+        today_gates = job._today_gates
+
+        def broken_today_gates(db, genome, *args, **kwargs):
+            if genome.id == "pass":
+                raise RuntimeError("today's gates failed")
+            return today_gates(db, genome, *args, **kwargs)
+
+        monkeypatch.setattr(job, "_today_gates", broken_today_gates)
+    writes.clear()
+
+    lines = list(job.fidelity_lines(db, ["pass", "queued-fail"]))
+    failed, following = (json.loads(line) for line in lines if line.startswith("{"))
+    assert failed["genome_id"] == "pass"
+    assert failed["today_verdict"] == "error"
+    assert "Unexpected fidelity replay error" in failed["reason"]
+    assert following["genome_id"] == "queued-fail"
+    assert following["today_verdict"] == "fail"
+    assert lines[-1].startswith("Dry run: 0 pass, 1 fail, 0 not checked, 1 errors.")
+    assert writes == []
+
+
+@pytest.mark.parametrize("stored_gate", ["failures", "robustness", "holdout"])
+def test_fidelity_does_not_attribute_an_overridden_verdict(
+    setup, monkeypatch, stored_gate
+):
+    db, _, _ = setup
+    genome = db.get(models.StrategyGenome, "pass")
+    genome.validator_passed = False
+    genome.validation_failures = []
+    genome.validation_robustness = None
+    setattr(
+        genome,
+        f"validation_{stored_gate}",
+        ["Original validation failed"]
+        if stored_gate == "failures"
+        else {"status": "failed"},
+    )
+    for fold in genome.validation_folds:
+        for name, value in METRICS.items():
+            setattr(fold, name, value)
+    override_validator_verdict(
+        db,
+        genome_id=genome.id,
+        new_value=True,
+        reason="Manual approval",
+        actor_user=models.User(id=1, email="admin@example.test"),
+    )
+
+    def backtest(**kwargs):
+        return {
+            "metrics": {**METRICS, "sharpe": 0.5 if kwargs["leverage"] == 30 else 2.0}
+        }
+
+    monkeypatch.setattr(job, "run_backtest_from_db", backtest)
+    report = json.loads(
+        next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
+    )
+    assert report["stored"]["passed"] is True
+    assert report["agreement"] == "match"
+    assert report["today_verdict"] == "fail"
+    assert report["first_failing_change"] is None
+    assert (
+        report["attribution_unavailable"]
+        == "Stored validation evidence does not show an original pass"
+    )
+
+
+def test_fidelity_isolates_changed_dsr_trial_count(setup, monkeypatch):
+    db, _, _ = setup
+    genome = db.get(models.StrategyGenome, "pass")
+    genome.validation_failures = []
+    genome.validation_robustness = None
+    genome.validation_dsr = {"trial_count": 1, "threshold": 0.95, "passed": True}
+    run = db.get(models.EvolutionRun, "evolution")
+    run.config_json = {**run.config_json, "leverage": 30}
+    for fold in genome.validation_folds:
+        for name, value in METRICS.items():
+            setattr(fold, name, value)
+    db.commit()
+    monkeypatch.setattr(
+        validator_module,
+        "deflated_sharpe",
+        lambda sample, *, trial_count, threshold: (
+            0.96 if trial_count == 1 else 0.01,
+            3,
+        ),
+    )
+    report = json.loads(
+        next(line for line in job.fidelity_lines(db, ["pass"]) if line.startswith("{"))
+    )
+    assert report["first_failing_change"] == "Deflated Sharpe trial count"
+    assert report["inputs"]["original"]["trial_count"]["value"] == 1
+    assert report["inputs"]["today"]["trial_count"]["value"] > 1
 
 
 @pytest.fixture

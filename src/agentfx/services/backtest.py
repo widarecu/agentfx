@@ -635,10 +635,19 @@ def _simulate_signals(
     leverage: int,
     spread_pips: float,
     slippage_pips: float,
+    *,
+    catastrophic_min_hold: bool = True,
+    wick_gap_fills: bool = True,
 ) -> tuple[PolicyResult, pd.Series, pd.Series, _MinimumHoldExecution | None]:
+    if not wick_gap_fills and not isinstance(strategy, CompiledDSLStrategy):
+        raise ValueError("wick_gap_fills=False applies only to DSL strategies")
     financing = _lookup_financing_rates(instrument)
     execution = None
-    if isinstance(strategy, CompiledDSLStrategy) and strategy.spec.exit.min_hold_bars:
+    if (
+        catastrophic_min_hold
+        and isinstance(strategy, CompiledDSLStrategy)
+        and strategy.spec.exit.min_hold_bars
+    ):
         execution = _MinimumHoldExecution(
             df,
             strategy,
@@ -650,13 +659,20 @@ def _simulate_signals(
             slippage_pips,
             financing,
         )
-        signals = strategy.generate_signals(df, execute_bar=execution.step).astype(
-            float
-        )
+        signals = strategy.generate_signals(
+            df,
+            execute_bar=execution.step,
+            **({"wick_gap_fills": False} if not wick_gap_fills else {}),
+        ).astype(float)
         result = execution.policy.result(signals)
         swap_ret = pd.Series(execution.swaps, index=df.index, dtype=float)
     else:
-        result = apply_policies(strategy.generate_signals(df), df["close"], policy)
+        signals = (
+            strategy.generate_signals(df, wick_gap_fills=wick_gap_fills)
+            if not wick_gap_fills
+            else strategy.generate_signals(df)
+        )
+        result = apply_policies(signals, df["close"], policy)
         signals = result.adjusted_signals
         swap_ret = compute_swap_returns(df, signals, *financing)
 
@@ -1308,6 +1324,9 @@ def run_backtest_from_db(
     require_complete_coverage: bool = False,
     *,
     on_verified_gap: Callable[[VerifiedGap], None] | None = None,
+    catastrophic_min_hold: bool = True,
+    wick_gap_fills: bool = True,
+    wick_spread_triggers: bool = True,
 ) -> dict[str, Any]:
     """Run backtest using candle data from PostgreSQL database.
 
@@ -1331,6 +1350,8 @@ def run_backtest_from_db(
         position_size: Position size in units (10000 = 0.1 lot)
         require_complete_coverage: Refuse windows with unexplained OANDA candle gaps.
         on_verified_gap: Opt in to provider-confirmed gaps and report each gap used.
+        catastrophic_min_hold, wick_gap_fills, wick_spread_triggers:
+            Disable only for read-only replay of the pre-change execution model.
 
     Returns:
         dict with backtest results including:
@@ -1406,7 +1427,7 @@ def run_backtest_from_db(
     strat = make_strategy(
         strategy_name,
         pip_size=pip_size,
-        wick_half_spread=spread_pips * pip_size / 2,
+        wick_half_spread=spread_pips * pip_size / 2 if wick_spread_triggers else 0.0,
         **strategy_params,
     )
     pconf = PolicyConfig(
@@ -1423,6 +1444,8 @@ def run_backtest_from_db(
         leverage,
         spread_pips,
         2.0 * slippage_pips_per_side,
+        **({"catastrophic_min_hold": False} if not catastrophic_min_hold else {}),
+        **({"wick_gap_fills": False} if not wick_gap_fills else {}),
     )
     signals = presult.adjusted_signals
     # DSL strategies expose `exit_reasons_by_ts` populated during

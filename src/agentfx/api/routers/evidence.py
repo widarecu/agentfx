@@ -8,13 +8,16 @@ from typing import Annotated, Literal, cast
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import StringConstraints
 
 from agentfx.api.core.agent_auth import EvidenceAuthRefusal, authenticate_evidence_agent
 from agentfx.api.core.database import engine
 from agentfx.api.models import RunStatus
 from agentfx.api.services import evidence
 from agentfx.integrations.deployment_history import DeploymentHistoryUnavailable
+from agentfx.integrations.revalidation_output import REVALIDATION_BATCH_SIZE
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -68,6 +71,30 @@ def _queries(request: Request) -> evidence.EvidenceQueries:
 
 
 Queries = Annotated[evidence.EvidenceQueries, Depends(_queries)]
+GenomeID = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_-]{0,119}$")
+]
+
+
+@router.get("/revalidation")
+def revalidation(
+    request: Request,
+    queries: Queries,
+    genome_ids: Annotated[
+        list[GenomeID] | None, Query(min_length=1, max_length=REVALIDATION_BATCH_SIZE)
+    ] = None,
+) -> Response:
+    if set(request.query_params) - {"genome_ids"}:
+        raise evidence.InvalidEvidenceQuery(
+            "Only genome_ids can be supplied to revalidation."
+        )
+    if genome_ids is None:
+        return JSONResponse({"genome_ids": queries.revalidation_ids()})
+    return StreamingResponse(
+        queries.revalidation(genome_ids),
+        media_type="text/plain",
+        headers={"X-Accel-Buffering": "no"},
+    )
 
 
 @dataclass

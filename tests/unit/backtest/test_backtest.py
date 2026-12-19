@@ -920,6 +920,104 @@ def test_backtest_min_hold_protective_fill(
         assert summary["n_trades"] == 1
 
 
+@pytest.mark.parametrize(
+    (
+        "switch",
+        "min_hold",
+        "shock_open",
+        "shock_low",
+        "spread",
+        "current",
+        "historical",
+    ),
+    [
+        # Before e1f0b30 a wick during the hold did not stop the trade.
+        (
+            "catastrophic_min_hold",
+            3,
+            1.1000,
+            1.0600,
+            0.0,
+            (2, "catastrophic_stop", 1.0800),
+            (6, "max_hold", 1.1000),
+        ),
+        # Before d755622 a gap through the stop filled at the order level.
+        (
+            "wick_gap_fills",
+            0,
+            1.0950,
+            1.0940,
+            0.0,
+            (2, "stop", 1.0950),
+            (2, "stop", 1.0980),
+        ),
+        # Before fda3808 a 1.0981 low did not touch a 1.0980 stop.
+        (
+            "wick_spread_triggers",
+            0,
+            1.1000,
+            1.0981,
+            4.0,
+            (2, "stop", 1.0980),
+            (6, "max_hold", 1.1000),
+        ),
+    ],
+)
+def test_replay_switch_restores_historical_execution(
+    monkeypatch, switch, min_hold, shock_open, shock_low, spread, current, historical
+):
+    times = pd.date_range("2026-06-10 12:00", periods=8, freq="min", tz="UTC")
+    ohlc = ["open", "high", "low", "close"]
+    candles = pd.DataFrame(1.10, index=times, columns=ohlc)
+    candles.loc[times[0], ohlc] = 1.11
+    candles.loc[times[2], ohlc] = [shock_open, 1.10, shock_low, 1.10]
+    candles["volume"] = 1
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: candles)
+    monkeypatch.setattr(bt_module, "_lookup_financing_rates", lambda _: (0.0, 0.0))
+    spec = StrategySpec(
+        entry=EntryConditions(
+            long=Comparison(lhs=IndicatorCall(ind="close"), cmp=">", rhs=1.105)
+        ),
+        exit=ExitRules(
+            stop_pips=20,
+            target_pips=40,
+            min_hold_bars=min_hold,
+            max_hold_bars=5,
+            eval_mode="wick",
+        ),
+        size=SizeRules(risk_pct=0.005),
+    )
+    for switches, (exit_bar, reason, price) in [
+        ({}, current),
+        ({switch: False}, historical),
+    ]:
+        result = bt_module.run_backtest_from_db(
+            instrument="EUR_USD",
+            strategy_name="dsl",
+            strategy_params={"spec": spec},
+            capture_signals=True,
+            spread_pips=spread,
+            **switches,
+        )
+        (trade,) = result["trades"]
+        assert trade["entry_timestamp"] == times[1].isoformat()
+        assert trade["exit_timestamp"] == times[exit_bar].isoformat()
+        assert trade["exit_reason"] == reason
+        assert trade["exit_price"] == pytest.approx(price)
+        assert trade["spread_cost_pips"] == spread
+
+
+def test_replay_gap_switch_rejects_non_dsl_strategy(monkeypatch):
+    monkeypatch.setattr(bt_module, "load_price_df_from_db", lambda **_: pd.DataFrame())
+    with pytest.raises(ValueError, match="wick_gap_fills=False applies only to DSL"):
+        bt_module.run_backtest_from_db(
+            instrument="EUR_USD",
+            strategy_name="ma",
+            spread_pips=0.0,
+            wick_gap_fills=False,
+        )
+
+
 @pytest.mark.parametrize("instrument", ["EUR_GBP", "EURGBP"])
 def test_cross_pair_without_usd_value_uses_legacy_stop(monkeypatch, instrument):
     index = pd.date_range("2026-06-10 12:00", periods=5, freq="min", tz="UTC")

@@ -1,13 +1,16 @@
 import logging
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError
 
 from agentfx.api.core import agent_auth
 from agentfx.api.core.security import create_access_token
@@ -30,6 +33,7 @@ from agentfx.api.models.user_credentials import OandaEnvironment
 from agentfx.api.routers import evidence
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
 from agentfx.integrations import deployment_history
+from agentfx.integrations.revalidation_output import REVALIDATION_HEARTBEAT
 
 PREFIX = "/api/v1/evidence"
 HEADER = "X-AFX-Evidence-Key"
@@ -60,6 +64,7 @@ def test_all_evidence_routes_are_get_only():
         f"{PREFIX}{path}": {"GET"}
         for path in (
             "/whoami",
+            "/revalidation",
             "/runs",
             "/runs/{run_id}",
             "/runs/{run_id}/trades",
@@ -71,6 +76,134 @@ def test_all_evidence_routes_are_get_only():
             "/deployments",
         )
     }
+
+
+@pytest.mark.parametrize(
+    "query", ["apply=true", "genome_ids=--apply", "genome_ids=x&apply=false"]
+)
+def test_revalidation_refuses_apply(client, monkeypatch, query):
+    def never_called(*args):
+        pytest.fail("invalid input reached the replay")
+
+    monkeypatch.setattr(evidence.evidence.EvidenceQueries, "revalidation", never_called)
+    response = client.get(f"{PREFIX}/revalidation?{query}", headers={HEADER: DEVIN_KEY})
+    assert response.status_code == 422
+
+
+def test_revalidation_stream_requires_evidence_key_and_accepts_ids(client, monkeypatch):
+    def replay(self, genome_ids):
+        assert genome_ids == ["first", "second"]
+        yield "Dry run: complete\n"
+
+    monkeypatch.setattr(evidence.evidence.EvidenceQueries, "revalidation", replay)
+    route = f"{PREFIX}/revalidation?genome_ids=first&genome_ids=second"
+    assert client.get(route).status_code == 401
+    response = client.get(route, headers={HEADER: DEVIN_KEY})
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.text == "Dry run: complete\n"
+
+
+def test_revalidation_caps_batches_and_lists_without_replay(
+    client, evidence_db, monkeypatch
+):
+    def never_called(*args):
+        pytest.fail("listing or invalid input started replay")
+
+    monkeypatch.setattr(evidence.evidence.EvidenceQueries, "revalidation", never_called)
+    monkeypatch.setattr(
+        evidence.evidence, "eligible_genome_ids", lambda db: ["first", "second"]
+    )
+    route = f"{PREFIX}/revalidation"
+    headers = {HEADER: DEVIN_KEY}
+    assert client.get(route, headers=headers).json() == {
+        "genome_ids": ["first", "second"]
+    }
+    assert (
+        client.get(
+            route, params=[("genome_ids", f"id{i}") for i in range(6)], headers=headers
+        ).status_code
+        == 422
+    )
+    listing, refusal = evidence_db.scalars(
+        select(EvidenceCall).order_by(EvidenceCall.id)
+    ).all()
+    assert (listing.result, listing.item_count) == ("ok", 2)
+    assert refusal.result == "refused"
+
+
+@pytest.mark.parametrize(
+    ("replay", "commands"),
+    [
+        (False, ("REPEATABLE READ, READ ONLY", "3s")),
+        (True, ("READ COMMITTED, READ ONLY", "60s")),
+    ],
+)
+def test_postgres_evidence_session_policy(monkeypatch, replay, commands):
+    engine, session = MagicMock(), MagicMock()
+    engine.dialect.name = "postgresql"
+    context = MagicMock()
+    context.__enter__.return_value = session
+    monkeypatch.setattr(evidence.evidence, "Session", lambda _: context)
+    with evidence.evidence._read_session(engine, replay=replay) as db:
+        assert db is session
+    assert [str(call.args[0]) for call in session.execute.call_args_list] == [
+        f"SET TRANSACTION ISOLATION LEVEL {commands[0]}",
+        f"SET LOCAL statement_timeout = '{commands[1]}'",
+    ]
+
+
+def test_revalidation_heartbeat_busy_refusal_and_outcome(
+    client, evidence_db, event_loop, monkeypatch
+):
+    finish = Event()
+
+    def replay(db, genome_ids, *, counts):
+        assert genome_ids in (["first"], ["third"])
+        assert db.execute(text("PRAGMA query_only")).scalar_one() == 1
+        with pytest.raises(OperationalError, match="readonly"):
+            db.execute(text("DELETE FROM evidence_calls"))
+        if genome_ids == ["first"]:
+            assert finish.wait(5), "test did not release replay"
+            counts["error"] = 1
+        counts["processed"] = 1
+        yield "Dry run: complete"
+
+    monkeypatch.setattr(evidence.evidence, "fidelity_lines", replay)
+    monkeypatch.setattr(evidence.evidence, "_REVALIDATION_HEARTBEAT_SECONDS", 0.01)
+    route = f"{PREFIX}/revalidation"
+    headers = {HEADER: DEVIN_KEY}
+
+    async def exercise():
+        queries = evidence.evidence.EvidenceQueries(
+            evidence_db.get_bind(), agent="devin"
+        )
+        stream = queries.revalidation(["first"])
+        try:
+            assert (await anext(stream)).startswith("Read-only")
+            assert await anext(stream) == REVALIDATION_HEARTBEAT + "\n"
+            busy = client.get(route, params={"genome_ids": "second"}, headers=headers)
+            assert "another fidelity run is in progress" in busy.text
+            assert "Dry run:" not in busy.text
+            refusal = evidence_db.scalars(select(EvidenceCall)).one()
+            assert (refusal.result, refusal.item_count) == ("refused", 0)
+            assert refusal.question["outcome"] == {"result": "busy", "errors": 0}
+            evidence_db.rollback()
+        finally:
+            finish.set()
+        assert [line async for line in stream][-1] == "Dry run: complete\n"
+
+    event_loop.run_until_complete(exercise())
+    next_batch = client.get(route, params={"genome_ids": "third"}, headers=headers)
+    assert next_batch.headers["x-accel-buffering"] == "no"
+    assert next_batch.text.endswith("Dry run: complete\n")
+    _, error, success = evidence_db.scalars(
+        select(EvidenceCall).order_by(EvidenceCall.id)
+    ).all()
+    assert (error.result, error.item_count) == ("refused", 1)
+    assert error.question["outcome"] == {"result": "error", "errors": 1}
+    assert (success.result, success.item_count) == ("ok", 1)
+    assert success.question["outcome"] == {"result": "ok", "errors": 0}
 
 
 def test_logs_filter_and_page_by_time_and_id(client, evidence_db):
