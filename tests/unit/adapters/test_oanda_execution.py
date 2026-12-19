@@ -591,8 +591,16 @@ class TestGetPosition:
         mock_session.request.return_value = _http_ok(
             {
                 "position": {
-                    "long": {"units": "10000", "averagePrice": "1.09342"},
-                    "short": {"units": "-3000", "averagePrice": "1.10012"},
+                    "long": {
+                        "units": "10000",
+                        "averagePrice": "1.09342",
+                        "tradeIDs": ["551", "552"],
+                    },
+                    "short": {
+                        "units": "-3000",
+                        "averagePrice": "1.10012",
+                        "tradeIDs": ["553"],
+                    },
                     "unrealizedPL": "44.20",
                 }
             }
@@ -605,6 +613,8 @@ class TestGetPosition:
         assert p["unrealized_pnl"] == 44.2
         assert p["avg_long_price"] == 1.09342
         assert p["avg_short_price"] == 1.10012
+        assert p["long_trade_ids"] == ["551", "552"]
+        assert p["short_trade_ids"] == ["553"]
 
     def test_404_never_traded_instrument_is_flat(self, client, mock_session):
         mock_session.request.return_value = _http_error(

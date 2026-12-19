@@ -700,18 +700,131 @@ class TestPositionMismatchWilsonAug31:
         c.get_position.return_value = {
             "long_units": 0,
             "short_units": short_units,
-            "long": {"units": "0"},
-            "short": {
-                "units": str(short_units),
-                "averagePrice": "1.16158",
-                "tradeIDs": ["552"],
-            },
+            "avg_short_price": 1.16158,
+            "short_trade_ids": ["552"],
         }
+        c.get_open_trades.return_value = [
+            {
+                "trade_id": "552",
+                "instrument": "EUR_USD",
+                "units": short_units,
+                "open_price": 1.16158,
+                "open_time": "2026-08-28T20:00:00Z",
+            }
+        ]
         c.get_transactions_since.return_value = {
             "transactions": [],
             "lastTransactionID": "900",
         }
         return c
+
+    def test_rejected_order_and_reconnect_reuse_the_existing_broker_trade(self):
+        run = self._run()
+        client = self._client_with_short()
+        client.get_transactions_since.side_effect = [
+            {
+                "transactions": [{"id": "901", "type": "MARKET_ORDER_REJECT"}],
+                "lastTransactionID": "901",
+            },
+            {"transactions": [], "lastTransactionID": "901"},
+            {
+                "transactions": [
+                    {
+                        "id": "902",
+                        "type": "ORDER_FILL",
+                        "reason": "MARKET_ORDER_TRADE_CLOSE",
+                        "price": "1.16000",
+                        "time": "2026-08-29T02:00:00Z",
+                        "tradesClosed": [{"tradeID": "552", "realizedPL": "43.19"}],
+                    }
+                ],
+                "lastTransactionID": "902",
+            },
+        ]
+        tracked = _make_trade("552", exit_ts=datetime(2026, 8, 28, 22, tzinfo=UTC))
+        db = MagicMock()
+        db.query.return_value.filter.return_value.all.side_effect = (
+            lambda: [tracked] if tracked.exit_timestamp is None else []
+        )
+        db.query.return_value.filter.return_value.one_or_none.return_value = tracked
+
+        from agentfx.api.models import Trade
+
+        with patch("sqlalchemy.orm.attributes.flag_modified"):
+            reconcile_broker_transactions(db=db, run=run, client=client)
+            assert not any(
+                isinstance(call.args[0], Trade) for call in db.add.call_args_list
+            )
+            assert tracked.exit_timestamp is None
+            reconcile_broker_transactions(db=db, run=run, client=client)
+            client.get_position.return_value = {"long_units": 0, "short_units": 0}
+            result = reconcile_broker_transactions(db=db, run=run, client=client)
+
+        assert result.trades_updated == 1
+        assert tracked.broker_close_transaction_id == "902"
+        assert tracked.exit_price == 1.16
+        assert tracked.pnl == 43.19
+        assert not any(
+            isinstance(call.args[0], Trade) for call in db.add.call_args_list
+        )
+
+    @pytest.mark.parametrize(
+        "broker_change",
+        [
+            {"open_price": None},
+            {"open_price": 0.0},
+            {"open_price": float("nan")},
+            {"open_time": None},
+            {"instrument": "AUD_USD"},
+            {"trade_id": "553"},
+            {"units": 16_741},
+        ],
+    )
+    def test_adoption_retries_after_unverified_snapshot(self, broker_change):
+        from agentfx.api.models import DecisionLog, Trade
+
+        run = self._run()
+        client = self._client_with_short()
+        verified = client.get_open_trades.return_value[0]
+        client.get_open_trades.side_effect = [
+            [{**verified, **broker_change}],
+            [verified],
+        ]
+        db = MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = []
+        db.query.return_value.filter.return_value.one_or_none.return_value = None
+
+        with patch("sqlalchemy.orm.attributes.flag_modified"):
+            reconcile_broker_transactions(db=db, run=run, client=client)
+            assert not any(
+                isinstance(call.args[0], Trade) for call in db.add.call_args_list
+            )
+            reconcile_broker_transactions(db=db, run=run, client=client)
+
+        added = [call.args[0] for call in db.add.call_args_list]
+        assert [r.action for r in added if isinstance(r, DecisionLog)] == [
+            "USER_POSITION_MISMATCH"
+        ]
+        (adopted,) = [r for r in added if isinstance(r, Trade)]
+        assert adopted.broker_trade_id == "552"
+        assert adopted.entry_price == 1.16158
+        assert adopted.entry_timestamp == datetime(2026, 8, 28, 20, tzinfo=UTC)
+
+    def test_adoption_does_not_reopen_a_broker_confirmed_close(self):
+        run = self._run()
+        client = self._client_with_short()
+        exit_time = datetime(2026, 8, 28, 22, tzinfo=UTC)
+        tracked = _make_trade("552", exit_ts=exit_time)
+        tracked.broker_close_transaction_id = "901"
+        db = MagicMock()
+        db.query.return_value.filter.return_value.all.return_value = []
+        db.query.return_value.filter.return_value.one_or_none.return_value = tracked
+
+        with patch("sqlalchemy.orm.attributes.flag_modified"):
+            reconcile_broker_transactions(db=db, run=run, client=client)
+
+        assert tracked.exit_timestamp == exit_time
+        db.add.assert_called_once()
 
     def test_short_position_mismatch_uses_correct_signed_math(self):
         """Bug 2 fix: `oanda_signed = long + short` (short is
@@ -798,6 +911,7 @@ class TestPositionMismatchWilsonAug31:
         assert adopted.side == "sell"
         assert adopted.quantity == 16_741
         assert adopted.entry_price == 1.16158
+        assert adopted.entry_timestamp == datetime(2026, 8, 28, 20, tzinfo=UTC)
         assert adopted.broker_trade_id == "552"
         assert adopted.origin == "adopted_from_broker"
         assert adopted.exit_timestamp is None
@@ -819,6 +933,7 @@ class TestPositionMismatchWilsonAug31:
         phantom = SimpleNamespace(
             id="tr_phantom",
             broker_trade_id="552",
+            broker_close_transaction_id=None,
             exit_timestamp=datetime(2026, 8, 28, 23, 54, tzinfo=UTC),
             exit_price=1.16158,
             pnl=0.0,

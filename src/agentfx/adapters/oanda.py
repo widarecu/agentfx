@@ -1017,6 +1017,8 @@ class OandaClient:
             "long_units": long_units,
             "short_units": short_units,
             "net_units": long_units + short_units,  # short_units is negative
+            "long_trade_ids": long_side.get("tradeIDs") or [],
+            "short_trade_ids": short_side.get("tradeIDs") or [],
             "unrealized_pnl": float(position.get("unrealizedPL", 0) or 0),
             "avg_long_price": (
                 float(long_side["averagePrice"])

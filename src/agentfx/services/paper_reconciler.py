@@ -30,8 +30,10 @@ Design:
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from math import isfinite
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -434,12 +436,6 @@ def _check_position_mismatch(*, db, run, client) -> str | None:
             return f"position_mismatch_resolved OANDA={oanda_signed} DB={db_signed}"
         return None
 
-    # Mismatch. Idempotent: only alarm once per episode.
-    if alerted_at is not None:
-        return None
-
-    now = datetime.now(UTC)
-    diff = oanda_signed - db_signed
     kind = (
         "stranded_broker_position"
         if not open_trades and oanda_signed != 0
@@ -447,6 +443,19 @@ def _check_position_mismatch(*, db, run, client) -> str | None:
         if oanda_signed == 0 and open_trades
         else "size_or_direction_drift"
     )
+    if kind == "stranded_broker_position":
+        # Retry verification even after the mismatch alarm has fired.
+        try:
+            _adopt_stranded_position(db=db, run=run, client=client, pos=pos)
+        except Exception:  # noqa: BLE001
+            logger.exception("reconciler: adoption failed for %s", run.id)
+
+    # Only alarm once per mismatch episode.
+    if alerted_at is not None:
+        return None
+
+    now = datetime.now(UTC)
+    diff = oanda_signed - db_signed
     logger.error(
         "reconciler: POSITION MISMATCH on %s (%s) — "
         "OANDA=%d, DB=%d, diff=%+d, kind=%s. Requires operator review.",
@@ -499,95 +508,85 @@ def _check_position_mismatch(*, db, run, client) -> str | None:
     flag_modified(run, "parameters")
     db.commit()
 
-    # Wilson 2026-08-31: for the stranded-broker-position kind
-    # specifically, ADOPT the OANDA-side position into a fresh DB
-    # Trade row. Without this, the runner keeps holding through what
-    # it thinks is an existing position but the operator has no
-    # visibility in the UI (no open Trade row → nothing to see or
-    # kill). Adoption creates a Trade row derived from OANDA's
-    # authoritative state.
-    if kind == "stranded_broker_position":
-        try:
-            _adopt_stranded_position(db=db, run=run, pos=pos, now=now)
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "reconciler: adoption of stranded position failed for %s "
-                "(alarm already fired)",
-                run.id,
-            )
-
     return f"position_mismatch_alerted OANDA={oanda_signed} DB={db_signed} kind={kind}"
 
 
-def _adopt_stranded_position(*, db, run, pos: dict, now: datetime) -> None:
-    """Create a DB Trade row that mirrors OANDA's currently-open
-    position for this run. Fires from `_check_position_mismatch` when
-    we've confirmed the broker holds units the DB doesn't know about.
-
-    Uses the OANDA-reported entry (averagePrice, opening time from
-    the trade block) so the runner + UI see the position matching
-    what the operator sees at the broker.
-    """
-    import uuid as _uuid
-
+def _adopt_stranded_position(*, db, run, client, pos: dict) -> None:
+    """Recover a single broker trade only when both OANDA reads agree."""
+    from agentfx.adapters.oanda import to_oanda_instrument
     from agentfx.api.models import Trade
 
-    long_side = pos.get("long") or {}
-    short_side = pos.get("short") or {}
     long_units = int(pos.get("long_units", 0) or 0)
     short_units = int(pos.get("short_units", 0) or 0)
 
-    if long_units > 0:
-        units = long_units
-        side = "buy"
-        entry_price = float(long_side.get("averagePrice") or 0.0)
-        trade_ids = long_side.get("tradeIDs") or []
-    elif short_units < 0:
-        units = abs(short_units)
-        side = "sell"
-        entry_price = float(short_side.get("averagePrice") or 0.0)
-        trade_ids = short_side.get("tradeIDs") or []
+    # A hedge or multiple trade IDs cannot be represented by a single Trade.
+    if long_units > 0 and short_units == 0:
+        signed_units, side, trade_ids = long_units, "buy", pos.get("long_trade_ids")
+    elif short_units < 0 and long_units == 0:
+        signed_units, side, trade_ids = short_units, "sell", pos.get("short_trade_ids")
     else:
-        return  # nothing to adopt
+        return
+    if not isinstance(trade_ids, list) or len(trade_ids) != 1 or not trade_ids[0]:
+        return
 
-    broker_trade_id = str(trade_ids[0]) if trade_ids else None
+    broker_trade_id = str(trade_ids[0])
+    instrument = to_oanda_instrument(run.pair)
+    broker_trades = [
+        trade
+        for trade in client.get_open_trades()
+        if trade.get("instrument") == instrument
+    ]
+    if len(broker_trades) != 1:
+        return
+    broker_trade = broker_trades[0]
+    if (
+        str(broker_trade.get("trade_id")) != broker_trade_id
+        or broker_trade.get("units") != signed_units
+    ):
+        return
 
-    # Idempotent: if we've already adopted this broker_trade_id, don't
-    # add another row.
-    if broker_trade_id:
-        existing = (
-            db.query(Trade)
-            .filter(
-                Trade.run_id == run.id,
-                Trade.broker_trade_id == broker_trade_id,
+    existing = (
+        db.query(Trade)
+        .filter(Trade.run_id == run.id, Trade.broker_trade_id == broker_trade_id)
+        .one_or_none()
+    )
+    if existing is not None:
+        if (
+            existing.exit_timestamp is not None
+            and not existing.broker_close_transaction_id
+        ):
+            # Repair an estimated close, never one backed by a broker fill.
+            existing.exit_timestamp = None
+            existing.exit_price = None
+            existing.pnl = None
+            existing.pnl_pct = None
+            existing.exit_reason = None
+            db.commit()
+            logger.warning(
+                "reconciler: REOPENED trade %s (broker_trade_id=%s) — broker still holds it",
+                existing.id,
+                broker_trade_id,
             )
-            .one_or_none()
-        )
-        if existing is not None:
-            if existing.exit_timestamp is not None:
-                # The prior phantom-close bug marked this trade closed
-                # with pnl=0. Reopen it so the runner + UI see live state.
-                existing.exit_timestamp = None
-                existing.exit_price = None
-                existing.pnl = None
-                existing.pnl_pct = None
-                existing.exit_reason = None
-                db.commit()
-                logger.warning(
-                    "reconciler: REOPENED trade %s (broker_trade_id=%s) — was "
-                    "phantom-closed but broker still holds it",
-                    existing.id,
-                    broker_trade_id,
-                )
-            return
+        return
 
+    entry_price = broker_trade.get("open_price")
+    entry_timestamp = _parse_oanda_time(broker_trade.get("open_time"))
+    if (
+        not entry_price
+        or not isfinite(entry_price)
+        or entry_price <= 0
+        or not entry_timestamp
+    ):
+        return
+
+    units = abs(signed_units)
     trade = Trade(
-        id=f"tr_adopted_{_uuid.uuid4().hex[:12]}",
+        id=f"tr_adopted_{uuid.uuid4().hex[:12]}",
         run_id=run.id,
         side=side,
         quantity=float(units),
         entry_price=entry_price,
-        entry_timestamp=now,
+        entry_timestamp=entry_timestamp,
         origin="adopted_from_broker",
         signal_reason=(
             f"AUTO-ADOPTED from OANDA — broker held {side} {units} "
