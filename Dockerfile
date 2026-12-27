@@ -35,6 +35,8 @@ EXPOSE 8000
 #                                   GBP/JPY pairs on practice accounts).
 #                                   Failures are logged but do NOT block the
 #                                   deploy, so an OANDA outage can't prevent
-#                                   the service from coming up.
+#                                   the service from coming up. `timeout`
+#                                   kills a hung seeder well inside the
+#                                   health-check window.
 #   3. uvicorn (no --reload)      — production server
-CMD ["sh", "-c", "alembic upgrade head && python scripts/seed_instruments.py && exec uvicorn agentfx.api.main:app --host 0.0.0.0 --port 8000"]
+CMD ["sh", "-c", "alembic upgrade head || exit 1; timeout -k 5 60 python scripts/seed_instruments.py || echo 'WARNING: instrument seeder failed or timed out; starting the web server anyway'; exec uvicorn agentfx.api.main:app --host 0.0.0.0 --port 8000"]
