@@ -55,11 +55,11 @@ def test_variant_builder_preserves_entry_sizing_and_other_exit_rules(genome):
         "atr_stop": (0, 100, 101),
     }
     baseline = variants["baseline"]
-    for spec in variants.values():
+    for name, spec in variants.items():
         assert spec.entry == baseline.entry
         assert spec.size == baseline.size
         assert spec.exit.max_hold_bars == 48
-        assert spec.exit.opposite_signal is False
+        assert spec.exit.opposite_signal is (name == "signal_exit_wide_target")
         assert spec.exit.eval_mode == "wick"
     assert genome["exit"]["min_hold_bars"] == 3
     assert genome["exit"]["target_pips"] == 40

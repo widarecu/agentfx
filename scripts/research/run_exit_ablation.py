@@ -75,7 +75,7 @@ def build_variants(genome, atr_pips):
     return {
         "baseline": baseline,
         "no_min_hold": with_exit(),
-        "signal_exit_wide_target": with_exit(target_pips=800),
+        "signal_exit_wide_target": with_exit(target_pips=800, opposite_signal=True),
         "atr_stop": with_exit(
             stop_pips=atr_stop, target_pips=max(baseline.exit.target_pips, atr_stop + 1)
         ),
