@@ -5,6 +5,10 @@ This script populates the instruments table with supported FX pairs and,
 when OANDA credentials are available, refreshes the per-instrument
 financing (swap) rates used by the backtest engine.
 
+The OANDA steps run on every container start, ahead of the web server, so they
+share one short time budget and stop at the first sign that OANDA is rejecting
+the key or cannot be reached. Stored rates and spreads are then kept.
+
 Usage:
     PYTHONPATH=src python scripts/seed_instruments.py
         Seed missing instruments and refresh financing rates.
@@ -23,9 +27,11 @@ import argparse
 import logging
 import os
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
+import requests  # type: ignore[import-untyped]
 import yaml
 
 # Add src to path for imports
@@ -50,6 +56,49 @@ SUPPORTED_INSTRUMENTS = [
     {"symbol": "USD_CHF", "display_name": "USD/CHF", "pip_location": -4},
     {"symbol": "USD_CAD", "display_name": "USD/CAD", "pip_location": -4},
 ]
+
+OANDA_BUDGET_SECONDS = 20.0
+OANDA_REQUEST_TIMEOUT_SECONDS = 5.0
+
+
+class OandaUnavailable(OandaError):
+    """OANDA cannot serve this run, so no further calls are worth making."""
+
+
+class _BoundedSession(requests.Session):
+    """Give up at once where `OandaClient` would back off and retry for minutes.
+
+    429 and 5xx responses keep the client's short retries, within the deadline.
+    """
+
+    def __init__(self, deadline: float) -> None:
+        super().__init__()
+        self.deadline = deadline
+
+    def request(self, method, url, **kwargs):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise OandaUnavailable(
+                f"OANDA did not finish within {OANDA_BUDGET_SECONDS:.0f}s"
+            )
+        kwargs["timeout"] = min(OANDA_REQUEST_TIMEOUT_SECONDS, remaining)
+        try:
+            response = super().request(method, url, **kwargs)
+        except requests.RequestException as e:
+            raise OandaUnavailable(f"OANDA is unreachable ({type(e).__name__})") from e
+        if response.status_code in (401, 403):
+            raise OandaUnavailable(
+                f"OANDA rejected the API key (HTTP {response.status_code})"
+            )
+        return response
+
+
+def _oanda_client(deadline: float | None) -> OandaClient:
+    client = OandaClient()
+    session = _BoundedSession(deadline or time.monotonic() + OANDA_BUDGET_SECONDS)
+    session.headers.update(client.session.headers)
+    client.session = session
+    return client
 
 
 def seed_instruments() -> dict[str, int]:
@@ -141,15 +190,18 @@ def _load_financing_fallback() -> dict[str, dict[str, float]]:
         return {}
 
 
-def refresh_financing_rates() -> dict[str, int]:
+def refresh_financing_rates(deadline: float | None = None) -> dict[str, int]:
     """Fetch latest OANDA financing rates and persist them on instruments.
 
-    Failures (OANDA unreachable, missing credentials, malformed response) are
-    logged but do not raise — they leave existing rows untouched and allow
-    deploys to proceed even when OANDA is intermittently unavailable.
+    Failures for one symbol (missing credentials, malformed response) are
+    logged and leave that row untouched.
 
     Returns:
         Dictionary with counts: refreshed, failed, skipped (no row in DB yet).
+
+    Raises:
+        OandaUnavailable: OANDA rejected the key, is unreachable or ran out of
+            time. Rows fetched before that are saved; the rest are untouched.
     """
     if not settings.OANDA_API_KEY or not settings.OANDA_ACCOUNT_ID:
         logger.warning(
@@ -158,7 +210,7 @@ def refresh_financing_rates() -> dict[str, int]:
         return {"refreshed": 0, "failed": 0, "skipped": len(SUPPORTED_INSTRUMENTS)}
 
     try:
-        client = OandaClient()
+        client = _oanda_client(deadline)
     except OandaError as e:
         logger.warning(f"Could not initialise OandaClient: {e}")
         return {"refreshed": 0, "failed": len(SUPPORTED_INSTRUMENTS), "skipped": 0}
@@ -184,6 +236,9 @@ def refresh_financing_rates() -> dict[str, int]:
 
             try:
                 rates = client.get_instrument_financing(symbol)
+            except OandaUnavailable:
+                db.commit()
+                raise
             except OandaError as e:
                 logger.warning(f"{symbol}: financing fetch failed ({e})")
                 failed += 1
@@ -232,7 +287,7 @@ def refresh_financing_rates() -> dict[str, int]:
     }
 
 
-def refresh_typical_spreads() -> dict[str, int]:
+def refresh_typical_spreads(deadline: float | None = None) -> dict[str, int]:
     """Snapshot OANDA's live bid/ask spread per supported instrument.
 
     Mirrors the financing-rate refresh pattern: tries the live pricing
@@ -243,6 +298,10 @@ def refresh_typical_spreads() -> dict[str, int]:
 
     Returns:
         Dictionary with counts: refreshed, fallback_used, failed, skipped.
+
+    Raises:
+        OandaUnavailable: as for `refresh_financing_rates`. The fallback is not
+            applied, so stored spreads are kept.
     """
     if not settings.OANDA_API_KEY or not settings.OANDA_ACCOUNT_ID:
         logger.warning(
@@ -256,7 +315,7 @@ def refresh_typical_spreads() -> dict[str, int]:
         }
 
     try:
-        client = OandaClient()
+        client = _oanda_client(deadline)
     except OandaError as e:
         logger.warning(f"Could not initialise OandaClient: {e}")
         return {
@@ -295,6 +354,9 @@ def refresh_typical_spreads() -> dict[str, int]:
                     f"{symbol}: live spread = {spread_pips:.3f} pips "
                     f"(bid={snap['bid']}, ask={snap['ask']})"
                 )
+            except OandaUnavailable:
+                db.commit()
+                raise
             except OandaError as e:
                 # Live snapshot failed (likely closed market) — try fallback.
                 if symbol in fallback_table:
@@ -371,28 +433,35 @@ def main():
         logger.info(f"  Skipped: {results['skipped']} instruments (already exist)")
         logger.info("")
 
-    if not args.skip_financing and not args.refresh_spreads:
-        logger.info("Step 2: refreshing OANDA financing rates")
-        fin_results = refresh_financing_rates()
-        logger.info("")
-        logger.info("Financing Summary")
-        logger.info(f"  Refreshed:     {fin_results['refreshed']} instruments")
-        logger.info(
-            f"  Fallback used: {fin_results.get('fallback_used', 0)} instruments"
-        )
-        logger.info(f"  Failed:        {fin_results['failed']} instruments")
-        logger.info(f"  Skipped:       {fin_results['skipped']} instruments")
-        logger.info("")
+    deadline = time.monotonic() + OANDA_BUDGET_SECONDS
+    try:
+        if not args.skip_financing and not args.refresh_spreads:
+            logger.info("Step 2: refreshing OANDA financing rates")
+            fin_results = refresh_financing_rates(deadline)
+            logger.info("")
+            logger.info("Financing Summary")
+            logger.info(f"  Refreshed:     {fin_results['refreshed']} instruments")
+            logger.info(
+                f"  Fallback used: {fin_results.get('fallback_used', 0)} instruments"
+            )
+            logger.info(f"  Failed:        {fin_results['failed']} instruments")
+            logger.info(f"  Skipped:       {fin_results['skipped']} instruments")
+            logger.info("")
 
-    if not args.skip_spreads and not args.refresh_financing:
-        logger.info("Step 3: snapshotting OANDA typical spreads")
-        sp_results = refresh_typical_spreads()
-        logger.info("")
-        logger.info("Spread Summary")
-        logger.info(f"  Refreshed:     {sp_results['refreshed']} instruments")
-        logger.info(f"  Fallback used: {sp_results['fallback_used']} instruments")
-        logger.info(f"  Failed:        {sp_results['failed']} instruments")
-        logger.info(f"  Skipped:       {sp_results['skipped']} instruments")
+        if not args.skip_spreads and not args.refresh_financing:
+            logger.info("Step 3: snapshotting OANDA typical spreads")
+            sp_results = refresh_typical_spreads(deadline)
+            logger.info("")
+            logger.info("Spread Summary")
+            logger.info(f"  Refreshed:     {sp_results['refreshed']} instruments")
+            logger.info(f"  Fallback used: {sp_results['fallback_used']} instruments")
+            logger.info(f"  Failed:        {sp_results['failed']} instruments")
+            logger.info(f"  Skipped:       {sp_results['skipped']} instruments")
+    except OandaUnavailable as e:
+        logger.warning(
+            f"{e}. Stopping the OANDA refresh; rates and spreads not yet "
+            "refreshed keep their stored values."
+        )
     logger.info("=" * 60)
 
     return 0
