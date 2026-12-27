@@ -125,6 +125,11 @@ _BALANCE_RETRY_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 120.0, 240.0)
 # market is closed. OANDA weekend maintenance returns transient 401s;
 # off-hours the runner retries instead of halting with OANDA_AUTH_LOST.
 _AUTH_DEFERRED_ACTION = "USER_AUTH_DEFERRED_MARKET_CLOSED"
+_CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS = 300.0
+_CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 5
+_OPEN_MARKET_AUTH_DEFER_MAX_SECONDS = 30.0
+_OPEN_MARKET_AUTH_DEFER_MAX_ATTEMPTS = 3
+_AUTH_RECOVERY_RECONCILE_MAX_ATTEMPTS = 5
 
 
 # AFX-99: cadence of the heartbeat thread's `runs.last_heartbeat_at`
@@ -513,6 +518,10 @@ def run_paper_run(
         if creds is None:
             _mark_terminal(db, run, RunStatus.ERROR, "CREDENTIALS_REVOKED")
             return
+        if creds.auth_rejected_at is not None and _halt_on_rejected_credentials(
+            db, run, creds
+        ):
+            return
 
         try:
             api_key = decrypt_secret(creds.oanda_api_key_encrypted)
@@ -532,6 +541,7 @@ def run_paper_run(
             api_key=api_key,
             environment=env_value,
             account_id=account_id,
+            balance_auth_retry=False,
         )
 
         # Compile the strategy from the deployed genome's DSL. The
@@ -575,6 +585,7 @@ def run_paper_run(
             instrument=instrument,
             granularity_seconds=granularity_to_seconds(granularity),
             expected_pid=os.getpid(),
+            credentials=creds,
             heartbeat_session_factory=SessionLocal,
         )
     finally:
@@ -790,6 +801,7 @@ def _trading_loop(
     instrument: str | None = None,
     granularity_seconds: int = 60,
     expected_pid: int | None = None,
+    credentials=None,
 ) -> None:
     """Body of the paper-runner main loop.
 
@@ -844,8 +856,10 @@ def _trading_loop(
     # and only after `_BALANCE_RETRY_LIMIT` failures in a row do we halt
     # cleanly with `BROKER_NETWORK`. Reset to 0 on any successful call.
     consecutive_balance_failures = 0
-    # AFX-93: consecutive auth failures while the market is closed.
-    closed_market_auth_failures = 0
+    consecutive_auth_failures = 0
+    first_auth_failure_at: float | None = None
+    auth_recovery_reconcile_attempts = 0
+    snapshot_initialized = False
 
     # AFX-99: liveness (`last_heartbeat_at`) comes from `_HeartbeatThread`,
     # whatever the loop is blocked on. The loop stamps its own progress
@@ -876,8 +890,6 @@ def _trading_loop(
     iteration = 0
     _stamp_progress()
 
-    _snapshot_balance_if_needed(db=db, run=run, client=client)
-
     while True:
         if max_iterations is not None and iteration >= max_iterations:
             logger.info(
@@ -897,6 +909,16 @@ def _trading_loop(
         ):
             return
         _stamp_progress()
+        if credentials is not None:
+            credentials = _load_run_credentials(db, run)
+            if credentials is None:
+                _flatten_and_halt(db, run, client, reason="CREDENTIALS_REVOKED")
+                return
+            if (
+                credentials.auth_rejected_at is not None
+                and _halt_on_rejected_credentials(db, run, credentials)
+            ):
+                return
         if run.kill_requested_at is not None:
             logger.info("paper runner: kill flag observed on %s; closing", run.id)
             _flatten_and_halt(db, run, client, reason="USER_KILL")
@@ -932,23 +954,34 @@ def _trading_loop(
         except OandaError as exc:
             balance_exc = exc
         if balance_exc is not None and _is_auth_error(balance_exc):
+            auth_failure_at = now_fn()
+            if first_auth_failure_at is None:
+                first_auth_failure_at = auth_failure_at
+            auth_failure_seconds = auth_failure_at - first_auth_failure_at
             outcome = _resolve_auth_failure(
                 db,
                 run,
                 balance_exc,
-                now=datetime.fromtimestamp(now_fn(), tz=UTC),
-                prior_closed_failures=closed_market_auth_failures,
+                now=datetime.fromtimestamp(auth_failure_at, tz=UTC),
+                prior_auth_failures=consecutive_auth_failures,
+                auth_failure_seconds=auth_failure_seconds,
             )
             if outcome.kind == "halt":
                 logger.error(
                     "paper runner: %s auth-refresh failed; halting oanda_auth_lost",
                     run.id,
                 )
-                _flatten_and_halt(db, run, client, reason="OANDA_AUTH_LOST")
-                return
+                if _halt_on_rejected_credentials(db, run, outcome.credentials):
+                    return
+                continue
             if outcome.kind == "deferred":
-                closed_market_auth_failures += 1
-                sleep_fn(_balance_retry_sleep_seconds(closed_market_auth_failures))
+                consecutive_auth_failures += 1
+                sleep_fn(
+                    min(
+                        _balance_retry_sleep_seconds(consecutive_auth_failures),
+                        outcome.retry_delay_cap,
+                    )
+                )
                 continue
             if outcome.kind == "recovered":
                 client = outcome.client
@@ -957,6 +990,8 @@ def _trading_loop(
             else:
                 balance_exc = outcome.error
         if balance_exc is not None:
+            consecutive_auth_failures = 0
+            first_auth_failure_at = None
             # Non-auth OANDA failure — most commonly a read timeout
             # after the adapter's own 5-retry chain gave up
             # (`connection_error:` prefix). Wilson 2026-08-14: this
@@ -988,10 +1023,38 @@ def _trading_loop(
             sleep_fn(sleep_seconds)
             continue
         consecutive_balance_failures = 0
-        closed_market_auth_failures = 0
+        consecutive_auth_failures = 0
+        first_auth_failure_at = None
+        if not snapshot_initialized:
+            _snapshot_balance_if_needed(db=db, run=run, client=client, balance=balance)
+            snapshot_initialized = True
         run.current_balance = balance["balance"]
         run.pnl = balance["balance"] - (run.snapshot_balance or 0.0)
         db.commit()
+
+        recovery = (getattr(run, "parameters", None) or {}).get(
+            "stranded_positions"
+        ) or {}
+        if recovery.get("halt_reason") == "OANDA_AUTH_LOST":
+            try:
+                reconciled = _reconcile_auth_recovery(db, run, client)
+            except OandaError:
+                logger.warning(
+                    "paper runner: %s could not reconcile after token recovery", run.id
+                )
+                reconciled = False
+            if not reconciled:
+                if run.status != RunStatus.RUNNING:
+                    return
+                auth_recovery_reconcile_attempts += 1
+                if (
+                    auth_recovery_reconcile_attempts
+                    >= _AUTH_RECOVERY_RECONCILE_MAX_ATTEMPTS
+                ):
+                    _mark_terminal(db, run, RunStatus.ERROR, "RECONCILIATION_MISMATCH")
+                    return
+                sleep_fn(5.0)
+                continue
 
         # AFX-104: paper has no loss-based auto-halts (CLAUDE.md rule
         # 11). Stored `loss_cap_pct` / `kill_switch_dd_pct` on legacy
@@ -2916,6 +2979,7 @@ def _write_decision(
     action: str,
     reason: str,
     outputs: dict,
+    commit: bool = True,
 ) -> None:
     """Append a DecisionLog row scoped to this paper run.
 
@@ -2938,7 +3002,8 @@ def _write_decision(
         user_id=run.user_id,
     )
     db.add(log)
-    db.commit()
+    if commit:
+        db.commit()
 
 
 def _signal_reason(strategy, direction: Direction, df=None) -> str:
@@ -3065,7 +3130,7 @@ def _seconds_to_granularity(seconds: int) -> str:
 # ─────────────────────────────────────────────────────────────────────
 
 
-def _snapshot_balance_if_needed(*, db, run, client) -> None:
+def _snapshot_balance_if_needed(*, db, run, client, balance=None) -> None:
     """First-tick capture of the account's balance.
 
     Wilson's UX answer #4: the user never types an initial balance —
@@ -3090,7 +3155,8 @@ def _snapshot_balance_if_needed(*, db, run, client) -> None:
                 db.rollback()
         return
 
-    balance = client.get_account_balance()
+    if balance is None:
+        balance = client.get_account_balance()
     run.snapshot_balance = balance["balance"]
     run.initial_balance = balance["balance"]  # keep legacy col in sync
     run.current_balance = balance["balance"]
@@ -3120,6 +3186,42 @@ def _safe_txn_id(raw) -> str | None:
     return None
 
 
+def _reconcile_auth_recovery(db, run, client) -> bool:
+    from agentfx.api.models import Trade
+    from agentfx.services.paper_reconciler import reconcile_broker_transactions
+
+    result = reconcile_broker_transactions(db=db, run=run, client=client)
+    if result.margin_closeout:
+        _flatten_and_halt(db, run, client, reason="MARGIN_CLOSEOUT")
+        return False
+    broker_trades = {
+        str(t["trade_id"]): int(t["units"])
+        for t in client.get_open_trades()
+        if t["instrument"] == run.pair
+    }
+    trades = (
+        db.query(Trade)
+        .filter(Trade.run_id == run.id, Trade.exit_timestamp.is_(None))
+        .all()
+    )
+    recorded_trades = {
+        t.broker_trade_id: t.quantity if t.side == "buy" else -t.quantity
+        for t in trades
+        if t.broker_trade_id is not None
+    }
+    if len(recorded_trades) != len(trades) or recorded_trades != broker_trades:
+        logger.warning(
+            "paper runner: %s still has unmatched positions after token recovery",
+            run.id,
+        )
+        return False
+    params = dict(run.parameters)
+    params.pop("stranded_positions", None)
+    run.parameters = params
+    db.commit()
+    return True
+
+
 # ─────────────────────────────────────────────────────────────────────
 # Credential recovery (T0.2 — Wilson UAT 2026-07-15)
 # ─────────────────────────────────────────────────────────────────────
@@ -3133,6 +3235,8 @@ class _AuthOutcome:
     client: object | None = None
     balance: dict | None = None
     error: Exception | None = None
+    credentials: object | None = None
+    retry_delay_cap: float = 1.0
 
 
 def _resolve_auth_failure(
@@ -3141,18 +3245,16 @@ def _resolve_auth_failure(
     exc: Exception,
     *,
     now: datetime,
-    prior_closed_failures: int,
+    prior_auth_failures: int,
+    auth_failure_seconds: float,
 ) -> _AuthOutcome:
     """Classify a 401/403 on the health-tick balance call.
 
-    Market open: refresh creds once and re-read the balance on the
-    fresh client; an auth error on either step halts (OANDA_AUTH_LOST).
+    Market open: refresh credentials and confirm auth rejection across
+    a bounded streak of three failed probes or 30 seconds.
 
-    Market closed (AFX-93): never halt, since no fill is possible. The
-    first failure of a closed-market streak logs a decision and tries
-    one refresh; later ones just defer, because the adapter already
-    rebuilds its session on every 401. A 401 that outlives the reopen
-    takes the market-open path on the next tick.
+    Market closed (AFX-93): tolerate brief rejections for up to five
+    minutes or five failed probes, whichever comes first.
 
     Nothing in here raises an `OandaError`: a non-auth error during the
     refresh comes back as `broker_error` for the caller's retry budget.
@@ -3160,18 +3262,34 @@ def _resolve_auth_failure(
     from agentfx.adapters.oanda import OandaError
     from agentfx.api.workers.market_calendar import market_closure_at
 
+    creds = _load_run_credentials(db, run)
+    if creds is not None and creds.auth_rejected_at is not None:
+        return _AuthOutcome("halt", credentials=creds)
+    token = creds.oanda_api_key_encrypted if creds is not None else None
+    verified_at = creds.verified_at if creds is not None else None
     market_closed, closure = market_closure_at(now)
-    if market_closed:
+    max_attempts, max_seconds = (
+        (_CLOSED_MARKET_AUTH_DEFER_MAX_ATTEMPTS, _CLOSED_MARKET_AUTH_DEFER_MAX_SECONDS)
+        if market_closed
+        else (_OPEN_MARKET_AUTH_DEFER_MAX_ATTEMPTS, _OPEN_MARKET_AUTH_DEFER_MAX_SECONDS)
+    )
+    can_defer = (
+        prior_auth_failures + 1 < max_attempts and auth_failure_seconds < max_seconds
+    )
+    deferred = _AuthOutcome(
+        "deferred", retry_delay_cap=max(1.0, max_seconds - auth_failure_seconds)
+    )
+    if market_closed and can_defer:
         logger.warning(
             "paper runner: %s got auth error on balance while market closed "
             "(%s, attempt %d): %s; deferring, not halting",
             run.id,
             closure,
-            prior_closed_failures + 1,
+            prior_auth_failures + 1,
             exc,
         )
-        if prior_closed_failures > 0:
-            return _AuthOutcome("deferred")
+        if prior_auth_failures > 0:
+            return deferred
         _record_auth_deferred(db, run, exc, closure)
     else:
         logger.warning(
@@ -3191,15 +3309,43 @@ def _resolve_auth_failure(
                 run.id,
                 refresh_exc,
             )
-            if market_closed:
-                return _AuthOutcome("deferred")
+            if market_closed and can_defer:
+                return deferred
             return _AuthOutcome("broker_error", error=refresh_exc)
         logger.warning(
             "paper runner: %s refreshed client still gets auth error: %s",
             run.id,
             refresh_exc,
         )
-    return _AuthOutcome("deferred" if market_closed else "halt")
+    if can_defer:
+        return deferred
+    if creds is None:
+        return _AuthOutcome("halt")
+    db.refresh(creds, with_for_update=True)
+    if creds.oanda_api_key_encrypted != token or (
+        creds.verified_at != verified_at and creds.auth_rejected_at is None
+    ):
+        db.commit()
+        return _AuthOutcome("deferred")
+    if creds.auth_rejected_at is None:
+        reason = f"{str(exc).split(maxsplit=1)[0]} OANDA rejected the stored API token"
+        creds.auth_rejected_at = now
+        creds.auth_rejected_reason = reason
+        creds.verified_at = None
+        creds.verify_failure_reason = reason
+    db.commit()
+    return _AuthOutcome("halt", credentials=creds)
+
+
+def _load_run_credentials(db, run):
+    from agentfx.api.models import UserOandaCredentials
+
+    return (
+        db.query(UserOandaCredentials)
+        .filter(UserOandaCredentials.user_id == run.user_id)
+        .populate_existing()
+        .one_or_none()
+    )
 
 
 def _record_auth_deferred(db, run, exc: Exception, closure: str) -> None:
@@ -3290,6 +3436,7 @@ def _recover_from_auth_loss(db, run, original_exc: Exception):
         api_key=api_key,
         environment=env_value,
         account_id=run.oanda_account_id,
+        balance_auth_retry=False,
     )
     try:
         new_client.get_account_balance()
@@ -3321,7 +3468,31 @@ _FLATTEN_RETRY_LIMIT = 3
 _FLATTEN_RETRY_BACKOFF_SECONDS = (10.0, 30.0, 60.0)
 
 
-def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> None:
+def _halt_on_rejected_credentials(db, run, credentials) -> bool:
+    from agentfx.notifications import post_oanda_credentials_rejected_alert
+
+    incident = None
+    if credentials is not None:
+        incident = credentials.auth_rejected_at
+        db.refresh(credentials, with_for_update=True)
+        if credentials.auth_rejected_at != incident:
+            db.commit()
+            return False
+    _flatten_and_halt(
+        db, run, None, reason="OANDA_AUTH_LOST", auth_rejected_at=incident
+    )
+    if credentials is not None:
+        post_oanda_credentials_rejected_alert(
+            db=db,
+            credentials=credentials,
+            reason=credentials.auth_rejected_reason or "",
+        )
+    return True
+
+
+def _flatten_and_halt(
+    db, run, client, *, reason: str, sleep_fn=time.sleep, auth_rejected_at=None
+) -> None:
     """Close all OANDA positions on the run's instrument and mark the
     run terminal. Best-effort on the OANDA close — the run row is
     always transitioned even if the broker call raises. Also flags
@@ -3338,7 +3509,8 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
 
     close_ok = False
     close_result: dict | None = None
-    for attempt in range(1, _FLATTEN_RETRY_LIMIT + 1):
+    close_attempts = 0 if reason == "OANDA_AUTH_LOST" else _FLATTEN_RETRY_LIMIT
+    for attempt in range(1, close_attempts + 1):
         try:
             close_result = client.close_all_positions(run.pair)
             close_ok = True
@@ -3362,7 +3534,7 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
             if attempt < _FLATTEN_RETRY_LIMIT:
                 backoff = _FLATTEN_RETRY_BACKOFF_SECONDS[attempt - 1]
                 sleep_fn(backoff)
-    if not close_ok:
+    if close_attempts and not close_ok:
         logger.exception(
             "paper runner: close_all_positions failed on %s "
             "after %d attempts; halting anyway (position may be stranded)",
@@ -3453,7 +3625,7 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
             t.exit_reason = exit_reason_map.get(reason, "broker_other")
         if open_trades:
             db.commit()
-    elif open_trades:
+    elif open_trades or reason == "OANDA_AUTH_LOST":
         # Broker close FAILED. Leave trades OPEN in the DB so the
         # reconciler sees the mismatch and Wilson can act. Persist a
         # marker on the run for the supervisor + Slack alert.
@@ -3470,8 +3642,21 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
             for t in open_trades
         ]
         params = dict(run.parameters or {})
+        previous = params.get("stranded_positions") or {}
+        incident_at = auth_rejected_at.isoformat() if auth_rejected_at else None
+        same_incident = (
+            previous.get("halt_reason") == reason
+            and previous.get("auth_rejected_at") == incident_at
+        )
+        recorded_ids = (
+            {t["trade_id"] for t in previous.get("trades", [])}
+            if same_incident
+            else set()
+        )
         params["stranded_positions"] = {
-            "recorded_at": now.isoformat(),
+            "recorded_at": (previous.get("recorded_at") if same_incident else None)
+            or now.isoformat(),
+            "auth_rejected_at": incident_at,
             "halt_reason": reason,
             "trades": stranded,
         }
@@ -3479,15 +3664,15 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
         from sqlalchemy.orm.attributes import flag_modified as _flag
 
         _flag(run, "parameters")
-        db.commit()
-
         for t in open_trades:
+            if t.id in recorded_ids:
+                continue
             _write_decision(
                 db,
                 run,
                 action="USER_POSITION_STRANDED",
                 reason=(
-                    f"BROKER CLOSE FAILED on halt ({reason}) — "
+                    f"BROKER POSITION UNMANAGED on halt ({reason}) — "
                     f"{t.side} {t.quantity} {run.pair} @ {t.entry_price} "
                     f"is STILL OPEN AT BROKER but DB kept trade open. "
                     f"Manual close required in the OANDA UI."
@@ -3500,6 +3685,7 @@ def _flatten_and_halt(db, run, client, *, reason: str, sleep_fn=time.sleep) -> N
                     "units": t.quantity,
                     "entry_price": t.entry_price,
                 },
+                commit=False,
             )
 
     terminal_status = (
@@ -3513,6 +3699,8 @@ def _mark_terminal(db, run, status, reason: str) -> None:
     run.stop_reason = reason
     run.completed_at = datetime.now(UTC)
     db.commit()
+    if reason == "OANDA_AUTH_LOST":
+        return
     # AFX-7 (2026-11-01 collapse): the pool slot is NOT released
     # here — a terminated run keeps its sub-account bound so no
     # later run contaminates this run's trade history. The slot

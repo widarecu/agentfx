@@ -244,6 +244,8 @@ class OandaClient:
         account_id: str | None = None,
         environment: str | None = None,
         timeout: int = 15,
+        *,
+        balance_auth_retry: bool = True,
     ):
         """Build a client bound to one OANDA identity.
 
@@ -281,6 +283,7 @@ class OandaClient:
             raise OandaError("OANDA_API_KEY is not set")
         self.base_url = f"https://{self.host}/v3"
         self.timeout = timeout
+        self._balance_auth_retry = balance_auth_retry
         # Per-instance circuit breaker so one user's OANDA outage
         # doesn't trip another user's client. 5 failures / 60s window
         # matches the paper runner's tolerance in US-023.
@@ -376,6 +379,8 @@ class OandaClient:
         params: dict[str, str] | None = None,
         json_body: dict | None = None,
         not_found_ok: Callable[[str], bool] | None = None,
+        *,
+        retry_auth: bool = True,
     ) -> dict:
         """Issue a v20 REST call with retry + circuit-breaker semantics.
 
@@ -480,6 +485,8 @@ class OandaClient:
                     elapsed_ms=elapsed_ms,
                     attempt=attempt,
                 )
+                if not retry_auth:
+                    raise OandaError("401 Unauthorized")
                 last_error = OandaError(
                     f"401 {resp.text[:200]} (attempt {attempt + 1}/4)"
                 )
@@ -1043,7 +1050,11 @@ class OandaClient:
         the run-detail 5s polling for the live-vs-snapshot P&L card.
         """
         aid = self._resolve_account_id(account_id)
-        resp = self._request("GET", f"/accounts/{aid}/summary")
+        resp = (
+            self._request("GET", f"/accounts/{aid}/summary")
+            if self._balance_auth_retry
+            else self._request("GET", f"/accounts/{aid}/summary", retry_auth=False)
+        )
         account = resp.get("account") or {}
         return {
             "balance": float(account.get("balance", 0) or 0),

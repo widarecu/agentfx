@@ -13,6 +13,8 @@ export interface UserOandaCredentialsPublic {
   verified: boolean;
   verified_at: string | null;
   verify_failure_reason: string | null;
+  auth_rejected_at?: string | null;
+  auth_rejected_reason?: string | null;
   key_version: number;
   /** AFX-7: when true, the fleet may lease the caller's OANDA sub-
    *  accounts for its own paper experiments. Flipped from Settings. */
@@ -53,6 +55,7 @@ export interface VerifyCredentialsResponse {
   verified_at: string | null;
   verify_failure_reason: string | null;
   accounts: UserOandaAccountPublic[];
+  resumed_run_ids?: string[];
 }
 
 export interface UserOandaCredentialsUpsert {

@@ -44,6 +44,8 @@ import {
 } from '../utils/candles';
 import { formatUTC } from '../utils/time';
 import { describePaperLossHalt } from '../utils/paperLossHalt';
+import { PaperRunAuthNotice } from '../components/PaperRunAuthNotice';
+import { selectPaperRunStatus } from './paperRunAuthView';
 
 const POLL_INTERVAL_MS = 5_000;
 const EQUITY_POLL_INTERVAL_MS = 60_000;
@@ -388,7 +390,7 @@ export default function MobilePaperRunDetail(): React.ReactElement {
     void loadDecisions();
     void loadEquity();
     const runInterval = setInterval(() => {
-      if (run && isTerminal(run.status)) return;
+      if (run && isTerminal(run.status) && run.stop_reason !== 'OANDA_AUTH_LOST') return;
       void loadRun();
       void loadTrades();
       void loadDecisions();
@@ -404,7 +406,7 @@ export default function MobilePaperRunDetail(): React.ReactElement {
       clearInterval(tickInterval);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadRun, loadTrades, loadDecisions, loadEquity, run?.status]);
+  }, [loadRun, loadTrades, loadDecisions, loadEquity, run?.status, run?.stop_reason]);
 
   // ── genome (one-shot; used only for SL/TP fallback) ──────────────
   useEffect(() => {
@@ -543,8 +545,9 @@ export default function MobilePaperRunDetail(): React.ReactElement {
         )
       : null;
 
-  const isRunning = run.status === 'RUNNING';
-  const isError = run.status === 'ERROR';
+  const displayStatus = selectPaperRunStatus(run);
+  const isRunning = displayStatus === 'RUNNING';
+  const isError = displayStatus === 'ERROR';
   const dotColor = isError
     ? 'bg-rose-400'
     : isRunning
@@ -577,9 +580,9 @@ export default function MobilePaperRunDetail(): React.ReactElement {
               )}
             </span>
             <span
-              className={`text-[11px] font-semibold uppercase tracking-wider ${statusPillClass(run.status)}`}
+              className={`text-[11px] font-semibold uppercase tracking-wider ${statusPillClass(displayStatus)}`}
             >
-              {statusLabel(run.status)}
+              {statusLabel(displayStatus)}
             </span>
             <span className="text-slate-600 text-[11px]">·</span>
             <span className="text-[11px] text-slate-300 truncate">
@@ -599,6 +602,7 @@ export default function MobilePaperRunDetail(): React.ReactElement {
 
       {/* Body */}
       <main className="flex-1 flex flex-col gap-3 p-3 pb-24">
+        <PaperRunAuthNotice run={run} />
         {/* 1. HERO P&L */}
         <section
           className="bg-slate-800 border border-slate-700 rounded-xl p-4 flex flex-col gap-3"

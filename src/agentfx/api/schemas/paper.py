@@ -12,7 +12,7 @@ The account-picker flow from Wilson's UX answer #4 lives here:
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -146,6 +146,11 @@ class PaperRunPublic(BaseSchema):
     pnl: float | None = None
     risk_config: dict | None = None
     stop_reason: str | None = None
+    credentials_rejected: bool = False
+    credentials_rejected_at: datetime | None = None
+    credentials_rejected_reason: str | None = None
+    credentials_reconciling: bool = False
+    stranded_positions: list[dict[str, Any]] | None = None
     kill_requested_at: datetime | None = None
     approved_at: datetime | None = None
     approved_by_user_id: int | None = None

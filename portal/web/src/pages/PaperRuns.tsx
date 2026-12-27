@@ -17,6 +17,7 @@ import { AlertTriangle, Loader2 } from 'lucide-react';
 
 import { useAuth } from '../contexts/AuthContext';
 import { listPaperRuns } from '../services/paperApi';
+import { selectPaperRunStatus } from './paperRunAuthView';
 import {
   CONCURRENCY_WARN_THRESHOLD,
   STATUS_PILL_CLASSES,
@@ -59,19 +60,19 @@ export default function PaperRuns() {
     }
   }, [page, role, scope]);
 
+  const hasPollableRuns = runs.some(
+    (r) => r.status === 'RUNNING' || r.status === 'APPROVED' || r.stop_reason === 'OANDA_AUTH_LOST',
+  );
   useEffect(() => {
     void fetchRuns();
-    const interval = setInterval(() => {
-      const hasLive = runs.some(
-        (r) => r.status === 'RUNNING' || r.status === 'APPROVED',
-      );
-      if (hasLive) void fetchRuns();
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(interval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fetchRuns]);
+  useEffect(() => {
+    if (!hasPollableRuns) return;
+    const interval = setInterval(() => void fetchRuns(), POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
+  }, [fetchRuns, hasPollableRuns]);
 
-  const runningCount = runs.filter((r) => r.status === 'RUNNING').length;
+  const runningCount = runs.filter((r) => selectPaperRunStatus(r) === 'RUNNING').length;
   const aggregatePnl = runs.reduce((sum, r) => sum + (r.pnl ?? 0), 0);
 
   return (
@@ -143,7 +144,7 @@ function RunRow({ run }: { run: PaperRunListItem }) {
     >
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-4 min-w-0">
-          <StatusPill status={run.status} />
+          <StatusPill status={selectPaperRunStatus(run)} />
           <div className="min-w-0">
             {/* Name row (user-set at deploy or LLM-suggested).
                 Falls back to the instrument+granularity line when

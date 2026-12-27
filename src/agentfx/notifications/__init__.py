@@ -27,6 +27,6 @@ BROKER_NETWORK, OANDA_AUTH_LOST, process_crashed,
 crashed_pre_init, ...).
 """
 
-from .email import post_paper_run_alert
+from .email import post_oanda_credentials_rejected_alert, post_paper_run_alert
 
-__all__ = ["post_paper_run_alert"]
+__all__ = ["post_oanda_credentials_rejected_alert", "post_paper_run_alert"]

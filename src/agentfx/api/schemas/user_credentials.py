@@ -29,6 +29,8 @@ class UserOandaCredentialsPublic(BaseSchema):
     verified: bool
     verified_at: datetime | None = None
     verify_failure_reason: str | None = None
+    auth_rejected_at: datetime | None = None
+    auth_rejected_reason: str | None = None
     key_version: int
     # AFX-7: when True, the fleet may lease the caller's OANDA sub-
     # accounts for its own paper experiments. Default False — flipped
@@ -118,6 +120,7 @@ class VerifyCredentialsResponse(BaseSchema):
     verified_at: datetime | None = None
     verify_failure_reason: str | None = None
     accounts: list[UserOandaAccountPublic] = Field(default_factory=list)
+    resumed_run_ids: list[str] = Field(default_factory=list)
 
 
 __all__ = [

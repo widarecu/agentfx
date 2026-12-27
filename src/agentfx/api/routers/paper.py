@@ -17,6 +17,7 @@ so a stray endpoint can't accidentally leak another user's rows.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -68,10 +69,25 @@ def _resolve_evolution_run_id(
     return row[0] if row else None
 
 
+def _paper_stop_reason(run: models.Run, *, rejected: bool) -> str | None:
+    if (
+        not run.stop_reason
+        and rejected
+        and run.status
+        in (
+            models.RunStatus.RUNNING,
+            models.RunStatus.APPROVED,
+        )
+    ):
+        return "OANDA_AUTH_LOST"
+    return run.stop_reason
+
+
 def _to_public(
     run: models.Run,
     *,
     evolution_run_id: str | None = None,
+    credentials: models.UserOandaCredentials | None = None,
 ) -> schemas.PaperRunPublic:
     """Serialise a Run row into the public view. Handles both enum and
     plain-string values so ORM refreshes don't fluctuate the shape.
@@ -80,15 +96,17 @@ def _to_public(
     a DB query, so we keep this helper pure and let the endpoint
     decide whether to spend the roundtrip.
     """
+    rejected_at = credentials.auth_rejected_at if credentials is not None else None
+    rejected = rejected_at is not None
+    params: dict[str, Any] = run.parameters or {}
+    stranded = params.get("stranded_positions") or {}
     return schemas.PaperRunPublic(
         id=run.id,
         status=run.status.value if hasattr(run.status, "value") else str(run.status),
         strategy_genome_id=run.strategy_genome_id,
         evolution_run_id=evolution_run_id,
         instrument=run.pair,
-        granularity=(run.parameters or {}).get("granularity")
-        or (run.parameters or {}).get("timeframe")
-        or "",
+        granularity=params.get("granularity") or params.get("timeframe") or "",
         oanda_account_id=run.oanda_account_id,
         oanda_environment=(
             run.oanda_environment.value
@@ -100,14 +118,27 @@ def _to_public(
         current_balance=run.current_balance,
         pnl=run.pnl,
         risk_config=run.risk_config,
-        stop_reason=run.stop_reason,
+        stop_reason=_paper_stop_reason(run, rejected=rejected),
+        credentials_rejected=rejected,
+        credentials_rejected_at=rejected_at,
+        credentials_rejected_reason=(
+            credentials.auth_rejected_reason
+            if credentials is not None and rejected
+            else None
+        ),
+        credentials_reconciling=(
+            not rejected
+            and stranded.get("halt_reason") == "OANDA_AUTH_LOST"
+            and run.status in (models.RunStatus.RUNNING, models.RunStatus.APPROVED)
+        ),
+        stranded_positions=stranded.get("trades"),
         # `crash_detail` is stashed onto `run.parameters` by the
         # subprocess's exception handler (see workers/paper_runner.py
         # `_persist_crash_detail`). Extract it out so the frontend can
         # render a diagnostic panel without knowing about the whole
         # parameters blob (which also contains dsl_json + other run
         # config not meant for the response).
-        crash_detail=(run.parameters or {}).get("crash_detail"),
+        crash_detail=params.get("crash_detail"),
         kill_requested_at=run.kill_requested_at,
         approved_at=run.approved_at,
         approved_by_user_id=run.approved_by_user_id,
@@ -115,12 +146,14 @@ def _to_public(
         started_at=run.started_at,
         completed_at=run.completed_at,
         user_id=run.user_id,
-        name=(run.parameters or {}).get("name"),
-        forward_test_contract=(run.parameters or {}).get("forward_test_contract"),
+        name=params.get("name"),
+        forward_test_contract=params.get("forward_test_contract"),
     )
 
 
-def _to_list_item(run: models.Run) -> schemas.PaperRunListItem:
+def _to_list_item(
+    run: models.Run, *, rejected: bool = False
+) -> schemas.PaperRunListItem:
     return schemas.PaperRunListItem(
         id=run.id,
         status=run.status.value if hasattr(run.status, "value") else str(run.status),
@@ -130,7 +163,7 @@ def _to_list_item(run: models.Run) -> schemas.PaperRunListItem:
         pnl=run.pnl,
         snapshot_balance=run.snapshot_balance,
         name=(run.parameters or {}).get("name"),
-        stop_reason=run.stop_reason,
+        stop_reason=_paper_stop_reason(run, rejected=rejected),
         created_at=run.created_at,
     )
 
@@ -165,8 +198,26 @@ def list_paper_runs(
         instrument=instrument,
         created_by=created_by_filter,
     )
+    active_owners = {
+        run.user_id
+        for run in items
+        if run.status in (models.RunStatus.RUNNING, models.RunStatus.APPROVED)
+    }
+    rejected_owners = (
+        {
+            user_id
+            for (user_id,) in db.query(models.UserOandaCredentials.user_id)
+            .filter(
+                models.UserOandaCredentials.user_id.in_(active_owners),
+                models.UserOandaCredentials.auth_rejected_at.is_not(None),
+            )
+            .all()
+        }
+        if active_owners
+        else set()
+    )
     return schemas.PaperRunList(
-        items=[_to_list_item(r) for r in items],
+        items=[_to_list_item(r, rejected=r.user_id in rejected_owners) for r in items],
         total=total,
         page=page,
         page_size=page_size,
@@ -604,7 +655,12 @@ def get_paper_run(
         )
     _require_paper_run_owner(run, current_user)
     evolution_run_id = _resolve_evolution_run_id(db, run.strategy_genome_id)
-    return _to_public(run, evolution_run_id=evolution_run_id)
+    credentials = (
+        db.query(models.UserOandaCredentials)
+        .filter(models.UserOandaCredentials.user_id == run.user_id)
+        .one_or_none()
+    )
+    return _to_public(run, evolution_run_id=evolution_run_id, credentials=credentials)
 
 
 @router.post(
