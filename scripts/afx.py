@@ -147,6 +147,19 @@ def _add_evidence(sub) -> None:
         if name != "run":
             _add_evidence_pagination(action)
     _add_evidence_pagination(runs)
+    searches = actions.add_parser("searches", help="List strategy searches")
+    searches.add_argument("--pair")
+    searches.add_argument("--status")
+    _add_evidence_pagination(searches)
+    candidates = actions.add_parser("candidates", help="Read a search's candidates")
+    candidates.add_argument("search_id")
+    candidates.set_defaults(path="/searches/{id}/candidates")
+    _add_evidence_pagination(candidates)
+    summary = actions.add_parser("search-summary", help="Summarize strategy searches")
+    for name, action in (("searches", searches), ("search-summary", summary)):
+        action.set_defaults(path=f"/{name}")
+        action.add_argument("--from", metavar="DATETIME")
+        action.add_argument("--to", metavar="DATETIME")
     logs = actions.add_parser("logs", help="Read sanitized staging backend logs")
     logs.add_argument("--level", choices=("INFO", "WARNING", "ERROR", "CRITICAL"))
     logs.add_argument("--component")
@@ -267,7 +280,11 @@ def _read_evidence(args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     base_url = os.environ.get("AFX_EVIDENCE_URL") or _STAGING_EVIDENCE_URL
-    item_id = getattr(args, "run_id", None) or getattr(args, "trade_id", None)
+    item_id = (
+        getattr(args, "run_id", None)
+        or getattr(args, "trade_id", None)
+        or getattr(args, "search_id", None)
+    )
     path = args.path.format(id=quote(item_id, safe="") if item_id else "")
     filters = {
         name: value

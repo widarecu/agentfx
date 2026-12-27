@@ -64,15 +64,26 @@ _DEFAULT_MIN_BLOCKED_CANDIDATES = 2
 _DEFAULT_MIN_WINDOW_TRADES = 30
 _MAX_NAMED_OVERLAPS = 10
 
+GATE_B_MEASUREMENTS = {
+    "sharpe_min": ("sharpe", "Sharpe", "min", "ratio"),
+    "max_drawdown": ("max_drawdown", "Maximum drawdown", "max", "pct"),
+    "hit_rate_min": ("hit_rate", "Win rate", "min", "pct"),
+    "min_trades": ("n_trades", "Trade count", "min", "trades"),
+    "min_cagr": ("cagr", "Annualised return", "min", "pct"),
+}
+
 # Threshold specifications: (metric_key, label, direction, unit, safety_bound)
 # direction: "min" means metric >= threshold; "max" means abs(metric) <= threshold.
 # safety_bound: floor for "min" thresholds, ceiling for "max" thresholds.
 _THRESHOLD_SPECS: dict[str, tuple[str, str, str, str, float]] = {
-    "min_trades": ("n_trades", "Trade count", "min", "trades", 30.0),
-    "sharpe_min": ("sharpe", "Sharpe", "min", "ratio", 0.5),
-    "max_drawdown": ("max_drawdown", "Maximum drawdown", "max", "pct", 0.20),
-    "hit_rate_min": ("hit_rate", "Win rate", "min", "pct", 0.35),
-    "min_cagr": ("cagr", "Annualised return", "min", "pct", 0.01),
+    key: (*GATE_B_MEASUREMENTS[key], safety_bound)
+    for key, safety_bound in (
+        ("min_trades", 30.0),
+        ("sharpe_min", 0.5),
+        ("max_drawdown", 0.20),
+        ("hit_rate_min", 0.35),
+        ("min_cagr", 0.01),
+    )
 }
 
 _FAILURE_METRIC_PATTERNS: tuple[tuple[str, re.Pattern[str], float], ...] = (

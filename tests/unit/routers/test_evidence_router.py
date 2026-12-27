@@ -19,16 +19,22 @@ from agentfx.api.models import (
     AgentDecision,
     DecisionLog,
     EvidenceCall,
+    EvolutionRun,
+    Generation,
     Order,
     PaperEquitySnapshot,
     PlatformLogEvent,
     Run,
     RunEnvironment,
     RunStatus,
+    StrategyGenome,
     Trade,
     User,
     UserOandaCredentials,
+    ValidationAttempt,
+    ValidationFold,
 )
+from agentfx.api.models.evolution import EvolutionRunStatus, GenomeOrigin
 from agentfx.api.models.user_credentials import OandaEnvironment
 from agentfx.api.routers import evidence
 from agentfx.core.dsl.seeds import MA_CROSSOVER_SEED
@@ -74,8 +80,526 @@ def test_all_evidence_routes_are_get_only():
             "/runs/{run_id}/decisions",
             "/logs",
             "/deployments",
+            "/searches",
+            "/searches/{search_id}/candidates",
+            "/search-summary",
         )
     }
+
+
+@pytest.fixture(params=["legacy_decisions", "batched_decisions"])
+def search_evidence(evidence_db, request):
+    strategy = MA_CROSSOVER_SEED.model_dump(mode="json")
+    strategy["entry"]["hidden"] = "PRIVATE_STRATEGY"
+    metrics = {
+        "sharpe": 0.9,
+        "max_drawdown": -0.08,
+        "hit_rate": 0.55,
+        "n_trades": 350,
+        "cagr": 0.18,
+        "secret": "PRIVATE_METRICS",
+    }
+    thresholds = {
+        "sharpe_min": 1,
+        "max_drawdown": 0.10,
+        "hit_rate_min": 0.48,
+        "min_trades": 300,
+        "min_cagr": 0.15,
+    }
+    evidence_db.add_all(
+        [
+            EvolutionRun(
+                id="search",
+                status=EvolutionRunStatus.COMPLETED,
+                instrument="EUR_USD",
+                granularity="H1",
+                created_at=NOW,
+                started_at=NOW,
+                completed_at=NOW,
+                stop_reason="max_generations",
+                process_pid=4332,
+                config_json={
+                    "effective_data_window_start": "2022-01-01",
+                    "effective_data_window_end": "2026-10-01",
+                    "population_size": 20,
+                    "leverage": 10,
+                    "spread_pips": 1.4,
+                    "effective_spread_pips": 1.2,
+                    "min_cagr_pct": 0.15,
+                    "secret": "PRIVATE_CONFIG",
+                },
+                stop_conditions_json={"max_generations": 20},
+            ),
+            EvolutionRun(
+                id="empty",
+                status=EvolutionRunStatus.QUEUED,
+                instrument="GBP_USD",
+                granularity="H1",
+                created_at=NOW,
+                config_json=[],
+                stop_conditions_json={},
+            ),
+            EvolutionRun(
+                id="import",
+                status=EvolutionRunStatus.COMPLETED,
+                instrument="EUR_USD",
+                granularity="H1",
+                created_at=NOW,
+                config_json={},
+                stop_conditions_json={},
+                imported_from_run_id="search",
+                imported_from_email="PRIVATE_EMAIL",
+            ),
+        ]
+    )
+    evidence_db.add_all(
+        [
+            Generation(id="gen", run_id="search", index=0),
+            Generation(id="duplicate", run_id="import", index=0),
+        ]
+    )
+    for row_id, overrides in (
+        (
+            "near",
+            {
+                "validator_passed": False,
+                "validation_walk_forward": {
+                    "passed": False,
+                    "checks": [
+                        {
+                            "name": "aggregate_oos_gate_b",
+                            "passed": False,
+                            "metrics": metrics,
+                            "thresholds": thresholds,
+                        },
+                        {
+                            "name": "oos_fold_floor",
+                            "passed": True,
+                            "fold_index": 2,
+                            "thresholds": {
+                                "cagr_strictly_above": 0,
+                                "max_drawdown": 0.10,
+                            },
+                        },
+                    ],
+                },
+                "validation_dsr": {
+                    "threshold": 0.95,
+                    "probability": 0.97,
+                    "passed": True,
+                },
+            },
+        ),
+        (
+            "holdout",
+            {
+                "validator_passed": False,
+                "validation_robustness": {
+                    "status": "passed",
+                    "min_retention": 0.5,
+                    "max_drawdown_cap": 0.1,
+                    "baseline": {"sharpe": 1.2, "cagr": 0.2},
+                    "parameters": [
+                        {
+                            "variants": [
+                                {
+                                    "direction": "down",
+                                    "status": "passed",
+                                    "metrics": {
+                                        "cagr": 0.15,
+                                        "sharpe": 0.8,
+                                        "worst_fold_drawdown": 0.05,
+                                    },
+                                },
+                            ]
+                        }
+                    ],
+                },
+                "validation_holdout": {
+                    "status": "failed",
+                    "thresholds": thresholds,
+                    "metrics": {**metrics, "sharpe": 1.1, "cagr": 0.10},
+                    "reason": "PRIVATE_HOLDOUT",
+                },
+            },
+        ),
+        ("dropped", {"metrics_json": {**metrics, "sharpe": "NaN", "cagr": "Infinity"}}),
+        ("compiler", {"metrics_json": {"compiler_error": "PRIVATE_COMPILER"}}),
+        ("crashed", {"dsl_json": {"secret": "PRIVATE_INVALID"}}),
+        ("not-backtested", {"fitness": None, "metrics_json": None}),
+        ("imported-candidate", {"generation_id": "duplicate"}),
+    ):
+        values = dict(
+            id=row_id,
+            generation_id="gen",
+            origin=GenomeOrigin.MUTATION,
+            parent_ids=["genome_previous"],
+            dsl_json=strategy,
+            metrics_json=metrics,
+            fitness=0.5,
+            created_at=NOW,
+        )
+        evidence_db.add(StrategyGenome(**(values | overrides)))
+    evidence_db.add_all(
+        [
+            ValidationFold(
+                id="fold",
+                genome_id="near",
+                fold_index=2,
+                is_oos=True,
+                fold_start=NOW,
+                fold_end=NOW,
+                max_drawdown=-0.07,
+                cagr=0.05,
+                passed_gate_b=True,
+            ),
+            ValidationAttempt(
+                genome_id="near",
+                instrument="EUR_USD",
+                granularity="H1",
+                oos_start=NOW - timedelta(days=1),
+                oos_end=NOW,
+            ),
+            DecisionLog(
+                id="selected",
+                run_id="search",
+                agent_type="validator",
+                action="validation_selection",
+                outputs_json={"genome_ids": ["near", "holdout", "crashed"]}
+                | (
+                    {
+                        "attempted_ids": ["near", "holdout", "crashed"],
+                        "error_ids": ["crashed"],
+                    }
+                    if request.param == "batched_decisions"
+                    else {}
+                ),
+            ),
+            DecisionLog(
+                id="before-backtest",
+                run_id="search",
+                agent_type="ga",
+                action="discard_before_backtest",
+                outputs_json={"count": 2},
+            ),
+        ]
+    )
+    if request.param == "legacy_decisions":
+        evidence_db.add(
+            DecisionLog(
+                id="crash",
+                run_id="search",
+                agent_type="validator",
+                action="validation_error",
+                outputs_json={"genome_id": "crashed"},
+            )
+        )
+    evidence_db.commit()
+
+
+def test_searches_page_filters_settings_and_counts(client, search_evidence):
+    headers = {HEADER: PE_KEY}
+    path = f"{PREFIX}/searches"
+    params = {"from": "2026-12-04", "to": "2026-12-05", "limit": 1}
+    first = client.get(path, params=params, headers=headers)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-store"
+    body = first.json()
+    [search] = body["items"]
+    assert search["id"] == "search"
+    assert body["evidence_ids"] == ["search"]
+    assert (search["pair"], search["timeframe"]) == ("EUR_USD", "H1")
+    assert (search["population_size"], search["max_generations"]) == (20, 20)
+    assert (search["spread_pips"], search["leverage"], search["min_cagr_pct"]) == (
+        1.2,
+        10,
+        0.15,
+    )
+    assert search["data_window_source"] == "effective"
+    assert search["data_window_start"] == "2022-01-01T00:00:00Z"
+    assert search["data_window_end"] == "2026-10-01T00:00:00Z"
+    assert search["created_at"] == search["started_at"] == search["completed_at"]
+    assert search["stop_reason"] == "max_generations"
+    assert search["counts"] == {
+        "candidates_generated": 8,
+        "candidates_backtested": 5,
+        "candidates_sent_to_validation": 3,
+        "validation_completed": 2,
+        "candidates_validated": 0,
+    }
+    second = client.get(
+        path, params=params | {"cursor": body["next_cursor"]}, headers=headers
+    )
+    assert [item["id"] for item in second.json()["items"]] == ["empty"]
+    assert second.json()["next_cursor"] is None
+    filtered = client.get(
+        path, params=params | {"pair": "eurusd", "status": "completed"}, headers=headers
+    )
+    assert filtered.json()["items"] == [search]
+    assert filtered.json()["next_cursor"] is None
+    assert "PRIVATE_" not in first.text + second.text + filtered.text
+    assert not {"process_pid", "created_by", "imported_from_email"} & search.keys()
+
+
+def test_candidate_page_preserves_strategy_lineage_and_check_measurements(
+    client, search_evidence
+):
+    headers = {HEADER: PE_KEY}
+    path = f"{PREFIX}/searches/search/candidates"
+    first = client.get(path, params={"limit": 1}, headers=headers)
+    assert first.status_code == 200
+    [near] = first.json()["items"]
+    assert near["id"] == "near"
+    assert near["strategy"] == MA_CROSSOVER_SEED.model_dump(mode="json")
+    assert near["origin"] == "mutation" and near["parent_ids"] == ["genome_previous"]
+    assert near["backtest"]["n_trades"] == 350
+    assert near["sent_to_validation"] and near["validator_passed"] is False
+    samples = {(check["name"], check["metric"]): check for check in near["checks"]}
+    sharpe = samples["aggregate_oos_gate_b", "sharpe"]
+    assert (sharpe["unit"], sharpe["threshold"], sharpe["value"], sharpe["passed"]) == (
+        "ratio",
+        1,
+        0.9,
+        False,
+    )
+    assert sharpe["margin"] == pytest.approx(-0.1)
+    fold = samples["oos_fold_floor", "max_drawdown"]
+    assert fold["fold_index"] == 2
+    assert (fold["value"], fold["threshold"], fold["comparison"]) == (0.07, 0.1, "<=")
+    assert fold["margin"] == pytest.approx(0.03)
+    dsr = samples["deflated_sharpe", "probability"]
+    assert dsr["passed"] is True and dsr["margin"] == pytest.approx(0.02)
+    second = client.get(
+        path, params={"cursor": first.json()["next_cursor"]}, headers=headers
+    )
+    rest = {item["id"]: item for item in second.json()["items"]}
+    assert set(rest) == {"holdout", "dropped", "crashed", "compiler"}
+    assert (
+        rest["dropped"]["drop_reason"]
+        == "not_selected_among_top_unique_training_strategies"
+    )
+    assert rest["dropped"]["sent_to_validation"] is False
+    assert rest["dropped"]["backtest"]["sharpe"] is None
+    assert rest["dropped"]["backtest"]["cagr"] is None
+    assert rest["crashed"]["drop_reason"] == "validator_error"
+    assert rest["crashed"]["strategy"] is None
+    assert rest["compiler"]["drop_reason"] == "compiler_rejected"
+    holdout = rest["holdout"]["checks"]
+    assert any(
+        check["name"] == "sealed_holdout" and check["passed"] is False
+        for check in holdout
+    )
+    assert any(
+        check["name"] == "parameter_robustness"
+        and check["direction"] == "down"
+        and check["metric"] == "sharpe"
+        and check["threshold"] == 0.6
+        and check["margin"] == pytest.approx(0.2)
+        for check in holdout
+    )
+    assert "PRIVATE_" not in first.text + second.text
+
+
+def test_search_summary_counts_failures_once_and_ranks_near_misses(
+    client, search_evidence
+):
+    response = client.get(
+        f"{PREFIX}/search-summary?from=2026-12-04&to=2026-12-05",
+        headers={HEADER: PE_KEY},
+    )
+    assert response.status_code == 200
+    [summary] = response.json()["items"]
+    assert summary["searches"] == 2
+    assert summary["counts"]["candidates_backtested"] == 5
+    assert summary["stage_failures"] == {
+        "discarded_before_backtest": 2,
+        "backtest_rejected": 1,
+        "not_sent_to_validation": 1,
+        "validation_incomplete": 1,
+        "validation_rejected": 2,
+        "validation_dispatch_unknown": 0,
+    }
+    assert summary["check_failures"] == [
+        {"name": name, "failed": 1, "unavailable": 0}
+        for name in ("aggregate_oos_gate_b", "sealed_holdout")
+    ]
+    near, holdout = summary["closest_candidates"]
+    assert (near["id"], holdout["id"]) == ("near", "holdout")
+    assert near["distance"] == pytest.approx(0.1)
+    assert holdout["distance"] == pytest.approx(1 / 3)
+    assert near["checks"] and holdout["checks"]
+    assert response.json()["evidence_ids"] == ["search", "near", "holdout"]
+
+
+def test_search_endpoints_empty_refused_and_missing(
+    client, evidence_db, search_evidence
+):
+    headers = {HEADER: PE_KEY}
+    for path in ("/searches", "/searches/search/candidates", "/search-summary"):
+        assert client.get(PREFIX + path).status_code == 401
+    for path in (
+        "/searches?pair=not-a-pair",
+        "/searches/search/candidates?cursor=bad",
+        "/search-summary?from=2026-01-01&to=2026-06-01",
+    ):
+        response = client.get(PREFIX + path, headers=headers)
+        assert response.status_code == 422
+        assert response.headers["cache-control"] == "no-store"
+    for search_id in ("missing", "import"):
+        response = client.get(
+            f"{PREFIX}/searches/{search_id}/candidates", headers=headers
+        )
+        assert response.status_code == 404
+        assert response.headers["cache-control"] == "no-store"
+    empty = client.get(f"{PREFIX}/searches/empty/candidates", headers=headers)
+    assert empty.json()["items"] == []
+    summary = client.get(
+        f"{PREFIX}/search-summary?from=2020-01-01&to=2020-01-01", headers=headers
+    )
+    [item] = summary.json()["items"]
+    assert item["searches"] == 0 and item["closest_candidates"] == []
+    assert all(count == 0 for count in item["counts"].values())
+    calls = evidence_db.scalars(select(EvidenceCall).order_by(EvidenceCall.id)).all()
+    endpoints = ["searches", "candidates", "search_summary"]
+    assert [(call.question["endpoint"], call.result) for call in calls] == [
+        *((endpoint, "refused") for endpoint in endpoints * 2),
+        ("candidates", "not_found"),
+        ("candidates", "not_found"),
+        ("candidates", "ok"),
+        ("search_summary", "ok"),
+    ]
+
+
+def test_search_legacy_verdicts_and_recorded_preselection_stop(client, evidence_db):
+    for search_id in ("legacy", "stopped"):
+        evidence_db.add(
+            EvolutionRun(
+                id=search_id,
+                status=EvolutionRunStatus.STOPPED,
+                instrument="EUR_USD",
+                granularity="H1",
+                created_at=NOW,
+                config_json={},
+                stop_conditions_json={},
+            )
+        )
+        evidence_db.add(Generation(id=f"gen-{search_id}", run_id=search_id, index=0))
+        for genome_id, verdict in (
+            ("unjudged", None),
+            ("passed", True),
+            ("failed", False),
+        ):
+            evidence_db.add(
+                StrategyGenome(
+                    id=f"{search_id}-{genome_id}",
+                    generation_id=f"gen-{search_id}",
+                    origin=GenomeOrigin.SEED,
+                    dsl_json=MA_CROSSOVER_SEED.model_dump(),
+                    fitness=float("inf"),
+                    validator_passed=verdict,
+                    created_at=NOW,
+                )
+            )
+    evidence_db.add(
+        DecisionLog(
+            id="started",
+            run_id="stopped",
+            agent_type="orchestrator",
+            action="run_started",
+            outputs_json={"search_evidence_version": 1},
+        )
+    )
+    evidence_db.commit()
+    headers = {HEADER: PE_KEY}
+    for search_id, sent, reason in (
+        ("legacy", None, "validation_dispatch_not_recorded"),
+        ("stopped", False, "search_ended_before_validation_selection"),
+    ):
+        response = client.get(
+            f"{PREFIX}/searches/{search_id}/candidates", headers=headers
+        )
+        assert response.status_code == 200
+        candidates = {row["id"]: row for row in response.json()["items"]}
+        unjudged = candidates[f"{search_id}-unjudged"]
+        assert unjudged["sent_to_validation"] is sent
+        assert unjudged["drop_reason"] == reason
+        assert unjudged["backtest"]["fitness"] is None
+        assert candidates[f"{search_id}-passed"]["validator_passed"] is True
+        assert candidates[f"{search_id}-failed"]["checks"] == []
+    response = client.get(
+        f"{PREFIX}/search-summary?from=2026-12-04&to=2026-12-05", headers=headers
+    )
+    [summary] = response.json()["items"]
+    assert summary["counts"]["candidates_validated"] == 2
+    assert summary["stage_failures"]["not_sent_to_validation"] == 1
+    assert summary["stage_failures"]["validation_dispatch_unknown"] == 1
+    assert summary["check_failures"] == [
+        {"name": "not_recorded", "failed": 2, "unavailable": 0}
+    ]
+    assert summary["closest_candidates"] == []
+
+
+@pytest.mark.parametrize("unparsed", [False, True])
+def test_search_evidence_recovers_legacy_failures(
+    client, evidence_db, search_evidence, unparsed
+):
+    genome = evidence_db.get(StrategyGenome, "near")
+    genome.validation_walk_forward = None
+    genome.validation_failures = [
+        "Sharpe 1.19 < 1.2",
+        "OOS fold 2/4: CAGR -0.5% is not profitable",
+        "OOS fold 3/4: Max DD 10.1% > cap 10%",
+    ]
+    if unparsed:
+        genome.validation_failures += ["Unknown historical rejection PRIVATE_LEGACY"]
+    evidence_db.commit()
+    headers = {HEADER: PE_KEY}
+    response = client.get(f"{PREFIX}/searches/search/candidates", headers=headers)
+    assert response.status_code == 200
+    [candidate] = [item for item in response.json()["items"] if item["id"] == "near"]
+    failures = [c for c in candidate["checks"] if c["check_status"] == "failed"]
+    assert [c["name"] for c in failures[:3]] == [
+        "aggregate_oos_gate_b",
+        "oos_fold_floor",
+        "oos_fold_floor",
+    ]
+    for check, metric, unit, comparison, threshold, value, margin, fold in zip(
+        failures,
+        ("sharpe", "cagr", "max_drawdown"),
+        ("ratio", "fraction", "fraction"),
+        (">=", ">", "<="),
+        (1.2, 0, 0.10),
+        (1.19, -0.005, 0.101),
+        (-0.01, -0.005, -0.001),
+        (None, 2, 3),
+    ):
+        assert (check["metric"], check["unit"], check["comparison"]) == (
+            metric,
+            unit,
+            comparison,
+        )
+        assert (check["threshold"], check["value"], check["margin"]) == pytest.approx(
+            (threshold, value, margin)
+        )
+        assert check["passed"] is False
+        assert check["fold_number"] == fold
+    assert "PRIVATE_LEGACY" not in response.text
+    summary_response = client.get(
+        f"{PREFIX}/search-summary?from=2026-12-04&to=2026-12-05", headers=headers
+    )
+    [summary] = summary_response.json()["items"]
+    counts = {item["name"]: item["failed"] for item in summary["check_failures"]}
+    assert counts["aggregate_oos_gate_b"] == counts["oos_fold_floor"] == 1
+    assert "not_recorded" not in counts
+    ranked_ids = {item["id"] for item in summary["closest_candidates"]}
+    if unparsed:
+        assert failures[-1]["name"] == "legacy_validation_failure"
+        assert failures[-1]["value"] is None
+        assert counts["legacy_validation_failure"] == 1
+        assert "near" not in ranked_ids
+    else:
+        assert len(failures) == 3
+        assert "near" in ranked_ids
 
 
 @pytest.mark.parametrize(

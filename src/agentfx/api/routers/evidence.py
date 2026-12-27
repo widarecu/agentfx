@@ -15,6 +15,7 @@ from pydantic import StringConstraints
 from agentfx.api.core.agent_auth import EvidenceAuthRefusal, authenticate_evidence_agent
 from agentfx.api.core.database import engine
 from agentfx.api.models import RunStatus
+from agentfx.api.models.evolution import EvolutionRunStatus
 from agentfx.api.services import evidence
 from agentfx.integrations.deployment_history import DeploymentHistoryUnavailable
 from agentfx.integrations.revalidation_output import REVALIDATION_BATCH_SIZE
@@ -50,6 +51,10 @@ class EvidenceRoute(APIRoute):
             except evidence.InvalidEvidenceQuery as exc:
                 raise HTTPException(
                     status_code=422, detail=str(exc), headers=_NO_STORE
+                ) from None
+            except evidence.SearchNotFound:
+                raise HTTPException(
+                    status_code=404, detail="Search not found.", headers=_NO_STORE
                 ) from None
             except DeploymentHistoryUnavailable:
                 raise HTTPException(
@@ -156,6 +161,41 @@ def runs(
 @router.get("/runs/{run_id}")
 def run(run_id: str, queries: Queries) -> evidence.EvidenceAnswer[evidence.RunDetail]:
     return queries.run(run_id)
+
+
+@router.get("/searches")
+def searches(
+    queries: Queries,
+    page: Page,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+    pair: str | None = None,
+    status: EvolutionRunStatus | None = None,
+) -> evidence.EvidenceAnswer[evidence.StrategySearch]:
+    return queries.searches(
+        date_from=date_from,
+        date_to=date_to,
+        pair=pair,
+        status=status,
+        limit=page.limit,
+        cursor=page.cursor,
+    )
+
+
+@router.get("/searches/{search_id}/candidates")
+def candidates(
+    search_id: str, queries: Queries, page: Page
+) -> evidence.EvidenceAnswer[evidence.SearchCandidate]:
+    return queries.candidates(search_id, limit=page.limit, cursor=page.cursor)
+
+
+@router.get("/search-summary")
+def search_summary(
+    queries: Queries,
+    date_from: DateFrom = None,
+    date_to: DateTo = None,
+) -> evidence.EvidenceAnswer[evidence.SearchSummary]:
+    return queries.search_summary(date_from=date_from, date_to=date_to)
 
 
 @router.get("/runs/{run_id}/trades")
