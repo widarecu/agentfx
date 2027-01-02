@@ -1135,15 +1135,26 @@ class OrchestratorAgent(BaseAgent):
             if existing is None or g.fitness_value > existing.fitness_value:
                 self._hall_of_fame[key] = g
 
-    def _top_k_by_fitness(self, k: int) -> list[Genome]:
-        """Return the top-K unique genomes from the hall of fame, sorted
-        by descending fitness. K is clamped to the hall size."""
+    def _top_k_by_fitness(self, k: int) -> tuple[list[Genome], int]:
+        """Return the top-K distinct genomes and total training copies excluded."""
         ranked = sorted(
             self._hall_of_fame.values(),
             key=lambda g: g.fitness_value,
             reverse=True,
         )
-        return ranked[: max(0, k)]
+        seen_trade_keys: set[str] = set()
+        selected: list[Genome] = []
+        duplicates_excluded = 0
+        for genome in ranked:
+            trade_key = (genome.metrics or {}).get("training_trade_key")
+            if trade_key:
+                if trade_key in seen_trade_keys:
+                    duplicates_excluded += 1
+                    continue
+                seen_trade_keys.add(trade_key)
+            if len(selected) < k:
+                selected.append(genome)
+        return selected, duplicates_excluded
 
     def _evaluate_population_fitness(
         self,
@@ -1601,8 +1612,9 @@ class OrchestratorAgent(BaseAgent):
         ``None`` when no genome was successfully validated (defensive).
 
         K = ``config.top_n_to_validate``. Genomes are drawn from the
-        cross-generation hall of fame (deduped by spec content), so an
-        elite carried across many generations is validated exactly once.
+        cross-generation hall of fame (deduped by spec content). Of the
+        genomes with identical executions on all training folds, only
+        the highest-fitness one is eligible for the validation batch.
 
         Why top-K instead of just run-best: training fitness is
         GA-biased toward overfit shapes, so the single run-best
@@ -1619,7 +1631,7 @@ class OrchestratorAgent(BaseAgent):
         old single-best contract is preserved).
         """
         k = max(1, int(self.config.top_n_to_validate))
-        top_k = self._top_k_by_fitness(k)
+        top_k, duplicates_excluded = self._top_k_by_fitness(k)
 
         if not top_k and best_genome_overall is not None:
             # Defensive fallback — hall of fame should always contain
@@ -1646,6 +1658,7 @@ class OrchestratorAgent(BaseAgent):
                     action="validation_selection",
                     outputs_json={
                         "genome_ids": [g.id for g in top_k if g.id is not None],
+                        "duplicates_excluded": duplicates_excluded,
                         "attempted_ids": attempted_ids,
                         "error_ids": error_ids,
                     },

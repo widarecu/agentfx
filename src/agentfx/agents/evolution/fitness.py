@@ -55,6 +55,8 @@ database. Production code passes the real `run_backtest_from_db`.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 from datetime import datetime
@@ -410,6 +412,34 @@ def _aggregate_fold_metrics(
     return raw_fitness, aggregated
 
 
+def _training_fold_trade_key(result: Any) -> str | None:
+    """Fingerprint executions, not summary metrics or trade labels.
+
+    An empty ledger is a known empty fold; a missing ledger is unknown.
+    """
+    trades = result.get("trades") if isinstance(result, dict) else None
+    if not isinstance(trades, list):
+        return None
+    if not trades:
+        return ""
+
+    fields = (
+        "entry_timestamp",
+        "exit_timestamp",
+        "direction",
+        "entry_price",
+        "exit_price",
+        "position_size",
+        "net_pnl_dollars",
+    )
+    try:
+        executions = [[trade[field] for field in fields] for trade in trades]
+        payload = json.dumps(executions, separators=(",", ":"), allow_nan=False)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def compute_fitness(
     spec: StrategySpec,
     *,
@@ -471,7 +501,9 @@ def compute_fitness(
         (fitness_value, metrics_dict). In fold-consistent mode,
         metrics_dict includes ``per_fold_sharpe``,
         ``fold_consistency_std``, ``fold_consistency_lambda``, and
-        ``mean_fold_sharpe`` for inspection.
+        ``mean_fold_sharpe`` for inspection. When all ledgers are known
+        and at least one trade closed, metrics also include a training
+        trade key for validation selection.
     """
     if backtest_fn is None:
         # Lazy import to avoid pulling DB layer at module import time —
@@ -486,11 +518,10 @@ def compute_fitness(
     # This is the canonical metric definition the platform uses end-to-end
     # — without it, GA fitness would optimise against a fictional always-
     # 100%-invested unit-position pipeline that disagrees with what the
-    # account actually does. The trades[] / signals[] in the response are
-    # ignored here (fitness only needs `metrics`), but the trade walk
-    # itself is what makes the metrics ledger-based.
+    # account actually does.
     backtest_kwargs.setdefault("capture_signals", True)
     strategy_params = {"spec": spec.model_dump(mode="json")}
+    fold_trade_keys: list[str | None] = []
 
     try:
         if training_folds is not None and len(training_folds) > 0:
@@ -509,6 +540,7 @@ def compute_fitness(
                 per_fold_metrics.append(
                     result.get("metrics", {}) if isinstance(result, dict) else {}
                 )
+                fold_trade_keys.append(_training_fold_trade_key(result))
 
             raw_fitness, metrics = _aggregate_fold_metrics(
                 per_fold_metrics,
@@ -526,7 +558,10 @@ def compute_fitness(
                 **backtest_kwargs,
             )
 
-            metrics = result.get("metrics", {}) if isinstance(result, dict) else {}
+            metrics = (
+                dict(result.get("metrics", {})) if isinstance(result, dict) else {}
+            )
+            fold_trade_keys.append(_training_fold_trade_key(result))
 
             # Apply Gate-B-proximity scoring on the single window.
             # fold_std_sharpe=0.0 because there is no fold variance in
@@ -572,6 +607,8 @@ def compute_fitness(
     # this the user can't see why a 1.5 raw-Sharpe strategy got fitness
     # 0.39 (variance penalty + Gate-B dilution + diversity).
     metrics["penalty_breakdown"] = penalty_breakdown
+    if None not in fold_trade_keys and any(fold_trade_keys):
+        metrics["training_trade_key"] = ":".join(key or "" for key in fold_trade_keys)
 
     return fitness, metrics
 

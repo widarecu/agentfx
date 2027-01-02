@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
@@ -101,6 +102,59 @@ class TestIsNearElite:
 
 
 class TestComputeFitness:
+    def test_training_trade_key_matches_executions_across_folds(self) -> None:
+        start = datetime(2024, 1, 1, tzinfo=UTC)
+        middle, end = start + timedelta(days=1), start + timedelta(days=2)
+        folds = [(start, middle), (middle, end)]
+        trade = {
+            "entry_timestamp": start.isoformat(),
+            "exit_timestamp": middle.isoformat(),
+            "direction": "long",
+            "entry_price": 1.1,
+            "exit_price": 1.2,
+            "position_size": 10,
+            "net_pnl_dollars": 0.99,
+        }
+        first_fold = {"metrics": _gate_passing_metrics(), "trades": [trade]}
+        empty_fold = {"metrics": _gate_passing_metrics(), "trades": []}
+
+        def metrics(spec, *fold_results):
+            return compute_fitness(
+                spec,
+                instrument="EUR_USD",
+                training_folds=folds,
+                backtest_fn=MagicMock(side_effect=fold_results),
+            )[1]
+
+        key = metrics(MA_CROSSOVER_SEED, first_fold, empty_fold)["training_trade_key"]
+        renamed = {**first_fold, "trades": [{**trade, "id": "generated-label"}]}
+        assert (
+            metrics(RSI_MEAN_REVERSION_SEED, renamed, empty_fold)["training_trade_key"]
+            == key
+        )
+        resized = {**first_fold, "trades": [{**trade, "position_size": 20}]}
+        assert (
+            metrics(MA_CROSSOVER_SEED, resized, empty_fold)["training_trade_key"] != key
+        )
+        assert (
+            metrics(MA_CROSSOVER_SEED, empty_fold, first_fold)["training_trade_key"]
+            != key
+        )
+        assert "training_trade_key" not in metrics(
+            MA_CROSSOVER_SEED, first_fold, {"metrics": _gate_passing_metrics()}
+        )
+
+    @pytest.mark.parametrize("trades", [[], [{}]])
+    def test_no_training_trade_key_without_known_executions(self, trades) -> None:
+        _, metrics = compute_fitness(
+            MA_CROSSOVER_SEED,
+            instrument="EUR_USD",
+            backtest_fn=MagicMock(
+                return_value={"metrics": _gate_passing_metrics(), "trades": trades}
+            ),
+        )
+        assert "training_trade_key" not in metrics
+
     def test_gate_b_proximity_used_as_raw_fitness(self) -> None:
         """Single-window mode uses Gate-B-proximity score, not raw Sharpe.
 
