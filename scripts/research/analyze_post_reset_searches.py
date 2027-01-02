@@ -38,6 +38,8 @@ SHAPE_METRICS = (
     "max_hold_bars",
 )
 TRIAL_COUNTS = (1, 15, 30, 45, 60, 75, 100, 150, 300)
+PROPOSED_DSR_THRESHOLD = 0.85
+LOWER_TRADE_FLOOR_TIMEFRAMES = {"H1", "H4", "H12", "D"}
 REQUEST_INTERVAL = 1.25
 
 
@@ -98,16 +100,18 @@ def paged(fetch, *args):
         cursor_args = ("--cursor", cursor)
 
 
-def collect(fetch=None):
+def collect(fetch=None, *, from_at=RESET):
     if fetch is None:
         fetch = rate_limited_evidence()
-    as_of, searches = paged(fetch, "searches", "--from", RESET, "--status", "completed")
+    as_of, searches = paged(
+        fetch, "searches", "--from", from_at, "--status", "completed"
+    )
     candidates = {}
     for search in searches:
         _, rows = paged(fetch, "candidates", search["id"])
         candidates[search["id"]] = rows
     return {
-        "from": RESET,
+        "from": from_at,
         "as_of": as_of,
         "searches": searches,
         "candidates": candidates,
@@ -185,6 +189,85 @@ def distribution(values):
     return result
 
 
+def recorded_checks(checks):
+    aggregate, folds, dsr = {}, defaultdict(dict), {}
+    for check in checks:
+        metric = check["metric"]
+        if check["name"] == AGGREGATE:
+            aggregate[metric] = check
+        elif check["name"] == FLOOR and metric in FOLD_METRICS:
+            fold_key = (check["fold_index"], check["fold_number"])
+            if fold_key != (None, None):
+                folds[fold_key][metric] = check
+        elif check["name"] == DSR and metric == "probability":
+            dsr = check
+    return aggregate, folds, dsr
+
+
+def proposal_overlap(candidates):
+    counts = dict.fromkeys(
+        (
+            "four_passing_folds",
+            "four_passing_folds_and_current_gate_b",
+            "proposal_1",
+            "proposal_1_and_current_gate_b",
+            "proposal_1_and_3",
+            "proposal_1_and_3_sharpe_ge_2_41",
+            "proposal_1_and_3_sharpe_ge_1",
+        ),
+        0,
+    )
+    for candidate in candidates:
+        aggregate, folds, _ = recorded_checks(candidate["checks"])
+        gate_b = all(
+            aggregate.get(metric, {}).get("passed") is True for metric in GATE_METRICS
+        )
+        if len(folds) != 5:
+            continue
+        existing = [
+            combined([fold.get(metric, {}).get("passed") for metric in FOLD_METRICS])
+            for fold in folds.values()
+        ]
+        if None not in existing and existing.count(True) == 4:
+            counts["four_passing_folds"] += 1
+            counts["four_passing_folds_and_current_gate_b"] += gate_b
+        cagrs = [fold.get("cagr", {}).get("value") for fold in folds.values()]
+        drawdowns = [
+            fold.get("max_drawdown", {}).get("value") for fold in folds.values()
+        ]
+        if (
+            any(value is None for value in (*cagrs, *drawdowns))
+            or sum(value > 0 for value in cagrs) < 4
+            or min(cagrs) < -0.02
+            or max(drawdowns) > 0.10
+        ):
+            continue
+        counts["proposal_1"] += 1
+        counts["proposal_1_and_current_gate_b"] += gate_b
+        sharpe, drawdown, hit_rate, trades, cagr = (
+            aggregate.get(metric, {}).get("value") for metric in GATE_METRICS
+        )
+        # Keep the existing trade floor outside the specified slower timeframes.
+        trade_floor = (
+            150 if candidate["timeframe"] in LOWER_TRADE_FLOOR_TIMEFRAMES else 300
+        )
+        if (
+            all(
+                value is not None
+                for value in (sharpe, drawdown, hit_rate, trades, cagr)
+            )
+            and sharpe >= 1.0
+            and drawdown <= 0.10
+            and hit_rate >= 0.48
+            and trades >= trade_floor
+            and cagr >= 0.05
+        ):
+            counts["proposal_1_and_3"] += 1
+            counts["proposal_1_and_3_sharpe_ge_2_41"] += sharpe >= 2.41
+            counts["proposal_1_and_3_sharpe_ge_1"] += sharpe >= 1.0
+    return counts
+
+
 def validation_breakdown(candidates):
     gate = {metric: [] for metric in GATE_METRICS}
     gate_outcomes, floor_outcomes, dsr_outcomes, probabilities = [], [], [], []
@@ -193,17 +276,11 @@ def validation_breakdown(candidates):
     fold_distribution = Counter()
     failing_fold_counts = []
     for candidate in candidates:
-        aggregate, folds, dsr = {}, defaultdict(dict), {}
-        for check in candidate["checks"]:
-            metric = check["metric"]
-            if check["name"] == AGGREGATE:
-                aggregate[metric] = check
-            elif check["name"] == FLOOR:
-                fold_key = (check["fold_index"], check["fold_number"])
-                if fold_key != (None, None):
-                    folds[fold_key][metric] = check["passed"]
-            elif check["name"] == DSR and metric == "probability":
-                dsr = check
+        aggregate, fold_checks, dsr = recorded_checks(candidate["checks"])
+        folds = [
+            {metric: check["passed"] for metric, check in fold.items()}
+            for fold in fold_checks.values()
+        ]
         gate_values = [
             aggregate.get(metric, {}).get("passed") for metric in GATE_METRICS
         ]
@@ -215,15 +292,14 @@ def validation_breakdown(candidates):
             probabilities.append(dsr["value"])
 
         verdicts = [
-            combined([fold.get(metric) for metric in FOLD_METRICS])
-            for fold in folds.values()
+            combined([fold.get(metric) for metric in FOLD_METRICS]) for fold in folds
         ]
         complete = len(verdicts) == 5 and None not in verdicts
         floor_outcomes.append(
             combined(verdicts) if complete or False in verdicts else None
         )
         for metric in FOLD_METRICS:
-            metric_outcomes = [fold.get(metric) for fold in folds.values()]
+            metric_outcomes = [fold.get(metric) for fold in folds]
             fold_metrics[metric].extend(metric_outcomes)
             candidate_fold_metrics[metric].append(
                 combined(metric_outcomes)
@@ -405,7 +481,7 @@ def trial_growth(searches):
     return growth
 
 
-def modeled_bars():
+def modeled_bars(threshold=DEFAULT_DSR_THRESHOLD):
     cases = [(days, 0, 3) for days in (252, 350, 400)] + [
         (350, -2, 3),
         (350, 2, 3),
@@ -418,11 +494,11 @@ def modeled_bars():
             "skewness": skew,
             "pearson_kurtosis": kurtosis,
             "reference_annualized_sharpe": 1.0,
-            "probability_threshold": DEFAULT_DSR_THRESHOLD,
+            "probability_threshold": threshold,
             "implied_bar": deflated_sharpe(
                 SharpeSample(days, 1 / sqrt(252), skew, kurtosis),
                 trial_count=trials,
-                threshold=DEFAULT_DSR_THRESHOLD,
+                threshold=threshold,
             )[1],
         }
         for trials in TRIAL_COUNTS
@@ -454,7 +530,7 @@ def analyze(snapshot):
         for row in rows:
             if row["validator_passed"] is None:
                 continue
-            completed.append(row)
+            completed.append({**row, "timeframe": timeframe})
             checks = row["checks"]
             distance = (
                 passing_distance(checks) if row["validator_passed"] is False else None
@@ -497,13 +573,14 @@ def analyze(snapshot):
             for (pair, tf), values in sorted(grouped.items())
         ],
         "validation": validation_breakdown(completed),
+        "proposal_overlap": proposal_overlap(completed),
         "candidate_shapes": candidate_shapes(completed),
         "exit_observations": exit_observations(completed),
         "closest": sorted(closest, key=lambda row: (row["distance"], row["id"]))[:10],
         "best_aggregate_sharpe": sorted(
             best, key=lambda row: (-row["aggregate_oos_sharpe"], row["id"])
         )[:1],
-        "modeled_dsr_bars": modeled_bars(),
+        "modeled_dsr_bars": modeled_bars() + modeled_bars(PROPOSED_DSR_THRESHOLD),
     }
 
 
@@ -654,6 +731,37 @@ def markdown(report):
                 ("Passing folds out of five", "Candidates"),
                 floor["out_of_five"].items(),
             ),
+            "### Proposal overlap (recorded candidates)",
+            table(
+                ("Scenario", "Candidates"),
+                (
+                    (label, report["proposal_overlap"][key])
+                    for key, label in (
+                        ("four_passing_folds", "Exactly four passing folds"),
+                        (
+                            "four_passing_folds_and_current_gate_b",
+                            "Four passing folds and current Gate B",
+                        ),
+                        ("proposal_1", "Proposal 1 fold floor"),
+                        (
+                            "proposal_1_and_current_gate_b",
+                            "Proposal 1 and current Gate B",
+                        ),
+                        ("proposal_1_and_3", "Proposals 1 and 3"),
+                        (
+                            "proposal_1_and_3_sharpe_ge_2_41",
+                            "Proposals 1 and 3, median OOS Sharpe ≥ 2.41",
+                        ),
+                        (
+                            "proposal_1_and_3_sharpe_ge_1",
+                            "Proposals 1 and 3, median OOS Sharpe ≥ 1.0",
+                        ),
+                    )
+                ),
+            ),
+            "Proposal 2 (cap N at 30 and require probability ≥ 85%) is not evaluable "
+            "per candidate: evidence does not expose full_oos_sharpe or stored n_trials. "
+            "Median OOS Sharpe cutoffs are illustrative comparisons, not DSR passes.",
             table(
                 (
                     "DSR observations",
@@ -715,27 +823,31 @@ def markdown(report):
                     for row in report["by_pair_timeframe"]
                 ),
             ),
-            "The modeled bars use 95% probability, a reference annualized Sharpe of 1, "
+            "The modeled bars use a reference annualized Sharpe of 1 "
             "and Pearson (not excess) kurtosis. These are conditional bars, not measured candidate bars.",
         ]
     )
-    bars = defaultdict(list)
+    bars = defaultdict(lambda: defaultdict(list))
     for row in report["modeled_dsr_bars"]:
-        bars[row["trials"]].append(f"{row['implied_bar']:.3f}")
-    sections.append(
-        table(
-            (
-                "Trials",
-                "252 days",
-                "350 days",
-                "400 days",
-                "350 / skew −2",
-                "350 / skew +2",
-                "350 / kurtosis 9",
-            ),
-            ((trials, *values) for trials, values in bars.items()),
+        bars[row["probability_threshold"]][row["trials"]].append(
+            f"{row['implied_bar']:.3f}"
         )
-    )
+    for threshold, by_trial in bars.items():
+        sections.append(f"### {threshold:.0%} probability threshold")
+        sections.append(
+            table(
+                (
+                    "Trials",
+                    "252 days",
+                    "350 days",
+                    "400 days",
+                    "350 / skew −2",
+                    "350 / skew +2",
+                    "350 / kurtosis 9",
+                ),
+                ((trials, *values) for trials, values in by_trial.items()),
+            )
+        )
     if report["best_aggregate_sharpe"]:
         top = report["best_aggregate_sharpe"][0]
         sections.append(
@@ -802,6 +914,12 @@ def markdown(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--from",
+        "--from-at",
+        dest="from_at",
+        help=f"Search creation lower bound (default: {RESET}); must match the recorded bound when replaying",
+    )
+    parser.add_argument(
         "--input-json", type=Path, help="Read a previously saved evidence snapshot"
     )
     parser.add_argument(
@@ -815,8 +933,14 @@ def main(argv=None):
         if args.input_json:
             with args.input_json.open() as source:
                 snapshot = json.load(source)
+            if args.from_at and datetime.fromisoformat(
+                args.from_at
+            ) != datetime.fromisoformat(snapshot["from"]):
+                raise ValueError(
+                    "--from must match the saved snapshot's search lower bound"
+                )
         else:
-            snapshot = collect()
+            snapshot = collect(from_at=args.from_at or RESET)
         report = analyze(snapshot)
         if args.save_json:
             with args.save_json.open("w") as output:

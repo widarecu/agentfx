@@ -1,6 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
@@ -97,8 +98,83 @@ def test_csv_window_guard_is_strict_and_override_keeps_data_checks(tmp_path):
         ablation.load_candles(path, allow_any_window=True)
 
 
+def test_db_loader_uses_read_only_transaction_and_exclusive_cutoff(monkeypatch):
+    from sqlalchemy.dialects import postgresql
+
+    from agentfx.api.core import database
+
+    frame = candle_frame("2021-12-19T17:00:00Z", [1.1] * 14)
+    session = MagicMock()
+    session.__enter__.return_value = session
+    session.execute.return_value.all.return_value = list(frame.itertuples(name=None))
+    factory = MagicMock(return_value=session)
+    monkeypatch.setattr(database, "SessionLocal", factory)
+    start = "2021-12-19T17:00:00Z"
+    with pytest.raises(ValueError, match="DB window must satisfy"):
+        ablation.load_db_candles("AUD_USD", "M30", start, "2021-12-21T00:00:00Z")
+    factory.assert_not_called()
+
+    loaded = ablation.load_db_candles("AUD_USD", "M30", start, "2021-12-20T00:00:00Z")
+    pd.testing.assert_frame_equal(loaded, frame.astype(float), check_freq=False)
+    transaction, query = [call.args[0] for call in session.execute.call_args_list]
+    assert str(transaction) == "SET TRANSACTION READ ONLY"
+    sql = str(
+        query.compile(
+            dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+        )
+    )
+    assert sql.startswith("SELECT candles.timestamp")
+    assert "candles.exchange = 'oanda'" in sql
+    assert "candles.complete IS true" in sql
+    assert "candles.instrument = 'AUD_USD'" in sql
+    assert "candles.timeframe = 'M30'" in sql
+    assert "candles.timestamp >= '2021-12-19 17:00:00+00:00'" in sql
+    assert "candles.timestamp < '2021-12-20 00:00:00+00:00'" in sql
+    assert "ORDER BY candles.timestamp" in sql
+    session.commit.assert_not_called()
+    session.__exit__.assert_called_once()
+
+    session.execute.return_value.all.return_value = []
+    with pytest.raises(ValueError, match="at least 14"):
+        ablation.load_db_candles("AUD_USD", "M30", start, "2021-12-20T00:00:00Z")
+
+
+def test_top_n_ranks_completions_only_and_breaks_ties_by_id():
+    def row(id_, score, verdict=False):
+        return {
+            "id": id_,
+            "strategy": {"exit": {"min_hold_bars": 0}},
+            "validator_passed": verdict,
+            "checks": [
+                {"name": "aggregate_oos_gate_b", "metric": "sharpe", "value": score}
+            ],
+        }
+
+    snapshot = {
+        "searches": [
+            {"id": "slow", "pair": "AUD_USD", "timeframe": "M30"},
+            {"id": "fast", "pair": "AUD_USD", "timeframe": "M1"},
+        ],
+        "candidates": {
+            "slow": [
+                row("z", 1.1),
+                row("a", 1.1),
+                row("best", 2),
+                row("unmeasured", None),
+                row("not_sent", 10, None),
+            ],
+            "fast": [row("other", 20)],
+        },
+    }
+    assert ablation.top_candidate_ids(snapshot, "AUD_USD", "M30", 2) == ["best", "a"]
+    with pytest.raises(ValueError, match="must be positive"):
+        ablation.top_candidate_ids(snapshot, "AUD_USD", "M30", 0)
+    with pytest.raises(ValueError, match="No completed validations"):
+        ablation.top_candidate_ids(snapshot, "AUD_USD", "H1", 2)
+
+
 def test_cli_runs_production_trade_ledger_and_outputs_paired_results(
-    tmp_path, capsys, genome
+    tmp_path, capsys, genome, monkeypatch
 ):
     path = tmp_path / "candles.csv"
     candle_frame("2021-12-17T00:00:00Z", [1.1] * 10 + [1.19] * 10).to_csv(path)
@@ -115,7 +191,22 @@ def test_cli_runs_production_trade_ledger_and_outputs_paired_results(
                         "leverage": 30,
                     },
                 ],
-                "candidates": {"search": [{"id": "genome", "strategy": genome}]},
+                "candidates": {
+                    "search": [
+                        {
+                            "id": "genome",
+                            "strategy": genome,
+                            "validator_passed": False,
+                            "checks": [
+                                {
+                                    "name": "aggregate_oos_gate_b",
+                                    "metric": "sharpe",
+                                    "value": 1.5,
+                                }
+                            ],
+                        }
+                    ]
+                },
             }
         )
     )
@@ -149,7 +240,9 @@ def test_cli_runs_production_trade_ledger_and_outputs_paired_results(
     assert wide["delta_vs_baseline"]["total_return"] == pytest.approx(
         wide["metrics"]["total_return"] - baseline["total_return"]
     )
-    assert ablation.main(args) == 0
+    assert (
+        ablation.main([*args[:2], "--evidence-json", *args[3:-2], "--top-n", "1"]) == 0
+    )
     markdown = capsys.readouterr().out
     assert "| Candidate | Variant |" in markdown
     assert "| genome | signal_exit_wide_target | 20 / 800 |" in markdown
@@ -159,6 +252,31 @@ def test_cli_runs_production_trade_ledger_and_outputs_paired_results(
     assert ablation.main([*args, "--format", "json"]) == 0
     empty = json.loads(capsys.readouterr().out)
     assert all(row["metrics"]["n_trades"] == 0 for row in empty["rows"])
+
+    loader = MagicMock(return_value=ablation.load_candles(path))
+    monkeypatch.setattr(ablation, "load_db_candles", loader)
+    db_args = [
+        "--from-db",
+        "--window-start",
+        "2021-12-17T00:00:00Z",
+        "--window-end",
+        "2021-12-20T00:00:00Z",
+        "--evidence-json",
+        *args[3:-2],
+        "--top-n",
+        "1",
+    ]
+    assert ablation.main(db_args) == 0
+    assert "| genome | signal_exit_wide_target | 20 / 800 |" in capsys.readouterr().out
+    loader.assert_called_once_with(
+        "EUR_USD", "M30", "2021-12-17T00:00:00Z", "2021-12-20T00:00:00Z"
+    )
+    assert ablation.main([*args[:-2], "--candidate-ids", "genome"]) == 0
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as invalid_args:
+        ablation.main([*db_args, "--allow-any-window"])
+    assert invalid_args.value.code == 2
+    assert "forbids --allow-any-window" in capsys.readouterr().err
 
     args[-1] = "absent"
     with pytest.raises(SystemExit) as error:

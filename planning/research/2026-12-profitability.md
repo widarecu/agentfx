@@ -28,7 +28,7 @@ Three facts explain why:
 
 1. **Every single validated candidate (1,005 / 1,005) failed the per-period fold floor** because at least one of its 5 OOS folds had non-positive CAGR. Removing Deflated Sharpe alone would have advanced **zero** candidates.
 2. **Aggregate Gate B rejected 1,002 / 1,005 candidates**, mostly on CAGR ≥ 15% (935 failed) and trade count ≥ 300 (807 failed) — even when Sharpe ≥ 1.0 (137 passed) and drawdown ≤ 10% (905 passed).
-3. **Deflated Sharpe makes passing mathematically out of reach almost immediately.** Because each search uses the same 5-year rolling window (minus 183 sealed days), repeat searches on the same pair and timeframe overlap almost completely and pool their trial counts. Even after the **first search** (`N = 15`, `T = 350` daily OOS observations), the illustrative required annualized Sharpe is **2.90**, rising to **3.16** after 2 searches (`N = 30`) and **3.30** after 3 searches (`N = 45`). The highest median OOS Sharpe achieved by any of the 1,005 candidates was **2.44**.
+3. **Every candidate failed Deflated Sharpe, and trial pooling raises the modeled bar.** Repeat searches on the same pair and timeframe that overlap pool their trial counts. At 350 daily OOS observations, the illustrative bar is **2.904** for 15 trials and **3.299** for 45 trials. The best recorded median OOS Sharpe was **2.44**, but that is not the full-window Sharpe that Deflated Sharpe uses.
 
 ---
 
@@ -44,10 +44,10 @@ Per the 19 Dec 2026 rescope, the cleared pre-reset paper runs were not re-analyz
 
 ## Question 2: Why Does the Post-Reset Search Find Nothing?
 
-**Reproducible command:**
+**Replay the recorded evidence snapshot** (omit `--input-json` to fetch fresh evidence with `AFX_EVIDENCE_KEY`):
 
 ```bash
-.venv/bin/python scripts/research/analyze_post_reset_searches.py --from 2026-12-19T00:00:00Z --format markdown
+.venv/bin/python scripts/research/analyze_post_reset_searches.py --from 2026-12-19T00:00:00Z --input-json /home/ubuntu/shared_files/afx-271-post-reset-evidence.json --format markdown
 ```
 
 ### 2.1 Stage-by-Stage Funnel (67 Completed Searches)
@@ -84,9 +84,11 @@ Per the 19 Dec 2026 rescope, the cleared pre-reset paper runs were not re-analyz
 - Candidates failed an average of **2.97 of 5 folds**. Passing-fold distribution (0 / 1 / 2 / 3 / 4 / 5 folds passed): **133 / 271 / 175 / 285 / 141 / 0**.
 - Deflated Sharpe probabilities: **median 1.75%**, **90th percentile 17.39%**, **max 45.48%** (pass bar: 95%).
 
+**Proposal overlap:** Of the **141** candidates with exactly four passing folds, **0** passed current aggregate Gate B. Of all **1,005**, **48** pass Proposal 1’s fold floor alone (at least four positive-CAGR folds, worst CAGR ≥ −2%, and all five drawdowns ≤ 10%); **0** also pass current Gate B and **0** pass Proposal 1 + Proposal 3. Proposal 3 keeps Sharpe ≥ 1.0, drawdown ≤ 10%, and win rate ≥ 48%, lowers CAGR to 5%, and requires 150 trades on `H1`/`H4`/`H12`/`D`, 300 on `M1`/`M5`/`M10`/`M15`/`M30`, and leaves the weekly trade floor at 300. Proposal 2 (cap `N` at 30 and require `p ≥ 0.85`) cannot be evaluated per candidate: the evidence API does not expose `full_oos_sharpe` or stored `n_trials`. Among Proposal 1 + 3 survivors, **0** had median OOS Sharpe ≥ **2.41** (the earlier approximate comparison point; the exact modeled `N = 15` bar is **2.386**) and **0** had median OOS Sharpe ≥ **1.0**. Neither cutoff is a DSR pass test.
+
 ### 2.3 Closest Candidates and Margins
 
-The 5 closest candidates by distance (all from `evorun_20261220_44cc9af7`, AUD/USD M30; ranks 1–4 had identical check values):
+The 5 closest candidates by distance (all from `evorun_20261220_44cc9af7`, AUD/USD M30; ranks 1–4 had identical check values). The five OOS evaluation folds are numbered **3–7** because folds **0–2** are the three training slices.
 
 | Check & Threshold | Ranks 1–4 (`..._024_008` et al.) | Margin | Rank 5 (`..._027_006`) | Margin |
 |---|---:|---:|---:|---:|
@@ -110,19 +112,19 @@ Each PM-started search uses the most recent 5 years of history with the latest 1
 
 Across the 40 `(pair, timeframe)` groups in the 67 completed searches, **26 already have repeated overlapping searches** (e.g., GBP/USD M5 has 3 completed searches: reconstructed `N = 15 → 30 → 45`).
 
-Using `src/agentfx/core/deflated_sharpe.py` with `T = 350` daily OOS observations, normal returns (`skew = 0`, `kurtosis = 3`), and the default 95% pass bar:
+Using `src/agentfx/core/deflated_sharpe.py` with `T = 350` daily OOS observations, `skew = 0`, Pearson `kurtosis = 3`, and a reference annualized Sharpe of 1. The analyzer reports both thresholds:
 
 | Completed Searches on Same Pair/TF | Reconstructed Trials (`N`) | Illustrative Required Annualized Sharpe (95% bar) | Illustrative Required Annualized Sharpe (85% bar) |
 |---:|---:|---:|---:|
-| 1 (single candidate) | 1 | 1.40 | 0.88 |
-| **1 search (15 candidates)** | **15** | **2.90** | **2.41** |
-| **2 searches** | **30** | **3.16** | **2.66** |
-| **3 searches** | **45** | **3.30** | **2.80** |
-| 5 searches | 75 | 3.46 | 2.96 |
-| 10 searches | 150 | 3.67 | 3.17 |
-| 20 searches | 300 | 3.86 | 3.36 |
+| 1 (single candidate) | 1 | 1.399 | 0.882 |
+| **1 search (15 candidates)** | **15** | **2.904** | **2.386** |
+| **2 searches** | **30** | **3.161** | **2.643** |
+| **3 searches** | **45** | **3.299** | **2.781** |
+| 5 searches | 75 | 3.462 | 2.944 |
+| 10 searches | 150 | 3.668 | 3.150 |
+| 20 searches | 300 | 3.860 | 3.342 |
 
-**Key takeaway:** With 15 candidates validated per search on ~350 daily OOS observations, the required annualized Sharpe jumps from **1.40** (`N=1`) to **2.90** on the **very first search**, and climbs above **3.30** by the third search. Because no candidate in 67 searches even reached 2.50 median OOS Sharpe, Deflated Sharpe at `p ≥ 0.95` with cumulative cross-search pooling effectively blocks all candidates from search 1 onward. *(Note: the evidence API does not expose the stored `n_trials` or the full-period daily OOS Sharpe used by DSR, so this comparison is illustrative using the repo's exact formula.)*
+**Key takeaway:** The illustrative 95% bar rises from **1.399** at one trial to **2.904** at 15 trials and **3.299** at 45. All candidates failed the recorded 95% check, but the evidence API does not expose the stored trial counts or full-window daily OOS Sharpe. Comparing the modeled bar with the highest median-fold Sharpe does not establish what would pass with different pooling or probability settings.
 
 ---
 
@@ -167,10 +169,12 @@ To test exit design causally (holding entry signal, pair, timeframe, costs, and 
 
 1. `baseline` — evolved exit parameters
 2. `no_min_hold` — `min_hold_bars = 0`
-3. `signal_exit_wide_target` — `min_hold_bars = 0`, `take_profit_pips = 800` (reports whether target ever triggered)
+3. `signal_exit_wide_target` — `min_hold_bars = 0`, `take_profit_pips = 800`, and `opposite_signal = True` (enables opposite-signal exits; reports how often the target still triggered)
 4. `atr_stop` — `min_hold_bars = 0`, `stop_loss_pips = clamp(round(2 × median ATR_14), 5, 400)`
 
-**Why not executed yet:** No real historical FX candles or OANDA practice key are provisioned on this VM, and staging DB access is off-limits (Hard Rule 12). We did **not** run profitability claims on synthetic candles. Once an audited pre-`2021-12-20` candle CSV is provided (or run inside staging), the exact command is:
+**Causal verdicts for all three variants: pending the authorised clean-window staging run.** No real clean-window candles were available locally, and the staging DB was not accessed from this VM. The date guard rules out overlap with observed post-reset searches; Wilson still needs to authorise the run and verify earlier window use and candle coverage.
+
+With an independently audited candle CSV:
 
 ```bash
 .venv/bin/python scripts/research/run_exit_ablation.py \
@@ -178,6 +182,14 @@ To test exit design causally (holding entry signal, pair, timeframe, costs, and 
   --evidence-json /path/to/post_reset_evidence.json \
   --pair AUD_USD --timeframe M30 --top-n 10 --format markdown
 ```
+
+Inside the staging service only, have the authorised job stage the reviewed script and raw evidence snapshot in `/tmp/afx271/` (the Docker image does not bundle research scripts). Set `AFX271_WINDOW_START` and `AFX271_WINDOW_END` to the audited UTC bounds. The end is exclusive and must be no later than `2021-12-20T00:00:00Z`. The loader selects complete OANDA candles in a read-only database transaction.
+
+```bash
+PYTHONPATH=/app/src python /tmp/afx271/run_exit_ablation.py --from-db --window-start "${AFX271_WINDOW_START:?set audited UTC start}" --window-end "${AFX271_WINDOW_END:?set audited UTC end}" --evidence-json /tmp/afx271/post_reset_evidence.json --pair AUD_USD --timeframe M30 --top-n 10 --format markdown
+```
+
+`--top-n` ranks candidates that completed validation (including rejections) by aggregate OOS Sharpe. Use `--candidate-ids ID1 ID2` to pin the sample instead.
 
 ---
 
@@ -187,33 +199,38 @@ Each proposal below is also posted as a separate comment on AFX-271 for Wilson t
 
 ### Proposal 1: Relax the Per-Period OOS Fold Floor from 5/5 to 4/5 Positive Folds
 - **Proposed values:** Require at least **4 of 5** OOS folds with CAGR > 0%, worst single fold CAGR ≥ **−2%**, and max drawdown ≤ **10%** in all 5 folds (unchanged).
-- **Evidence & derivation:** 1,005 / 1,005 post-reset candidates failed `oos_fold_floor` on CAGR > 0%, including 141 candidates that passed 4/5 folds and the top 5 closest candidates (which missed Fold 4 by −0.0054%). Requiring 5/5 consecutive ~3-month folds to be strictly positive rejects strategies with normal single-quarter flat regimes.
-- **Expected effect:** Unblocks the 141 candidates that passed 4/5 folds from automatic rejection while still blocking fragile strategies (0–3 passing folds: 864 candidates remain rejected).
+- **Evidence & derivation:** 1,005 / 1,005 post-reset candidates had at least one fold with nonpositive CAGR. Of the 141 candidates with four passing folds, 48 also meet the proposed worst-fold return and drawdown limits.
+- **Expected effect:** 48 candidates would clear this one check instead of zero. None of those 48 would clear current Gate B, so the change alone would not advance any candidate in this cohort.
 - **Risk:** A strategy with one mild losing quarter (−2% to 0%) can advance to paper trading; mitigated by keeping the 10% drawdown cap in every fold and paper-first validation.
+- **Decision:** Approve or reject?
 
 ### Proposal 2: Cap Deflated Sharpe Trial Pooling for Paper Promotion & Expose DSR Inputs in Evidence API
 - **Proposed values:** For **paper-trading promotion**, cap pooled `N` at **30** (2 searches per pair/timeframe) and use DSR probability ≥ **0.85** (keeping `p ≥ 0.95` and full pooling for live promotion). Also expose `n_trials`, `full_oos_sharpe`, and `required_sharpe` on the `evidence candidates` route.
-- **Evidence & derivation:** On ~350 daily OOS observations, `p ≥ 0.95` demands annualized Sharpe **2.90** after just 1 search (`N=15`) and **3.30** after 3 searches (`N=45`), above the best observed median OOS Sharpe (2.44). At `N ≤ 30` and `p ≥ 0.85`, the illustrative bar is **2.41–2.66**, reachable by genuinely strong strategies while still penalizing multiple testing.
-- **Expected effect:** Stops Deflated Sharpe from permanently locking out every pair/timeframe after 1–2 searches on the 5-year rolling window.
+- **Evidence & derivation:** At 350 daily OOS observations and the inputs in Section 2.4, the 95% bar is **2.904** at 15 trials and **3.299** at 45. At 85% it is **2.386** at 15 trials and **2.643** at 30 trials.
+- **Expected effect:** Lowers the modeled bar while still penalizing multiple testing. The current evidence cannot establish which candidates would pass the revised DSR rule.
 - **Risk:** Higher false-positive rate into paper trading; acceptable because paper trading is the sandbox before live approval.
+- **Decision:** Approve or reject?
 
-### Proposal 3: Align Paper-Promotion Gate B CAGR (≥ 5%) and Trade Count (≥ 150 on H1+)
-- **Proposed values:** Lower Gate B CAGR for paper promotion from **15%** to **5%**, and lower `min_trades` from **300** to **150** on timeframes `H1` and higher (keeping 300 on `M1`–`M30`).
+### Proposal 3: Align Paper-Promotion Gate B CAGR (≥ 5%) and Trade Count (≥ 150 on H1–D)
+- **Proposed values:** Lower Gate B CAGR for paper promotion from **15%** to **5%**, and lower `min_trades` from **300** to **150** on `H1`, `H4`, `H12` and `D`. Keep the existing 300-trade floor elsewhere.
 - **Evidence & derivation:** 935 / 1,005 candidates failed CAGR ≥ 15% and 807 / 1,005 failed trades ≥ 300, even when Sharpe ≥ 1.0 (137 passed) and drawdown ≤ 10% (905 passed). Low-leverage strategies with 0.26% max drawdown and 1.14 Sharpe cannot hit 15% CAGR without scaling risk.
-- **Expected effect:** Lets consistent, low-drawdown strategies reach paper trading instead of forcing the GA to chase high-variance bets to hit 15% CAGR.
+- **Expected effect:** Lowers two barriers for lower-return or lower-frequency strategies. Zero observed candidates pass this version of Gate B together with Proposal 1.
 - **Risk:** Lower-return strategies may take longer to prove edge on paper.
+- **Decision:** Approve or reject?
 
 ### Proposal 4: Remove Trading Rules from `prompts.py` and Lift `stop < target` in `grammar.py`
 - **Proposed values:** Remove the `stop < target` and `min_hold_bars` recommendations from `src/agentfx/agents/evolution/prompts.py`, and remove the `stop < target` hard constraint in `src/agentfx/core/dsl/grammar.py` (keeping safety bounds on stop/target).
 - **Evidence & derivation:** Aligns with Wilson's standing direction (AFX-229: no trading rules in agent instructions) and removes the artificial grammar wall that forces every candidate into `target > stop`.
 - **Expected effect:** Opens the search space to mean-reversion and high-win-rate strategies (e.g., wider stop, tighter target) that are currently illegal in the DSL.
 - **Risk:** Wider-stop / tighter-target strategies can suffer tail losses if not paired with strict drawdown checks (mitigated by the 10% per-fold drawdown cap).
+- **Decision:** Approve or reject?
 
 ### Proposal 5: Run the Clean-Window Exit Ablation Job on Real Pre-2021-12-20 Candles
 - **Proposed values:** Approve a one-off read-only staging job (or export of audited pre-`2021-12-20` candles) to run `scripts/research/run_exit_ablation.py` on the top post-reset candidates.
 - **Evidence & derivation:** Observational post-reset data cannot separate entry-signal quality from exit-parameter effects; real clean-window candles are not available on this VM.
 - **Expected effect:** Gives a causal answer on whether removing `min_hold_bars`, exiting on opposite signal, or ATR-sizing stops improves OOS Sharpe on unseen history.
 - **Risk:** None (read-only historical replay).
+- **Decision:** Approve or reject?
 
 ---
 

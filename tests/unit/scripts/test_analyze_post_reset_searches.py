@@ -122,7 +122,7 @@ def test_paginated_snapshot_replays_offline(tmp_path, capsys, monkeypatch):
         }
 
     original_collect = analysis.collect
-    monkeypatch.setattr(analysis, "collect", lambda: original_collect(fetch))
+    monkeypatch.setattr(analysis, "collect", lambda **kw: original_collect(fetch, **kw))
     snapshot_file = tmp_path / "snapshot.json"
     assert analysis.main(["--save-json", str(snapshot_file), "--format", "json"]) == 0
     live_output = capsys.readouterr().out
@@ -161,8 +161,82 @@ def test_paginated_snapshot_replays_offline(tmp_path, capsys, monkeypatch):
     )
     assert analysis.main(["--input-json", str(snapshot_file), "--format", "json"]) == 0
     assert capsys.readouterr().out == live_output
-    assert analysis.main(["--input-json", str(snapshot_file)]) == 0
-    assert "| Trials | 252 days | 350 days |" in capsys.readouterr().out
+    assert (
+        analysis.main(["--from", analysis.RESET, "--input-json", str(snapshot_file)])
+        == 0
+    )
+    markdown = capsys.readouterr().out
+    assert "| Trials | 252 days | 350 days |" in markdown
+    assert "### 85% probability threshold" in markdown
+    assert "### 95% probability threshold" in markdown
+    assert "Proposals 1 and 3" in markdown
+    assert (
+        analysis.main(
+            ["--from-at", "2026-12-20T00:00:00Z", "--input-json", str(snapshot_file)]
+        )
+        == 1
+    )
+    assert "must match" in capsys.readouterr().err
+
+
+def test_collect_forwards_custom_from_date():
+    start = "2026-12-20T00:00:00Z"
+
+    def fetch(*args):
+        assert args == (
+            "searches",
+            "--from",
+            start,
+            "--status",
+            "completed",
+            "--limit",
+            "200",
+        )
+        return {"items": [], "as_of": "now", "next_cursor": None}
+
+    assert analysis.collect(fetch, from_at=start)["from"] == start
+
+
+def test_proposal_overlap_counts_at_thresholds():
+    def row(
+        timeframe,
+        *,
+        worst=-0.02,
+        worst_drawdown=0.10,
+        cagr=0.05,
+        trades=150,
+        sharpe=2.41,
+    ):
+        item = candidate("test")
+        item["timeframe"] = timeframe
+        item["checks"][0] = check(analysis.AGGREGATE, "sharpe", sharpe, 1)
+        item["checks"][3] = check(analysis.AGGREGATE, "n_trades", trades, 300)
+        item["checks"][4] = check(analysis.AGGREGATE, "cagr", cagr, 0.15)
+        item["checks"][5] = check(analysis.FLOOR, "cagr", worst, 0, ">", 3)
+        item["checks"][6] = check(
+            analysis.FLOOR, "max_drawdown", worst_drawdown, 0.10, "<=", 3
+        )
+        return item
+
+    assert analysis.proposal_overlap(
+        [
+            row("H1"),
+            row("M30"),
+            row("W"),
+            row("M30", cagr=0.15, trades=300, sharpe=1.0),
+            row("H1", worst=-0.021, cagr=0.15, trades=300),
+            row("H1", worst_drawdown=0.101),
+            {"checks": []},
+        ]
+    ) == {
+        "four_passing_folds": 6,
+        "four_passing_folds_and_current_gate_b": 2,
+        "proposal_1": 4,
+        "proposal_1_and_current_gate_b": 1,
+        "proposal_1_and_3": 2,
+        "proposal_1_and_3_sharpe_ge_2_41": 1,
+        "proposal_1_and_3_sharpe_ge_1": 2,
+    }
 
 
 def test_empty_and_unmeasured_checks_are_not_failures():
@@ -260,3 +334,22 @@ def test_trial_growth_requires_overlapping_effective_windows():
     assert [bars[n] for n in (15, 30, 45)] == pytest.approx(
         [2.904, 3.161, 3.299], abs=0.0005
     )
+
+
+def test_modeled_dsr_bars_at_85_percent():
+    bars = {
+        row["trials"]: row["implied_bar"]
+        for row in analysis.modeled_bars(threshold=0.85)
+        if (row["daily_observations"], row["skewness"], row["pearson_kurtosis"])
+        == (350, 0, 3)
+        and row["probability_threshold"] == 0.85
+    }
+    assert [f"{bars[n]:.3f}" for n in (1, 15, 30, 45, 75, 150, 300)] == [
+        "0.882",
+        "2.386",
+        "2.643",
+        "2.781",
+        "2.944",
+        "3.150",
+        "3.342",
+    ]
