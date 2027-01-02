@@ -232,6 +232,68 @@ def test_main_marks_transaction_read_only_before_dispatch(monkeypatch, tmp_path)
 
 
 @pytest.mark.unit
+def test_load_h4_candles_includes_exact_close_but_excludes_straddling_cutoff(
+    monkeypatch,
+):
+    start = pd.Timestamp("2020-10-18T20:00:00Z")
+    cutoff = pd.Timestamp("2020-10-19T00:00:00Z")
+    straddler = pd.Timestamp("2020-10-18T21:00:00Z")
+    columns = ["timestamp", "open", "high", "low", "close", "volume"]
+    rows = SimpleNamespace(
+        keys=lambda: columns,
+        fetchall=lambda: [(start, 1, 1, 1, 1, 0), (straddler, 2, 2, 2, 2, 0)],
+    )
+    db = SimpleNamespace(execute=lambda *_: rows)
+
+    def check_coverage(timestamps, granularity, window_start, latest_open):
+        assert granularity == "H4"
+        assert window_start == latest_open == start
+        assert timestamps.tolist() == [start]
+
+    monkeypatch.setattr(replay.backtest, "_check_candle_coverage", check_coverage)
+    candles = replay.load_candles(db, "GBP_USD", "H4", (start, cutoff))
+    assert candles.index.tolist() == [start]
+    assert candles["close"].tolist() == [1]
+
+
+@pytest.mark.unit
+def test_load_h4_candles_does_not_require_a_bar_that_straddles_cutoff():
+    start = pd.Timestamp("2020-10-19T17:00:00Z")
+    cutoff = pd.Timestamp("2020-10-20T00:00:00Z")
+    rows = SimpleNamespace(
+        keys=lambda: ["timestamp", "open", "high", "low", "close", "volume"],
+        fetchall=lambda: [(start, 1, 1, 1, 1, 0)],
+    )
+    db = SimpleNamespace(execute=lambda *_: rows)
+    candles = replay.load_candles(db, "GBP_USD", "H4", (start, cutoff))
+    assert candles.index.tolist() == [start]
+
+
+@pytest.mark.unit
+def test_load_monthly_candles_uses_the_calendar_month_across_dst():
+    start = pd.Timestamp("2020-10-01T21:00:00Z")
+    rows = SimpleNamespace(
+        keys=lambda: ["timestamp", "open", "high", "low", "close", "volume"],
+        fetchall=lambda: [(start, 1, 1, 1, 1, 0)],
+    )
+    db = SimpleNamespace(execute=lambda *_: rows)
+    cutoff = pd.Timestamp("2020-11-01T22:00:00Z")
+    with pytest.raises(replay.backtest.IncompleteCandleWindow, match="no candles"):
+        replay.load_candles(db, "GBP_USD", "M", (start, cutoff - pd.Timedelta(hours=1)))
+    assert replay.load_candles(db, "GBP_USD", "M", (start, cutoff)).index.tolist() == [
+        start
+    ]
+
+
+@pytest.mark.unit
+def test_load_candles_rejects_unknown_granularity_before_query():
+    with pytest.raises(ValueError, match="unknown candle granularity: H5"):
+        replay.load_candles(
+            None, "GBP_USD", "H5", (replay.CLEAN_START, replay.CLEAN_END)
+        )
+
+
+@pytest.mark.unit
 def test_replay_keeps_calibration_frozen_and_reports_empty_training(monkeypatch):
     args = replay.parse_args(_args("--db-url", "postgresql:///fake"))
     train = pd.DataFrame(index=pd.date_range("2020-09-01", periods=2, tz="UTC"))

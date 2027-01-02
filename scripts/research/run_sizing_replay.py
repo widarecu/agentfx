@@ -19,6 +19,8 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
+from agentfx.api.workers.candle_ingestion import GRANULARITY_SECONDS
+from agentfx.api.workers.market_calendar import NEW_YORK, market_closure_at
 from agentfx.core.metrics import (
     daily_equity_from_trade_ledger,
     summarize_from_trade_ledger,
@@ -244,6 +246,18 @@ def load_candles(
     db: Connection, pair: str, timeframe: str, window: Window
 ) -> pd.DataFrame:
     start, end = window
+    seconds = GRANULARITY_SECONDS.get(timeframe)
+    if seconds is None:
+        raise ValueError(f"unknown candle granularity: {timeframe}")
+    if timeframe in ("D", "W", "M"):
+        offset = {
+            "D": pd.DateOffset(days=1),
+            "W": pd.DateOffset(weeks=1),
+            "M": pd.DateOffset(months=1),
+        }[timeframe]
+        latest_open = (pd.Timestamp(end).tz_convert(NEW_YORK) - offset).tz_convert(UTC)
+    else:
+        latest_open = pd.Timestamp(end - timedelta(seconds=seconds))
     rows = db.execute(
         text(
             "SELECT timestamp, open, high, low, close, COALESCE(volume, 0) AS volume "
@@ -255,11 +269,10 @@ def load_candles(
     )
     candles = pd.DataFrame(rows.fetchall(), columns=list(rows.keys()))
     candles.index = pd.DatetimeIndex(pd.to_datetime(candles.pop("timestamp"), utc=True))
+    candles = candles.loc[candles.index <= latest_open]
     if candles.index.has_duplicates:
         raise ValueError(f"duplicate candles for {pair} {timeframe}")
-    backtest._check_candle_coverage(
-        candles.index, timeframe, start, end - timedelta(microseconds=1)
-    )
+    backtest._check_candle_coverage(candles.index, timeframe, start, latest_open)
     return candles
 
 
@@ -327,8 +340,6 @@ def training_daily_returns(
     balance: float,
     candles: pd.DataFrame,
 ) -> list[float]:
-    from agentfx.api.workers.market_calendar import market_closure_at
-
     equity = daily_equity_from_trade_ledger(
         trades,
         starting_balance=balance,
