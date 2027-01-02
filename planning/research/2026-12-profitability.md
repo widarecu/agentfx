@@ -170,7 +170,7 @@ To test exit design causally (holding entry signal, pair, timeframe, costs, and 
 1. `baseline` — evolved exit parameters
 2. `no_min_hold` — `min_hold_bars = 0`
 3. `signal_exit_wide_target` — `min_hold_bars = 0`, `take_profit_pips = 800`, and `opposite_signal = True` (enables opposite-signal exits; reports how often the target still triggered)
-4. `atr_stop` — `min_hold_bars = 0`, `stop_loss_pips = clamp(round(2 × median ATR_14), 5, 400)`
+4. `atr_stop` — `min_hold_bars = 0`, `stop_loss_pips = clamp(round(2 × median ATR_14), 5, 400)`, and `take_profit_pips = max(baseline.take_profit_pips, atr_stop + 1)` (the target floor is required by `src/agentfx/core/dsl/grammar.py`'s `stop_pips < target_pips` invariant when `atr_stop` meets or exceeds the baseline target)
 
 **Causal verdicts for all three variants: pending the authorised clean-window staging run.** No real clean-window candles were available locally, and the staging DB was not accessed from this VM. The date guard rules out overlap with observed post-reset searches; Wilson still needs to authorise the run and verify earlier window use and candle coverage.
 
