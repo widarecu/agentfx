@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agentfx.agents.evolution import Genome, LLMHypothesisInjector
+from agentfx.agents.evolution import Genome, LLMHypothesisInjector, Population
 from agentfx.agents.evolution.llm_client import (
     InjectionProposal,
     InjectionResult,
@@ -869,6 +869,42 @@ class TestLLMInjection:
 
 
 class TestValidation:
+    @pytest.mark.parametrize(
+        ("limit", "expected_ids"),
+        [(2, ["best-copy", "next-best"]), (15, ["best-copy", "next-best", "unknown"])],
+    )
+    def test_validation_selects_distinct_training_behaviour(self, limit, expected_ids):
+        orchestrator, persister = _build_orchestrator()
+        orchestrator.config.top_n_to_validate = limit
+        genomes = []
+        for spec, genome_id, fitness, trade_key in [
+            (RSI_MEAN_REVERSION_SEED, "weaker-copy", 3.0, "same-ledger"),
+            (MA_CROSSOVER_SEED, "best-copy", 4.0, "same-ledger"),
+            (DONCHIAN_BREAKOUT_SEED, "next-best", 2.0, "different-ledger"),
+            (SEED_SPECS[-1], "unknown", 1.0, None),
+        ]:
+            genome = Genome(spec=spec, origin=GenomeOrigin.SEED, id=genome_id)
+            genome.set_fitness(fitness)
+            genome.metrics = {"sharpe": 1.0, "n_trades": 1}
+            if trade_key is not None:
+                genome.metrics["training_trade_key"] = trade_key
+            genomes.append(genome)
+
+        orchestrator._record_evaluated(Population(0, genomes))  # noqa: SLF001
+        orchestrator._validate_top_genomes(None)  # noqa: SLF001
+
+        assert persister.validation_batches == [expected_ids]
+        assert [v["validation_dsr"]["trial_count"] for v in persister.validations] == [
+            100 + len(expected_ids)
+        ] * len(expected_ids)
+        [selection] = [
+            d.outputs_json
+            for d in persister.decisions
+            if d.action == "validation_selection"
+        ]
+        assert selection["genome_ids"] == expected_ids
+        assert selection["duplicates_excluded"] == 1
+
     def test_full_batch_gets_same_count_including_current_attempts(self):
         validator = ValidatorAgent(k=4)
         validator.validate = MagicMock(
